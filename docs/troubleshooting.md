@@ -153,6 +153,15 @@
   - the GitHub release by `rohitg00` predates the npm publish by the same `rohitghumare` account that published 0.9.30;
   - the packed tarball integrity matches the registry.
 
+### agentmemory 0.9.32 service stops, or providers show as off
+
+- 0.9.32 starts a Worker Compose daemon, and the CLI exits after it is ready. With `Type=simple`, systemd treated that exit as the end of the service and stopped the whole cgroup, so the server went down. The unit now uses `Type=forking` with `TimeoutStartSec=180` and `ExecStop=... agentmemory stop`. Verify that `systemctl --user status agentmemory.service` shows the `iii:c:agentmemory-3111 compose` process as the main PID.
+- 0.9.32 no longer infers the LLM or embedding provider from an API key. If only `GEMINI_API_KEY` is set, the viewer shows **No LLM provider** and **No embedding provider**. The unit sets `AGENTMEMORY_LLM_PROVIDER=gemini` and `EMBEDDING_PROVIDER=gemini`. Keep the embedding provider at `gemini` unless you rebuild the vector index, because the existing index has 768 dimensions.
+- Do not downgrade to 0.9.30 after 0.9.32 has run. A fresh 0.9.30 reinstall does not include the local 120-second readiness patch described above, so the worker fails the 15-second limit on this store, and the service restarts repeatedly.
+- After the upgrade, `agentmemory graph-index status` reported `needs-migration`. Back up `$HOME/data/state_store.db` with the service stopped, then run `agentmemory graph-index migrate --allow-legacy-scan`. The job runs on the server; check its progress with `graph-index status`.
+- While the service was down, a coding agent started `agentmemory` from its own shell. That process used an empty store under `$HOME/.local/share/agentmemory`, not `$HOME/data`. Stop such a process and restart the systemd service; do not repair the service by starting a second server.
+- `@agentmemory/mcp@0.9.32` was added to the trust excludes after a check of the publisher account only (same `rohitghumare` account as 0.9.30). The tag and tarball checks listed above were done for the core package, not for this MCP release.
+
   The resulting MCP (core 0.9.32) worked against a 0.9.30 server. The next core release can fail the same way. Check that release the same way before adding another exact-version exclude.
 
 ### agentmemory doctor reports missing Gemini embeddings
