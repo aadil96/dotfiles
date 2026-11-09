@@ -19,33 +19,36 @@ shift $((OPTIND - 1))
 command -v gcloud >/dev/null 2>&1 || { echo "drive-upload: gcloud not found" >&2; exit 1; }
 
 token=$(gcloud auth application-default print-access-token)
-hdrs=(-H "Authorization: Bearer $token")
+# Headers go to curl on stdin (-H @-) so the token never appears in argv / ps.
+hdrs="Authorization: Bearer $token"
 # Drive rejects ADC user creds without a quota project; default to the one saved in the ADC file.
 adc="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"
-: "${QUOTA_PROJECT:=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("quota_project_id",""))' "$adc" 2>/dev/null || true)}"
-[ -n "${QUOTA_PROJECT:-}" ] && hdrs+=(-H "x-goog-user-project: $QUOTA_PROJECT")
+: "${QUOTA_PROJECT:=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("quota_project_id",""))' "$adc" 2>/dev/null || true)}"
+[ -n "${QUOTA_PROJECT:-}" ] && hdrs+=$'\n'"x-goog-user-project: $QUOTA_PROJECT"
 
 for f in "$@"; do
   [ -f "$f" ] || { echo "skip (not a file): $f" >&2; continue; }
-  name=$(basename "$f")
-  mime=$(file --brief --mime-type "$f")
+  name=$(basename -- "$f")
+  mime=$(file --brief --mime-type -- "$f")
   size=$(wc -c <"$f" | tr -d ' ')
-  meta=$(NAME="$name" PARENT="$parent" python3 -c 'import json,os
+  meta=$(NAME="$name" PARENT="$parent" python3 -I -c 'import json,os
 m={"name":os.environ["NAME"]}
 if os.environ["PARENT"]: m["parents"]=[os.environ["PARENT"]]
 print(json.dumps(m))')
 
   # Step 1: open a resumable session; Drive returns the upload URL in the Location header.
-  session=$(curl -sS -D - -o /dev/null -X POST "${hdrs[@]}" \
+  session=$(curl -sS -D - -o /dev/null -X POST -H @- \
     -H "Content-Type: application/json; charset=UTF-8" \
     -H "X-Upload-Content-Type: $mime" -H "X-Upload-Content-Length: $size" \
     --data "$meta" \
-    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true" |
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true" <<<"$hdrs" |
     tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
   [ -n "$session" ] || { echo "drive-upload: failed to open upload session for $f (check scope / quota project / Drive API)" >&2; exit 1; }
 
-  # Step 2: stream the file body to the session URL.
+  # Step 2: stream the file body to the session URL. The URL is a session credential,
+  # so pass it via curl config on stdin; --globoff stops curl expanding [] {} in filenames.
   echo "uploading $name ($size bytes)..." >&2
-  curl -sS --fail-with-body -X PUT -H "Content-Type: $mime" -T "$f" "$session" |
-    python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], d["name"], "https://drive.google.com/file/d/%s/view" % d["id"])'
+  printf 'url = "%s"\n' "$session" |
+    curl -sS --fail-with-body --globoff -K - -X PUT -H "Content-Type: $mime" -T "$f" |
+    python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], d["name"], "https://drive.google.com/file/d/%s/view" % d["id"])'
 done
