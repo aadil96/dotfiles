@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Upload local files to Google Drive with gcloud ADC + Drive resumable upload.
+# Usage: drive-upload [-p PARENT_FOLDER_ID] FILE...
+# Env:   QUOTA_PROJECT  defaults to quota_project_id in the ADC file (Drive API must be enabled there)
+# Setup: see docs/troubleshooting.md "drive-upload fails".
+set -euo pipefail
+
+usage() { echo "usage: drive-upload [-p PARENT_FOLDER_ID] FILE..." >&2; exit 2; }
+
+parent=""
+while getopts "p:" opt; do
+  case $opt in
+    p) parent=$OPTARG ;;
+    *) usage ;;
+  esac
+done
+shift $((OPTIND - 1))
+[ $# -gt 0 ] || usage
+command -v gcloud >/dev/null 2>&1 || { echo "drive-upload: gcloud not found" >&2; exit 1; }
+
+token=$(gcloud auth application-default print-access-token)
+hdrs=(-H "Authorization: Bearer $token")
+# Drive rejects ADC user creds without a quota project; default to the one saved in the ADC file.
+adc="${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/application_default_credentials.json"
+: "${QUOTA_PROJECT:=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("quota_project_id",""))' "$adc" 2>/dev/null || true)}"
+[ -n "${QUOTA_PROJECT:-}" ] && hdrs+=(-H "x-goog-user-project: $QUOTA_PROJECT")
+
+for f in "$@"; do
+  [ -f "$f" ] || { echo "skip (not a file): $f" >&2; continue; }
+  name=$(basename "$f")
+  mime=$(file --brief --mime-type "$f")
+  size=$(wc -c <"$f" | tr -d ' ')
+  meta=$(NAME="$name" PARENT="$parent" python3 -c 'import json,os
+m={"name":os.environ["NAME"]}
+if os.environ["PARENT"]: m["parents"]=[os.environ["PARENT"]]
+print(json.dumps(m))')
+
+  # Step 1: open a resumable session; Drive returns the upload URL in the Location header.
+  session=$(curl -sS -D - -o /dev/null -X POST "${hdrs[@]}" \
+    -H "Content-Type: application/json; charset=UTF-8" \
+    -H "X-Upload-Content-Type: $mime" -H "X-Upload-Content-Length: $size" \
+    --data "$meta" \
+    "https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true" |
+    tr -d '\r' | awk 'tolower($1)=="location:"{print $2}')
+  [ -n "$session" ] || { echo "drive-upload: failed to open upload session for $f (check scope / quota project / Drive API)" >&2; exit 1; }
+
+  # Step 2: stream the file body to the session URL.
+  echo "uploading $name ($size bytes)..." >&2
+  curl -sS --fail-with-body -X PUT -H "Content-Type: $mime" -T "$f" "$session" |
+    python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["id"], d["name"], "https://drive.google.com/file/d/%s/view" % d["id"])'
+done

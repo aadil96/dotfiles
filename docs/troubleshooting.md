@@ -212,6 +212,16 @@
 - Dockerfile uses `mcr.microsoft.com/devcontainers/base:debian-13`
 - Ensure Docker is running and has network access
 
+### drive-upload fails
+
+`~/.local/bin/drive-upload` uploads large files to Google Drive through gcloud Application Default Credentials (ADC). The Claude Drive connector only accepts inline content, so it cannot send large files.
+
+- **One-time setup**: `gcloud auth application-default login --scopes=openid,https://www.googleapis.com/auth/userinfo.email,https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/drive.file`, then `gcloud auth application-default set-quota-project <project>`.
+- **403 "requires a quota project"**: the ADC file has no `quota_project_id`. Run `set-quota-project`, or set `QUOTA_PROJECT=<project>`.
+- **403 SERVICE_DISABLED for drive.googleapis.com**: run `gcloud services enable drive.googleapis.com --project <project>`. If that fails because Service Usage is disabled on the same project, prefix the command with `CLOUDSDK_BILLING_QUOTA_PROJECT=LEGACY`.
+- **ADC login exits 1 after "Credentials saved"**: Cloud Resource Manager is disabled on the quota project. The credentials are still valid. Enable `cloudresourcemanager.googleapis.com`, then run `set-quota-project` again.
+- **404 / insufficient permissions with `-p FOLDER_ID`**: the `drive.file` scope only covers files and folders that gcloud itself created. Upload to My Drive root, or sign in again with the full `https://www.googleapis.com/auth/drive` scope.
+
 ### Agent commits hang on GPG passphrase prompt
 
 - **Cause**: `commit.gpgsign=true` and `gpg-agent` cache expires → `pinentry-curses` seizes the TTY agent (opencode/codex) uses. Visible as a frozen commit.
