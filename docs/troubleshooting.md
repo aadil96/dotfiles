@@ -79,13 +79,14 @@
 
 ### Dependency updates
 
-Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_config/mise/mise.toml` and for GitHub Actions. The lock file is `dot_config/mise/mise.lock`, beside that config, so a pin bump updates the lock with the pin. Neovim `dot_config/nvim/lazy-lock.json` and font URLs under `.chezmoiexternals/` (Departure Mono) are not covered; refresh those by hand.
+Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_config/mise/mise.toml` and for GitHub Actions. The lock file is `dot_config/mise/mise.lock`, beside that config, so a pin bump updates the lock with the pin. Neovim `dot_config/nvim/lazy-lock.json`, font URLs under `.chezmoiexternals/` (Departure Mono), and the mise binary pin in `.chezmoiexternals/mise.toml.tmpl` stay manual. Refresh that pin from the release `SHASUMS256.txt`, and keep it equal to `MISE_VERSION` in `.github/workflows/ci.yml`.
 
 ### mise install fails
 
 - Check `dot_config/mise/mise.toml` for pinned versions
 - Run `mise trust` on the config file first
 - Retry a failed installation per tool with `mise install <tool>` (or run `mise install` again); the mise binary lives at `~/.local/bin/mise`
+- If apply stops while downloading `~/.local/bin/mise` with a checksum error, the pin in `.chezmoiexternals/mise.toml.tmpl` and the release `SHASUMS256.txt` disagree. Copy the raw-binary checksums for `linux-x64`, `linux-arm64`, `macos-x64`, and `macos-arm64` from that file, and keep `$version` equal to `MISE_VERSION` in `.github/workflows/ci.yml`.
 - If the install is skipped entirely, check whether `DOTFILES_TEST_SKIP_PACKAGES=1` is set (test-only escape hatch, not for normal installs).
 
 ### Stale ~/.zprofile shadows node
@@ -217,7 +218,7 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
 - Run `chezmoi apply --refresh-externals` to force refresh
 - External resources defined in `.chezmoiexternal.toml`
-- Symptom: `mise ERROR mise version X.Y.Z is required, but you are using A.B.C` where `A.B.C < X.Y.Z`. The chezmoi external cached an older `mise-latest` artifact and overwrote a newer mise binary during apply. Fix: `chezmoi apply --refresh-externals` (forces re-download of all externals), or run `mise self-update` to let mise manage its own binary again.
+- The mise binary is installed only when `~/.local/bin/mise` is missing, from the GitHub release pinned in `.chezmoiexternals/mise.toml.tmpl` (the same version as `MISE_VERSION` in CI). chezmoi verifies `checksum.sha256` using that release's `SHASUMS256.txt`. `refreshPeriod` is `0s` because the asset URL is immutable. To replace an existing binary with the pinned release, remove `~/.local/bin/mise` and run `chezmoi apply`.
 - **2026-11-23:** Departure Mono is downloaded from the GitHub release, not `departuremono.com`. CI runs were failing with `Get "https://departuremono.com/assets/DepartureMono-1.422.zip": dial tcp 67.205.0.172:443: i/o timeout`. The pin is [v1.500](https://github.com/rektdeckard/departure-mono/releases/tag/v1.500) (`DepartureMono-1.500.zip`). That zip nests files under `DepartureMono-1.500/`, so the external sets `stripComponents = 1` and excludes `**/LICENSE` and `**/README.md`. `~/.fonts` still receives `DepartureMono-Regular.otf`, `.woff`, and `.woff2`.
 
 ### Dev Container not building

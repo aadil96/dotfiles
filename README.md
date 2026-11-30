@@ -43,6 +43,8 @@ This installs chezmoi, clones `aadil96/dotfiles`, and applies everything:
 
 Interactive runs prompt for your Git `user.name` and `user.email`, plus an optional GPG key fingerprint (skipped when already provided via env or saved config). Hooks run in order: existing-file conflict guard (`run_before_00-conflicts`) → prerequisite checks/install (`run_once_before_00-prereqs`) → managed config + externals (apply) → Homebrew (`run_onchange_after_00`) → mise packages (`run_onchange_after_01`) → service activation (GPG preset `run_onchange_after_02`, Tailscale `run_onchange_after_03`). Binaries are detected at execution time, so freshly installed tools are found.
 
+Chezmoi installs the mise binary to `~/.local/bin/mise` from `.chezmoiexternals/mise.toml.tmpl` when that file is missing. The template downloads one pinned GitHub release — the same version CI sets as `MISE_VERSION` — and verifies `checksum.sha256` against that release's `SHASUMS256.txt` for Linux and macOS, on x86-64 and ARM64. The asset URL is immutable, so `refreshPeriod` is `0s`.
+
 Prerequisites:
 
 - Network access
@@ -114,7 +116,7 @@ DevPod is supported via `.chezmoiexternals/devpod.toml`, which ensures the DevPo
 - **Editor**: [Neovim](https://neovim.io/) (LazyVim-based), with plugins and extras
 - **Terminal**: [WezTerm](https://wezfurlong.org/wezterm/), [alacritty](https://alacritty.org/)
 - **Multiplexers**: tmux, zellij
-- **Tools**: Managed with [mise](https://mise.jdx.dev/) (see `dot_config/mise/mise.toml`)
+- **Tools**: Managed with [mise](https://mise.jdx.dev/) (see `dot_config/mise/mise.toml`). The mise binary is the pinned external described above.
 - **Kubernetes**: k9s with custom skin
 - **Fonts**: DepartureMono (auto-installed)
 
@@ -131,7 +133,7 @@ DevPod is supported via `.chezmoiexternals/devpod.toml`, which ensures the DevPo
 
 ## Dependency updates
 
-[Renovate](https://docs.renovatebot.com/) (`renovate.json`) opens weekly pull requests for mise tool pins in `dot_config/mise/mise.toml` and for GitHub Actions. `dot_config/mise/mise.lock` sits next to that config, so a pin bump includes the lock update. Neovim's `dot_config/nvim/lazy-lock.json` and font URLs under `.chezmoiexternals/` (Departure Mono) are not covered and stay manual.
+[Renovate](https://docs.renovatebot.com/) (`renovate.json`) opens weekly pull requests for mise tool pins in `dot_config/mise/mise.toml` and for GitHub Actions. `dot_config/mise/mise.lock` sits next to that config, so a pin bump includes the lock update. Neovim's `dot_config/nvim/lazy-lock.json`, font URLs under `.chezmoiexternals/` (Departure Mono), and the mise binary pin in `.chezmoiexternals/mise.toml.tmpl` stay manual. Bump that pin by copying the raw-binary checksums from the release `SHASUMS256.txt` and setting the same version as `MISE_VERSION` in `.github/workflows/ci.yml`. `tests/template-checks/check.sh` fails if those two versions differ.
 
 ---
 

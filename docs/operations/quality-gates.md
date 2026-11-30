@@ -12,10 +12,11 @@ Before merging to main, verify:
 
 ## CI Enforcement
 
-| Gate            | Enforced By                      | Details             |
-| --------------- | -------------------------------- | ------------------- |
-| Shell scripts   | reviewdog/action-shellcheck      | All `*.sh` files    |
-| Markdown        | reviewdog/action-markdownlint    | All `*.md` files    |
+| Gate            | Enforced By                      | Details                                          |
+| --------------- | -------------------------------- | ------------------------------------------------ |
+| Shell scripts   | reviewdog/action-shellcheck      | All `*.sh` files                                 |
+| Markdown        | reviewdog/action-markdownlint    | All `*.md` files                                 |
+| mise version    | tests/template-checks/check.sh   | External `$version` equals CI `MISE_VERSION`     |
 
 ## Manual checks (not automated)
 

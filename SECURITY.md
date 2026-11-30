@@ -16,7 +16,7 @@ This repo manages personal dotfiles and configuration. It does NOT run productio
 ## External dependencies
 
 - **chezmoi** — dotfile manager. Installed via setup script or existing package manager.
-- **mise** — tool version manager. Tools pinned in `dot_config/mise/mise.toml`.
+- **mise** — tool version manager. The binary is a checksum-pinned GitHub release (`.chezmoiexternals/mise.toml.tmpl`, same version as CI). Tool versions are pinned in `dot_config/mise/mise.toml`.
 - **Homebrew** — package manager for macOS/Linux. Brewfile referenced from chezmoiscripts.
 
 ## CI security
