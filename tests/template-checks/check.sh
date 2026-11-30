@@ -48,18 +48,22 @@ FAILED_FILES=()
 # Mise binary pin: the chezmoi external and CI must download the same release.
 # Checksums stay in the external; this only stops the version strings drifting.
 check_mise_version_pin() {
-  local mise_ext ci_file ext_vers ci_vers ext_n ci_n plat
+  local mise_ext ci_file ext_vers ci_vers ext_n ci_n plat dollar url_needle
+  # Octal keeps a literal "$" out of the source so shellcheck does not treat it as an expansion.
+  dollar=$(printf '\044')
   mise_ext="$REPO/.chezmoiexternals/mise.toml.tmpl"
   ci_file="$REPO/.github/workflows/ci.yml"
-  ext_vers="$(grep -oE '\$version := "v[0-9]+\.[0-9]+\.[0-9]+"' "$mise_ext" | sed -E 's/.*"([^"]+)".*/\1/' | sort -u || true)"
+  # The assignment is "$version := ..."; the leading "$" is omitted so it is not an end anchor.
+  ext_vers="$(grep -oE 'version := "v[0-9]+\.[0-9]+\.[0-9]+"' "$mise_ext" | sed -E 's/.*"([^"]+)".*/\1/' | sort -u || true)"
   ci_vers="$(grep -oE 'MISE_VERSION=v[0-9]+\.[0-9]+\.[0-9]+' "$ci_file" | sed -E 's/^MISE_VERSION=//' | sort -u || true)"
   ext_n="$(printf '%s\n' "$ext_vers" | grep -c . || true)"
   ci_n="$(printf '%s\n' "$ci_vers" | grep -c . || true)"
   if [ "$ext_n" -ne 1 ] || [ "$ci_n" -ne 1 ] || [ "$ext_vers" != "$ci_vers" ]; then
     FAILED_FILES+=("mise version pin: .chezmoiexternals/mise.toml.tmpl [${ext_vers:-missing}] != .github/workflows/ci.yml MISE_VERSION [${ci_vers:-missing}]")
   fi
-  if ! grep -F -q 'releases/download/{{ $version }}/mise-{{ $version }}-' "$mise_ext"; then
-    FAILED_FILES+=(".chezmoiexternals/mise.toml.tmpl download URL must use \$version")
+  url_needle="releases/download/{{ ${dollar}version }}/mise-{{ ${dollar}version }}-"
+  if ! grep -F -q "$url_needle" "$mise_ext"; then
+    FAILED_FILES+=(".chezmoiexternals/mise.toml.tmpl download URL must use ${dollar}version")
   fi
   if ! grep -F -q 'checksum.sha256' "$mise_ext"; then
     FAILED_FILES+=(".chezmoiexternals/mise.toml.tmpl missing checksum.sha256")
