@@ -40,6 +40,7 @@ jobs:
       - name: Check mise.lock matches pins
         run: |
           set -euo pipefail
+          # Same release as $version in .chezmoiexternals/mise.toml.tmpl.
           curl -fsSL https://mise.run | MISE_VERSION=v2026.11.15 sh
           mise="$HOME/.local/bin/mise"
           "$mise" --version

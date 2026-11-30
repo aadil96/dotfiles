@@ -45,6 +45,38 @@ mkdir -p "$RENDER_DIR" "$SHELL_DIR"
 
 FAILED_FILES=()
 
+# Mise binary pin: the chezmoi external and CI must download the same release.
+# Checksums stay in the external; this only stops the version strings drifting.
+check_mise_version_pin() {
+  local mise_ext ci_file ext_vers ci_vers ext_n ci_n plat dollar url_needle
+  # Octal keeps a literal "$" out of the source so shellcheck does not treat it as an expansion.
+  dollar=$(printf '\044')
+  mise_ext="$REPO/.chezmoiexternals/mise.toml.tmpl"
+  ci_file="$REPO/.github/workflows/ci.yml"
+  # The assignment is "$version := ..."; the leading "$" is omitted so it is not an end anchor.
+  ext_vers="$(grep -oE 'version := "v[0-9]+\.[0-9]+\.[0-9]+"' "$mise_ext" | sed -E 's/.*"([^"]+)".*/\1/' | sort -u || true)"
+  ci_vers="$(grep -oE 'MISE_VERSION=v[0-9]+\.[0-9]+\.[0-9]+' "$ci_file" | sed -E 's/^MISE_VERSION=//' | sort -u || true)"
+  ext_n="$(printf '%s\n' "$ext_vers" | grep -c . || true)"
+  ci_n="$(printf '%s\n' "$ci_vers" | grep -c . || true)"
+  if [ "$ext_n" -ne 1 ] || [ "$ci_n" -ne 1 ] || [ "$ext_vers" != "$ci_vers" ]; then
+    FAILED_FILES+=("mise version pin: .chezmoiexternals/mise.toml.tmpl [${ext_vers:-missing}] != .github/workflows/ci.yml MISE_VERSION [${ci_vers:-missing}]")
+  fi
+  url_needle="releases/download/{{ ${dollar}version }}/mise-{{ ${dollar}version }}-"
+  if ! grep -F -q "$url_needle" "$mise_ext"; then
+    FAILED_FILES+=(".chezmoiexternals/mise.toml.tmpl download URL must use ${dollar}version")
+  fi
+  if ! grep -F -q 'checksum.sha256' "$mise_ext"; then
+    FAILED_FILES+=(".chezmoiexternals/mise.toml.tmpl missing checksum.sha256")
+  fi
+  for plat in linux-x64 linux-arm64 macos-x64 macos-arm64; do
+    if ! grep -F -q "\"${plat}\"" "$mise_ext"; then
+      FAILED_FILES+=(".chezmoiexternals/mise.toml.tmpl missing checksum for ${plat}")
+    fi
+  done
+}
+
+check_mise_version_pin
+
 # --- step 0: init-template / config render ---------------------------------------
 set +e
 ( cd "$REPO" && DOTFILES_NONINTERACTIVE=1 GIT_USER_NAME=T GIT_USER_EMAIL=t@e \
@@ -54,11 +86,17 @@ set -e
 if [ "$INIT_RC" -ne 0 ]; then
   echo "Verdict: FAIL"
   echo "  - chezmoi init (config generation) failed: $(tail -2 "$TH/init.log" | tr '\n' ' ')"
+  for f in "${FAILED_FILES[@]}"; do
+    echo "  - $f"
+  done
   exit 1
 fi
 [ -f "$XDG_CONFIG_HOME/chezmoi/chezmoi.toml" ] || {
   echo "Verdict: FAIL"
   echo "  - chezmoi init completed but config missing at \$XDG_CONFIG_HOME/chezmoi/chezmoi.toml"
+  for f in "${FAILED_FILES[@]}"; do
+    echo "  - $f"
+  done
   exit 1
 }
 

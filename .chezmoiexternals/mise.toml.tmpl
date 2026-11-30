@@ -1,12 +1,33 @@
-{{- /* Only fetch when the binary is missing so a self-updated mise is not downgraded by a stale cache */ -}}
+{{- /* Install ~/.local/bin/mise only when it is missing, so a self-updated binary is left alone.
+       $version matches MISE_VERSION in .github/workflows/ci.yml (template-checks enforce that).
+       Checksums are the raw binaries in that release's SHASUMS256.txt.
+       Release assets say x64 where chezmoi says amd64, and macos where chezmoi says darwin.
+       The asset URL is immutable, so refreshPeriod stays 0s (never re-download). */ -}}
 {{- if not (stat (printf "%s/.local/bin/mise" (env "HOME"))) }}
+{{- $version := "v2026.11.15" -}}
 {{- $os := .chezmoi.os -}}
 {{- if eq $os "darwin" -}}
 {{- $os = "macos" -}}
+{{- end -}}
+{{- $arch := .chezmoi.arch -}}
+{{- if eq $arch "amd64" -}}
+{{- $arch = "x64" -}}
+{{- end -}}
+{{- $id := printf "%s-%s" $os $arch -}}
+{{- $checksums := dict
+      "linux-x64" "e73c31d180fce11e0852f354f112b1b0d7412f666d725fe3fbb39d1dfb147676"
+      "linux-arm64" "db26d03190c2b49d6f625f95dce2ce637f534fb50b4aff2ad8432cce6ae3d411"
+      "macos-x64" "786f2446947a9cf9441c592eb7a7c0789cd2c2a0942b8d4d9238ce6ae04baabe"
+      "macos-arm64" "ea7a9f1d75156348bfd334c784c9a6e5c29f9e9edf4567555d552ce3d48a571d"
+-}}
+{{- $checksum := index $checksums $id -}}
+{{- if not $checksum -}}
+{{- fail (printf "mise %s has no pinned checksum for %s" $version $id) -}}
 {{- end }}
 [".local/bin/mise"]
     type = "file"
     executable = true
-    url = "https://mise.jdx.dev/mise-latest-{{$os}}-{{.chezmoi.arch}}"
-    refreshPeriod = "168h"
+    url = "https://github.com/jdx/mise/releases/download/{{ $version }}/mise-{{ $version }}-{{ $id }}"
+    checksum.sha256 = "{{ $checksum }}"
+    refreshPeriod = "0s"
 {{- end }}
