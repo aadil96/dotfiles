@@ -75,6 +75,107 @@ check_mise_version_pin() {
   done
 }
 
+# Render .chezmoiexternals/mise.toml.tmpl against one throwaway HOME.
+# Sets MISE_RC. The shared test HOME is not used.
+render_mise_external() {
+  local home="$1" out="$2"
+  mkdir -p "$home"
+  set +e
+  (
+    cd "$REPO" &&
+      HOME="$home" \
+        XDG_CONFIG_HOME="$home/.config" \
+        XDG_DATA_HOME="$home/.local/share" \
+        XDG_STATE_HOME="$home/.local/state" \
+        XDG_CACHE_HOME="$home/.cache" \
+        DOTFILES_NONINTERACTIVE=1 \
+        GIT_USER_NAME=T \
+        GIT_USER_EMAIL=t@e \
+        DOTFILES_TEST_SKIP_PACKAGES=1 \
+        timeout 30 "$CHEZ" execute-template --source "$REPO" \
+        <"$REPO/.chezmoiexternals/mise.toml.tmpl" >"$out" 2>"$out.err"
+  )
+  MISE_RC=$?
+  set -e
+}
+
+write_fake_mise() {
+  local home="$1" body="$2"
+  mkdir -p "$home/.local/bin"
+  printf '%s\n' "$body" >"$home/.local/bin/mise"
+  chmod +x "$home/.local/bin/mise"
+}
+
+# Missing or older than the pin must render the checksummed external.
+# The same version or a newer one must render nothing. A binary that exits
+# non-zero must not fail the render and must be left alone.
+# 2026.9.0 is older than 2026.11.15 numerically and newer as a string, so a
+# lexical compare would leave that binary on the old release.
+check_mise_upgrade_policy() {
+  local mise_ext pin pin_n spec kind rest line expect
+  local case_home case_out shown err body
+  mise_ext="$REPO/.chezmoiexternals/mise.toml.tmpl"
+  pin="$(grep -oE 'version := "v[0-9]+\.[0-9]+\.[0-9]+"' "$mise_ext" | sed -E 's/.*"v([^"]+)".*/\1/' | sort -u || true)"
+  pin_n="$(printf '%s\n' "$pin" | grep -c . || true)"
+  if [ "$pin_n" -ne 1 ]; then
+    FAILED_FILES+=("mise external: upgrade policy needs exactly one \$version")
+    return
+  fi
+
+  for spec in \
+    'missing||install' \
+    'older|2026.1.0 linux-x64|install' \
+    'older-calver|2026.9.0|install' \
+    'newer|2099.1.0|leave' \
+    "equal|${pin} linux-x64|leave" \
+    'broken||leave'
+  do
+    kind="${spec%%|*}"
+    rest="${spec#*|}"
+    line="${rest%%|*}"
+    expect="${rest#*|}"
+    case_home="$TH/mise-policy-$kind"
+    case_out="$TH/mise-policy-$kind.out"
+    rm -rf "$case_home"
+    mkdir -p "$case_home"
+    if [ "$kind" = "broken" ]; then
+      write_fake_mise "$case_home" '#!/bin/sh
+exit 1'
+    elif [ -n "$line" ]; then
+      write_fake_mise "$case_home" "#!/bin/sh
+printf '%s\\n' '$line'"
+    fi
+
+    render_mise_external "$case_home" "$case_out"
+    if [ "$MISE_RC" -ne 0 ]; then
+      err="$(tail -1 "$case_out.err" 2>/dev/null | tr '\n' ' ' || true)"
+      FAILED_FILES+=("mise external: ${kind} render failed: ${err}")
+      continue
+    fi
+
+    if [ "$expect" = "install" ]; then
+      if ! grep -F -q "releases/download/v${pin}/mise-v${pin}-" "$case_out" \
+        || ! grep -F -q 'checksum.sha256 = "' "$case_out" \
+        || ! grep -F -q 'refreshPeriod = "0s"' "$case_out" \
+        || grep -F -q 'mise-latest' "$case_out"; then
+        shown="$(tr '\n' ' ' <"$case_out")"
+        FAILED_FILES+=("mise external: ${kind} (${line:-no binary}) should install pin v${pin}, rendered: ${shown:-<empty>}")
+      fi
+      if [ "$kind" = "older" ] && [ -f "$TH/mise-policy-missing.out" ]; then
+        if ! cmp -s "$TH/mise-policy-missing.out" "$case_out"; then
+          FAILED_FILES+=("mise external: older binary should render the same pin as a missing binary")
+        fi
+      fi
+    else
+      body="$(tr -d '[:space:]' <"$case_out")"
+      if [ -n "$body" ]; then
+        shown="$(tr '\n' ' ' <"$case_out")"
+        FAILED_FILES+=("mise external: ${kind} (${line:-no binary}) should leave the binary alone, rendered: ${shown}")
+      fi
+    fi
+  done
+}
+
 check_mise_version_pin
 
 # --- step 0: init-template / config render ---------------------------------------
@@ -99,6 +200,8 @@ fi
   done
   exit 1
 }
+
+check_mise_upgrade_policy
 
 # render_pass1 <tmpl-file> — noninteractive render with saved config; sets RC1
 render_pass1() {
