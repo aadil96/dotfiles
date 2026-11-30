@@ -1,10 +1,25 @@
-{{- /* Install ~/.local/bin/mise only when it is missing, so a self-updated binary is left alone.
+{{- /* Install ~/.local/bin/mise when it is missing or older than $version.
+       Leave a binary that reports this version or a newer one alone, so a
+       self-update is not downgraded. If --version fails or prints no leading
+       YYYY.M.P, the render still succeeds and that binary is left alone.
+       Compare numerically: 2026.9.0 is older than 2026.11.15.
        $version matches MISE_VERSION in .github/workflows/ci.yml (template-checks enforce that).
        Checksums are the raw binaries in that release's SHASUMS256.txt.
        Release assets say x64 where chezmoi says amd64, and macos where chezmoi says darwin.
-       The asset URL is immutable, so refreshPeriod stays 0s (never re-download). */ -}}
-{{- if not (stat (printf "%s/.local/bin/mise" (env "HOME"))) }}
+       refreshPeriod stays 0s. A pin bump changes the URL, so that release is fetched once. */ -}}
 {{- $version := "v2026.11.15" -}}
+{{- $bin := printf "%s/.local/bin/mise" (env "HOME") -}}
+{{- $install := not (stat $bin) -}}
+{{- if not $install -}}
+{{-   $reported := output "sh" "-c" "\"$1\" --version 2>/dev/null || true" "sh" $bin | trim -}}
+{{-   $have := regexFind "^[0-9]+\\.[0-9]+\\.[0-9]+" $reported -}}
+{{-   if $have -}}
+{{-     if semverCompare (printf "<%s" (trimPrefix "v" $version)) $have -}}
+{{-       $install = true -}}
+{{-     end -}}
+{{-   end -}}
+{{- end -}}
+{{- if $install }}
 {{- $os := .chezmoi.os -}}
 {{- if eq $os "darwin" -}}
 {{- $os = "macos" -}}
