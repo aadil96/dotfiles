@@ -1,9 +1,0 @@
-# Guard before Homebrew resolves macOS-only taps and casks.
-if OS.mac?
-  tap "hashicorp/tap"
-  brew "zsh"
-  cask "hashicorp/tap/hashicorp-vagrant", trusted: true
-
-  cask "claude-code"
-  cask "codex"
-end
