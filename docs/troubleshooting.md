@@ -119,6 +119,21 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - Example: `vagrant` is excluded when absent from configured official repositories; third-party repos are not added automatically.
 - Re-run the installer and inspect the log output if you expect a tool and do not see it.
 
+### Omarchy: `.bashrc`, alacritty or starship config not applied
+
+- **Cause**: On Omarchy (`~/.local/share/omarchy` exists), `.chezmoiignore.tmpl` skips `~/.bashrc`, `~/.config/alacritty/` and `~/.config/starship.toml`. Omarchy owns these files: its `~/.bashrc` sources `~/.local/share/omarchy/default/bash/rc`, and its theme switcher rewrites the terminal and prompt config. Replacing them breaks Omarchy's shell and theming.
+- **Fix**: This is expected. zsh (`~/.zshrc`) is still managed. To manage those three files from this repo anyway, run the apply with `DOTFILES_OMARCHY_MODE=dotfiles`. The conflict guard still stops on each file that differs, so nothing is overwritten without consent.
+
+### Arch/Omarchy: prerequisite install fails with "target not found" or a 404
+
+- **Cause**: The prereqs hook installs with `pacman -S --needed` and does not refresh the sync databases first. Refreshing without upgrading (`pacman -Sy` then `-S`) is a partial upgrade, which Arch does not support, and Omarchy routes upgrades through `omarchy update`.
+- **Fix**: Run a full upgrade (`omarchy update` on Omarchy, `sudo pacman -Syu` on plain Arch), then re-run the install.
+
+### Untracked files in the source checkout appear in `$HOME`
+
+- **Cause**: chezmoi deploys every non-dot entry in the source directory unless `.chezmoiignore.tmpl` excludes it. `.gitignore` does not apply. A local `npm install` in the checkout created `~/node_modules/` this way.
+- **Fix**: `node_modules` and `SESSION_STATE.md` are now ignored. Add any other repo-only working file to `.chezmoiignore.tmpl`. chezmoi does not delete previously deployed copies such as `~/node_modules`; remove them by hand after checking they are not used.
+
 ### systemd units not installed (container/WSL)
 
 - User systemd units under `dot_config/systemd/user/**` are only installed when Linux has a working systemd service manager (`.chezmoiignore.tmpl` checks that PID 1 is systemd).
