@@ -109,7 +109,7 @@ write_fake_mise() {
 # Missing or older than the pin must render the checksummed external.
 # The same version or a newer one must render nothing. A binary that exits
 # non-zero must not fail the render and must be left alone.
-# 2026.9.0 is older than 2026.11.15 numerically and newer as a string, so a
+# 2026.9.0 is older than 2026.12.3 numerically and newer as a string, so a
 # lexical compare would leave that binary on the old release.
 check_mise_upgrade_policy() {
   local mise_ext pin pin_n spec kind rest line expect
