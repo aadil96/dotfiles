@@ -86,9 +86,12 @@ git -C ~/.local/share/chezmoi commit -m 'chore: update Neovim plugin lockfile'
 It never commits and refuses to copy unless the source file is inside a git work
 tree. It also refuses (exit 2) when the source lockfile has staged or unstaged
 changes, and prints the review command: commit or discard those edits before
-adopting the live file, so sync cannot hide work that was never reviewed. After
-the commit, `chezmoi apply` (or `chezmoi update`) moves the same lockfile to
-every machine.
+adopting the live file, so sync cannot hide work that was never reviewed. The
+source path must be a regular file tracked by git that resolves to the path git
+reports; a symlinked lockfile, an untracked file, or a path reached through a
+symlinked parent is refused instead of following the link outside the
+repository. After the commit, `chezmoi apply` (or `chezmoi update`) moves the
+same lockfile to every machine.
 
 ## Check for drift
 

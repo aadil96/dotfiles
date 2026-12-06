@@ -75,6 +75,10 @@ for arg in "$@"; do
     printf '%s\n' "${GIT_STUB_ROOT:?GIT_STUB_ROOT unset}"
     exit 0
   fi
+  if [ "${arg}" = "ls-files" ]; then
+    [ "${GIT_STUB_LS_FILES:-tracked}" != "untracked" ] || exit 1
+    exit 0
+  fi
 done
 exit 0
 STUB
@@ -191,6 +195,7 @@ new_case() { # new_case <name>
   CASE_GIT_ROOT="${CASE_SRC}"
   CASE_GIT_STATUS=""
   CASE_GIT_STATUS_RC=""
+  CASE_GIT_LS_FILES=tracked
   CASE_NVIM_MODE=noop
   CASE_NVIM_FAIL_PASS=""
   CASE_NVIM_DRIFT=""
@@ -246,6 +251,7 @@ run_lock() {
       GIT_STUB_ROOT="${CASE_GIT_ROOT}" \
       GIT_STUB_STATUS="${CASE_GIT_STATUS}" \
       GIT_STUB_STATUS_RC="${CASE_GIT_STATUS_RC}" \
+      GIT_STUB_LS_FILES="${CASE_GIT_LS_FILES}" \
       GIT_STUB_LOG="${CASE_LOG}/git.log" \
       NVIM_STUB_MODE="${CASE_NVIM_MODE}" \
       NVIM_STUB_FAIL_PASS="${CASE_NVIM_FAIL_PASS}" \
@@ -387,6 +393,9 @@ case_sync_copies_without_committing() {
   if ! grep -Fq -- 'status --porcelain -- dot_config/nvim/lazy-lock.json' "${CASE_LOG}/git.log"; then
     CASE_ERR+='; sync did not check the source lockfile for uncommitted changes'
   fi
+  if ! grep -Fq -- 'ls-files --error-unmatch -- dot_config/nvim/lazy-lock.json' "${CASE_LOG}/git.log"; then
+    CASE_ERR+='; sync did not require the source lockfile to be tracked'
+  fi
   if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
     CASE_ERR+='; sync ran a git write command'
   fi
@@ -432,6 +441,60 @@ case_sync_refuses_status_failure() {
   if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
     CASE_ERR+='; refused sync ran a git write command'
   fi
+}
+
+case_sync_refuses_symlinked_source() {
+  new_case sync_symlink_source
+  local fixture before
+  fixture="${CASE_SRC}/dot_config/nvim/lazy-lock.fixture.json"
+  write_lock "${fixture}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  rm -f -- "${SRC_LOCK}"
+  ln -s "${fixture}" "${SRC_LOCK}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  before="$(cksum <"${fixture}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'is not a regular file' 'refusal reason missing'
+  [ "$(cksum <"${fixture}")" = "${before}" ] ||
+    CASE_ERR+='; a symlinked source lockfile still overwrote its target'
+  [ ! -s "${CASE_LOG}/cp.log" ] || CASE_ERR+='; refused sync still copied a file'
+}
+
+case_sync_refuses_untracked_source() {
+  new_case sync_untracked_source
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  CASE_GIT_LS_FILES=untracked
+  local src_before
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'is not tracked by git' 'refusal reason missing'
+  [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] ||
+    CASE_ERR+='; an untracked source lockfile was overwritten'
+}
+
+case_sync_refuses_symlinked_parent() {
+  new_case sync_symlink_parent
+  local outside before
+  outside="${CASE_DIR}/outside/dot_config/nvim"
+  mkdir -p "${outside}"
+  write_lock "${outside}/lazy-lock.json" "alpha.nvim:${SHA_A}"
+  rm -rf -- "${CASE_SRC}/dot_config/nvim"
+  ln -s "${outside}" "${CASE_SRC}/dot_config/nvim"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  before="$(cksum <"${outside}/lazy-lock.json")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'resolves to' 'refusal reason missing'
+  [ "$(cksum <"${outside}/lazy-lock.json")" = "${before}" ] ||
+    CASE_ERR+='; sync wrote through a symlinked parent directory'
 }
 
 case_sync_refuses_outside_work_tree() {
@@ -763,6 +826,9 @@ run_case case_sync_copies_without_committing 'sync copies live to source and nev
 run_case case_sync_refuses_dirty_source 'sync refuses over uncommitted source changes'
 run_case case_sync_refuses_status_failure 'sync refuses when git status fails even with empty output'
 run_case case_sync_refuses_outside_work_tree 'sync outside a git work tree is refused'
+run_case case_sync_refuses_symlinked_source 'sync refuses a symlinked source lockfile and leaves its target alone'
+run_case case_sync_refuses_untracked_source 'sync refuses an untracked source lockfile'
+run_case case_sync_refuses_symlinked_parent 'sync refuses a source path that resolves outside the repository'
 run_case case_restore_converges 'restore converges the live lockfile to the managed one'
 run_case case_restore_final_drift_restores_snapshot 'a post-restore drift exits 3 and restores the pre-run snapshot'
 run_case case_status_rejects_malformed_json 'a malformed lockfile is rejected, not treated as empty'

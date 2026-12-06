@@ -1672,6 +1672,41 @@ case_stage_zip() {
   finish_case "${name}"
 }
 
+case_stage_zip_pattern_members() {
+  local name="stage selects ZIP members literally when their names contain unzip wildcards"
+  local base="${WORK}/stage-zip-pattern" out rc dest
+  if ! command -v zip >/dev/null 2>&1 || ! command -v unzip >/dev/null 2>&1; then
+    skip "${name} (zip or unzip not available)"
+    return
+  fi
+  mkdir -p "${base}/src"
+  printf 'bracket\n' > "${base}/src/notes[1].txt"
+  printf 'glob\n' > "${base}/src/a*?.txt"
+  printf 'plain\n' > "${base}/src/plain.txt"
+  ( cd "${base}/src" && zip -q "${base}/archive.zip" 'notes[1].txt' 'a*?.txt' plain.txt ) >/dev/null 2>&1 || {
+    skip "${name} (could not build a zip with wildcard member names)"
+    return
+  }
+
+  # Bulk extraction (the default) and per-entry extraction must both escape the
+  # member names: unzip reads them as patterns, so `notes[1].txt` would exit 11.
+  for mode in bulk per-entry; do
+    dest="${base}/${mode}"
+    if [[ "${mode}" = "per-entry" ]]; then
+      out="$(DOTFILES_MIGRATE_THROTTLE_MS=1 "${SCRIPT}" stage "${base}/archive.zip" "${dest}" 2>&1)"
+    else
+      out="$("${SCRIPT}" stage "${base}/archive.zip" "${dest}" 2>&1)"
+    fi
+    rc=$?
+    expect_eq "${rc}" 0 "exit status (${mode})"
+    expect_eq "$(stage_status "${dest}")" validated "status (${mode})"
+    expect_eq "$(stage_files "${dest}")" $'a*?.txt\nnotes[1].txt\nplain.txt' "exact file set (${mode})"
+    expect_eq "$(cat "${dest}/tree/notes[1].txt" 2>/dev/null)" bracket "bracket member content (${mode})"
+    expect_eq "$(cat "${dest}/tree/a*?.txt" 2>/dev/null)" glob "wildcard member content (${mode})"
+  done
+  finish_case "${name}"
+}
+
 case_stage_uppercase_extension() {
   local name="stage validates an archive with an uppercase extension (portable lowercase helper)"
   local base="${WORK}/stage-upper" dest="${WORK}/stage-upper/dest" out rc src
@@ -3333,6 +3368,7 @@ case_stage_corrupt_before_tree
 case_stage_progress
 case_stage_encrypted_zip
 case_stage_zip
+case_stage_zip_pattern_members
 case_stage_uppercase_extension
 case_stage_zstd
 case_stage_zst_zip

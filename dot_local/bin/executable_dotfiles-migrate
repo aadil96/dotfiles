@@ -2331,6 +2331,20 @@ stage_extract() {
   stage_write_status extracted
 }
 
+# Escape unzip pattern metacharacters so an archive member is selected as the
+# literal name it was listed as. `unzip` treats the file arguments as wildcard
+# patterns, so `notes[1].txt` matches nothing (exit 11) and `a*?.txt` would match
+# several members. Only the selection argument is escaped; paths written to disk
+# keep their real names.
+unzip_member_pattern() {
+  local name="$1"
+  name="${name//\\/\\\\}"
+  name="${name//\*/\\*}"
+  name="${name//\?/\\?}"
+  name="${name//\[/\\[}"
+  printf '%s\n' "${name}"
+}
+
 stage_extract_per_entry() {
   local entry original index count=0 rc stop throttle one_list="${STAGE_STATE}/tmp/entry.txt"
   local total="${#STAGE_REMAINING_ORIG[@]}"
@@ -2344,7 +2358,7 @@ stage_extract_per_entry() {
     rc=0
     case "${STAGE_KIND}" in
       zip | zst_zip)
-        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "${original}" >/dev/null 2>&1 || rc=$?
+        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "$(unzip_member_pattern "${original}")" >/dev/null 2>&1 || rc=$?
         ;;
       *)
         printf '%s\n' "${original}" > "${one_list}"
@@ -2373,7 +2387,7 @@ stage_extract_bulk() {
   local entry line count=0 start=0 end=0 index=0 total="${#STAGE_REMAINING_ORIG[@]}" rc=0
   local list="${STAGE_STATE}/tmp/entries.txt" row chunk_rows=""
   local progress_batch=""
-  local -a chunk=() pipe_rc=()
+  local -a chunk=() pipe_rc=() pattern_chunk=()
 
   printf '%s\n' "${STAGE_REMAINING_ORIG[@]}" > "${list}"
 
@@ -2383,8 +2397,12 @@ stage_extract_bulk() {
         end=$((start + 100))
         (( end > total )) && end=$total
         chunk=("${STAGE_REMAINING_ORIG[@]:start:end-start}")
+        pattern_chunk=()
+        for entry in "${chunk[@]}"; do
+          pattern_chunk+=("$(unzip_member_pattern "${entry}")")
+        done
         rc=0
-        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "${chunk[@]}" >/dev/null 2>&1 || rc=$?
+        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "${pattern_chunk[@]}" >/dev/null 2>&1 || rc=$?
         if (( rc != 0 )); then
           stage_fail "extraction failed (unzip exit ${rc})"
           exit 1

@@ -190,6 +190,11 @@ case "${1:-}" in
           ( bash -c 'trap "" TERM; exec -a "$0" sleep 30' "$mark" ) &
           while :; do sleep 1; done
           ;;
+        leader-exits-child-ignores-term)
+          mark="${MISE_STUB_MARKER:?MISE_STUB_MARKER unset}"
+          ( bash -c 'trap "" TERM; exec -a "$0" sleep 30' "$mark" ) &
+          wait
+          ;;
         fail-then-ok)
           counter="${MISE_STUB_WHOLE_COUNTER:?MISE_STUB_WHOLE_COUNTER unset}"
           n="$(cat "$counter" 2>/dev/null || echo 0)"
@@ -941,6 +946,33 @@ case_pkg_portable_kill_after_ignored_term() {
   fi
 }
 
+# --- case: leader exits on TERM but its child ignores it ---------------------
+# The old grace loop watched only the leader, so a leader that exited on TERM
+# skipped the KILL and left the TERM-ignoring child running for a retry to
+# overlap. The bound must follow the process group and KILL it.
+case_pkg_portable_leader_exits_child_survives() {
+  new_pkg_case pkg_portable_leader_exit
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing
+  CASE_WHOLE=leader-exits-child-ignores-term
+  CASE_INSTALL_TIMEOUT=1
+  CASE_KILL_GRACE=1
+  CASE_MARKER="$CASE_LOG/attempt-marker"
+  CASE_PATH="$CASE_BIN:$(minimal_bin_path)"
+  local started=$SECONDS
+  run_pkg_hook
+  local elapsed=$((SECONDS - started))
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'ignored TERM; sending KILL' \
+    'a child that outlived the leader was not escalated to KILL'
+  [ "$elapsed" -lt 25 ] || CASE_ERR+="; the attempt was not terminated (${elapsed}s)"
+  if pgrep -f -- "$CASE_MARKER" >/dev/null 2>&1; then
+    CASE_ERR+="; the leader's TERM-ignoring child is still running"
+    pkill -KILL -f -- "$CASE_MARKER" 2>/dev/null || true
+  fi
+}
+
 # --- case: setsid present -> the pid poll still enforces the bound ----------
 # The old runner checked the process group before setsid had created it, left
 # the loop at once, and waited forever. This drives the extracted function
@@ -1205,6 +1237,7 @@ run_case case_pkg_portable_bound 'without GNU timeout the portable bound stops a
 run_case case_pkg_gnu_timeout_kill_after 'GNU timeout is given kill-after and an explicit TERM signal'
 run_case case_pkg_portable_kills_group 'the portable bound kills a sleeping child with the attempt group'
 run_case case_pkg_portable_kill_after_ignored_term 'an attempt that ignores TERM is KILLed after the grace period'
+run_case case_pkg_portable_leader_exits_child_survives 'a TERM-ignoring child is KILLed after its leader exits'
 run_case case_pkg_portable_setsid_pid_poll 'with setsid present the pid poll still enforces the bound'
 run_case case_symlink_ancestor 'a target reached through a symlink is refused'
 run_case case_symlink_parent_missing_target 'a missing target under a symlinked parent names the parent as the cause'

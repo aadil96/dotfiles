@@ -458,6 +458,30 @@ cmd_sync() {
   esac
   rel="${src#"${repo_root}"/}"
 
+  # A committed symlink would make `cp` follow the link and overwrite whatever
+  # file it points at outside the repository, so the source must be a real file.
+  if [[ -L "${src}" || ! -f "${src}" ]]; then
+    die 2 "the managed lockfile (${src}) is not a regular file; refusing to copy"
+  fi
+  # An untracked file is not dotfiles-owned content: copying over it would edit
+  # local scratch state instead of a reviewed lockfile.
+  if ! git -C "${repo_root}" ls-files --error-unmatch -- "${rel}" >/dev/null 2>&1; then
+    die 2 "the managed lockfile is not tracked by git (${rel}); refusing to copy"
+  fi
+  # Even a regular tracked file can resolve elsewhere when a parent component is
+  # a symlink; only the path git tracks may receive the copy.
+  local src_dir_phys src_resolved repo_phys
+  if ! src_dir_phys="$(cd -- "$(dirname -- "${src}")" && pwd -P)"; then
+    die 2 "the managed lockfile (${src}) cannot be resolved; refusing to copy"
+  fi
+  src_resolved="${src_dir_phys%/}/$(basename -- "${src}")"
+  if ! repo_phys="$(cd -- "${repo_root}" && pwd -P)"; then
+    die 2 "the git work tree (${repo_root}) cannot be resolved; refusing to copy"
+  fi
+  if [[ "${src_resolved}" != "${repo_phys%/}/${rel}" ]]; then
+    die 2 "the managed lockfile (${src}) resolves to ${src_resolved}, not the repository path ${repo_phys%/}/${rel}; refusing to copy"
+  fi
+
   # A copy over uncommitted source edits would hide work that was never
   # reviewed. Only a successful, empty status means clean: a git failure with
   # empty output would otherwise read as "no changes" and copy anyway.
