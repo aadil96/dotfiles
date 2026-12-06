@@ -27,7 +27,7 @@
 - **Cause:** the OpenCode checkout (`~/.config/opencode`) is gone, but chezmoi still records that it wrote that target. A missing directory whose last-written state says it was a directory counts as a dirty target, so apply asks for confirmation instead of cloning it again.
 - **Fix:** re-run the install one-liner (or `chezmoi apply`). The `run_before_01-externals` hook prepares the missing checkout before apply runs, so no prompt appears:
   - a missing target is created as an empty directory, and chezmoi's own `git clone` lands in it;
-  - a leftover empty directory (an interrupted clone) is cloned by the hook, and apply's `git pull --ff-only` then succeeds;
+  - a leftover empty directory (an interrupted clone) is cloned by the hook (shallow, and bounded when `timeout` is available), and apply's `git pull --ff-only` then succeeds;
   - a real checkout is left completely alone, so **local changes inside a real checkout are never touched**, and apply's own pull decides what to do with them.
 - If the path holds content that is not a git checkout, the hook stops before apply, names the path, keeps the content, and prints two recovery options: move it aside (`mv <path> <path>.backup-<timestamp>`) or keep a copy elsewhere and remove it, then re-run. Nothing is ever deleted or moved automatically.
 - The hook cannot clear chezmoi's recorded state from inside apply: the outer apply holds the persistent-state lock, so a nested `chezmoi state delete` fails with `timeout obtaining persistent state lock`. That is why recovery works through the checkout. The targeted reset is still available when no apply is running, and is equivalent:
@@ -46,6 +46,12 @@
 - **Cause:** the pre-apply recovery hook creates an empty directory so chezmoi's own `git clone` can land without the dirty-target prompt. When the external is not due for a refresh yet (`refreshPeriod`), chezmoi skips the clone and the directory stays empty until the next due run.
 - **Fix:** the `run_after_99-externals-cleanup` hook runs after every apply and removes a git-repo external directory that is still empty (no `.git`, no entries). The removal is logged as `CLEANUP: removed empty external directory <path>`. The next apply that is due creates the directory again and clones into it, so the state heals itself.
 - Non-empty directories, real checkouts and symlinks are never removed; the hook is idempotent and exits 0 even when there is nothing to clean. To populate the external now, run `chezmoi apply --refresh-externals`.
+
+### External recovery clone times out or fails
+
+- **Symptom:** `chezmoi apply` stops with `[portable-install] ERROR: git clone timed out after 300s for external <path>` or `ERROR: git clone failed for external <path>`.
+- **Cause:** a git-repo external directory exists and is empty (an interrupted clone). The pre-apply hook clones it so apply can pull. The clone is shallow: it replays that external's `.clone` args when they are set (OpenCode is `--depth 1`) and uses `--depth 1` when they are not (`zsh-autosuggestions`). It is bounded with `timeout --foreground` for 300 seconds so a stalled network cannot hang apply. Set `DOTFILES_EXTERNAL_CLONE_TIMEOUT` to a number of seconds to change the bound. A machine without GNU `timeout` (stock macOS) runs this clone without a bound.
+- **Fix:** check network access and re-run the install one-liner. On timeout or failure the hook removes the partial clone directory it created and leaves the pre-existing empty directory in place, so the next run retries the clone. To place it by hand, run `git clone` with that external's clone args into the empty directory, then `chezmoi apply`.
 
 ### Re-running a one-shot hook (run_once)
 

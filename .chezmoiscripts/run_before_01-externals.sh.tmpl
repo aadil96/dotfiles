@@ -33,17 +33,22 @@
 #                        branch below clones it.
 #     empty directory -> chezmoi already chose "pull", which fails outside a
 #                        repository (leftover from an interrupted clone), so
-#                        clone it here and let apply's pull succeed. This
-#                        recovery clone is a plain `git clone`; the external's
-#                        own `.clone` args are not replayed.
+#                        clone it here and let apply's pull succeed. The clone
+#                        replays that external's `.clone` args (OpenCode is
+#                        `--depth 1`); an external with none still gets
+#                        `--depth 1`. It runs under `timeout --foreground`
+#                        (300s, or DOTFILES_EXTERNAL_CLONE_TIMEOUT) when
+#                        `timeout` exists, and unbounded when it does not.
 #     other content   -> stop BEFORE apply can prompt, and touch nothing.
 #     symlinked path  -> stop before writing anything: a target reached through
 #                        an existing symlink component (the target itself
 #                        included) is refused so recovery never creates or
 #                        clones through a link.
 #
-# This hook never deletes, moves, or rewrites an external's contents. It only
-# creates an empty target or clones into one that is already empty.
+# This hook never deletes or rewrites a pre-existing external directory. It
+# creates an empty target, or clones into a temporary directory it creates and
+# then moves that checkout into an already-empty target. On timeout or failure
+# it removes only that temporary directory.
 #
 # Known limitation: .chezmoiignore is not evaluated here (it needs chezmoi's
 # template renderer). No git-repo external target in this repo is ignored; if
@@ -63,13 +68,13 @@ fi
 
 # --- collect git-repo externals from .chezmoiexternal.toml + .chezmoiexternals/
 #
-# Emits one line per git-repo external: "<source file>\t<target>\t<url>".
+# Emits one line per git-repo external:
+# "<source file>\t<target>\t<url>\t<clone args>".
 # A top-level section header ["<target>"] opens a record and the section's own
-# type/url keys fill it in. Sub-tables such as ["<target>".clone] and
-# ["<target>".pull] are not settings of the external itself, so they end the
-# record and their keys are ignored. Go template directives match none of these
-# patterns and are skipped, which is why an unrendered template cannot be
-# mistaken for a target.
+# type/url keys fill it in. The ["<target>".clone] sub-table contributes its
+# args (unit-separated, 0x1c); ["<target>".pull] and every other sub-table are
+# ignored. Go template directives match none of these patterns and are skipped,
+# which is why an unrendered template cannot be mistaken for a target.
 read_externals() {
   local files=() f
   if [ -f "$SRC/.chezmoiexternal.toml" ]; then
@@ -91,31 +96,75 @@ read_externals() {
       if (quote == 0) return ""
       return substr(line, 1, quote - 1)
     }
+    function header_key(line,   q) {
+      sub(/^[[:space:]]*\[\"/, "", line)
+      q = index(line, "\"")
+      if (q == 0) return ""
+      return substr(line, 1, q - 1)
+    }
+    function header_suffix(line,   q, rest) {
+      sub(/^[[:space:]]*\[\"/, "", line)
+      q = index(line, "\"")
+      if (q == 0) return "?"
+      rest = substr(line, q + 1)
+      sub(/[[:space:]]*(#.*)?$/, "", rest)
+      if (rest == "]") return ""
+      if (substr(rest, 1, 1) == "." && substr(rest, length(rest), 1) == "]")
+        return substr(rest, 2, length(rest) - 2)
+      return "?"
+    }
+    # Quoted strings from a one-line TOML array, joined by ASCII 0x1c.
+    # An argument that itself contains a tab or 0x1c is dropped: the record
+    # format cannot carry it, and the caller then uses the shallow default.
+    function parse_args(line,   out, tok) {
+      out = ""
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      while (match(line, /"([^"\\]|\\.)*"/)) {
+        tok = substr(line, RSTART + 1, RLENGTH - 2)
+        gsub(/\\"/, "\"", tok)
+        gsub(/\\\\/, "\\", tok)
+        if (index(tok, "\t") || index(tok, "\034")) return ""
+        if (out != "") out = out "\034"
+        out = out tok
+        line = substr(line, RSTART + RLENGTH)
+      }
+      return out
+    }
     function flush() {
-      if (cur != "" && type == "git-repo") printf "%s\t%s\t%s\n", fname, cur, url
+      if (cur != "" && type == "git-repo") printf "%s\t%s\t%s\t%s\n", fname, cur, url, clone_args
       cur = ""
       type = ""
       url = ""
       fname = ""
+      clone_args = ""
+      in_clone = 0
     }
     /^[[:space:]]*\[/ {
-      flush()
       h = $0
       sub(/^[[:space:]]*/, "", h)
-      if (h ~ /^\["[^"]*"\][[:space:]]*(#.*)?$/) {
-        sub(/^\["/, "", h)
-        sub(/"\][[:space:]]*(#.*)?$/, "", h)
-        cur = h
+      key = header_key(h)
+      suffix = header_suffix(h)
+      if (cur != "" && key == cur && suffix != "" && suffix != "?") {
+        in_clone = (suffix == "clone") ? 1 : 0
+        next
+      }
+      flush()
+      if (suffix == "") {
+        cur = key
         fname = FILENAME
       }
       next
     }
     /^[[:space:]]*type[[:space:]]*=/ {
-      if (cur != "" && type == "") type = value_of($0)
+      if (cur != "" && type == "" && in_clone == 0) type = value_of($0)
       next
     }
     /^[[:space:]]*url[[:space:]]*=/ {
-      if (cur != "" && url == "") url = value_of($0)
+      if (cur != "" && url == "" && in_clone == 0) url = value_of($0)
+      next
+    }
+    /^[[:space:]]*args[[:space:]]*=/ {
+      if (in_clone == 1 && clone_args == "") clone_args = parse_args($0)
       next
     }
     END { flush() }
@@ -165,7 +214,7 @@ symlink_component() { # symlink_component <rel-target>
 # Collecting problems first keeps the failure message honest ("nothing was
 # modified") even when several externals are involved.
 problems=()
-while IFS=$'\t' read -r src_file rel url; do
+while IFS=$'\t' read -r src_file rel url _; do
   [ -n "$rel" ] || continue
   case "/$rel/" in
     //* | */../*)
@@ -222,8 +271,164 @@ if [ "${#problems[@]}" -gt 0 ]; then
   exit 1
 fi
 
+# Recovery clone bound. GNU `timeout --foreground` stops a stalled clone
+# (default 300s; DOTFILES_EXTERNAL_CLONE_TIMEOUT overrides, in seconds).
+# `--foreground` keeps the clone in the foreground process group so a TTY
+# prompt is not stopped by SIGTTIN. `--kill-after` ends a clone that ignores
+# TERM. Hosts without `timeout` (stock macOS) run the clone unbounded.
+CLONE_TIMEOUT="${DOTFILES_EXTERNAL_CLONE_TIMEOUT:-300}"
+case "$CLONE_TIMEOUT" in
+  '' | *[!0-9]*) CLONE_TIMEOUT=300 ;;
+esac
+if [ "$CLONE_TIMEOUT" -eq 0 ]; then
+  CLONE_TIMEOUT=300
+fi
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD="$(command -v timeout)"
+else
+  TIMEOUT_CMD=""
+fi
+
+# Remove a temporary clone directory this hook created. Refuses the external's
+# own directory, anything outside DEST, and any path whose name is not the
+# temporary prefix, so a pre-existing directory is never deleted.
+remove_partial_clone() { # remove_partial_clone <dir> <preexisting-target>
+  local dir="$1" preexisting="$2" base
+  [ -n "$dir" ] || return 1
+  base="$(basename -- "$dir")"
+  case "$base" in
+    .dotfiles-external-clone.*) ;;
+    *)
+      log "ERROR: refusing to remove unexpected path $dir"
+      return 1
+      ;;
+  esac
+  case "$dir" in
+    "$preexisting" | "$preexisting"/*)
+      log "ERROR: refusing to remove pre-existing external directory $dir"
+      return 1
+      ;;
+  esac
+  if [ "${dir#"$DEST"/}" = "$dir" ]; then
+    log "ERROR: refusing to remove $dir outside the destination"
+    return 1
+  fi
+  if [ -L "$dir" ]; then
+    log "ERROR: refusing to remove symlink $dir"
+    return 1
+  fi
+  rm -rf -- "$dir"
+}
+
+# Move a finished clone into the pre-existing empty target. On a partial move,
+# put those entries back so the target stays empty, then fail.
+move_clone_into() { # move_clone_into <stage> <target>
+  local stage="$1" target="$2" entry base
+  local -a entries=() moved=()
+  local restore_dot=0 restore_null=0
+  if ! shopt -q dotglob; then
+    restore_dot=1
+  fi
+  if ! shopt -q nullglob; then
+    restore_null=1
+  fi
+  shopt -s dotglob nullglob
+  entries=("$stage"/*)
+  if [ "$restore_dot" -eq 1 ]; then
+    shopt -u dotglob
+  fi
+  if [ "$restore_null" -eq 1 ]; then
+    shopt -u nullglob
+  fi
+  if [ "${#entries[@]}" -eq 0 ]; then
+    return 1
+  fi
+  for entry in "${entries[@]}"; do
+    base="$(basename -- "$entry")"
+    if [ -z "$base" ] || [ "$base" = "." ] || [ "$base" = ".." ]; then
+      return 1
+    fi
+    if ! mv -- "$entry" "$target/$base"; then
+      if [ "${#moved[@]}" -gt 0 ]; then
+        for base in "${moved[@]}"; do
+          mv -- "$target/$base" "$stage/" 2>/dev/null || true
+        done
+      fi
+      return 1
+    fi
+    moved+=("$base")
+  done
+  return 0
+}
+
+report_clone_failure() { # report_clone_failure <rc> <target> <url> <stage> <removed 0|1>
+  local rc="$1" target="$2" url="$3" stage="$4" removed="$5"
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    log "ERROR: git clone timed out after ${CLONE_TIMEOUT}s for external $target"
+  else
+    log "ERROR: git clone failed for external $target"
+  fi
+  if [ "$removed" -eq 1 ]; then
+    log "The partial clone directory created for this recovery was removed."
+  else
+    log "ERROR: the partial clone directory $stage could not be removed."
+  fi
+  log "The existing directory at $target was left in place."
+  log "Re-run the install, or clone $url into it yourself."
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    log "Override the bound with DOTFILES_EXTERNAL_CLONE_TIMEOUT (seconds)."
+  fi
+}
+
+# Clone into a directory this hook creates, then move the checkout into the
+# pre-existing empty target. A timeout or failure deletes only that temporary
+# directory.
+recover_empty_checkout() { # recover_empty_checkout <target> <url> [clone args...]
+  local target="$1" url="$2"
+  shift 2
+  # An empty "$@" under `set -u` is an unbound expansion on bash 3.2 (macOS).
+  local -a clone_args=()
+  if [ "$#" -gt 0 ]; then
+    clone_args=("$@")
+  fi
+  local parent stage rc=0 removed=0
+  if [ "${#clone_args[@]}" -eq 0 ]; then
+    clone_args=(--depth 1)
+  fi
+  parent="$(dirname -- "$target")"
+  stage="$(mktemp -d "$parent/.dotfiles-external-clone.XXXXXX")" || {
+    log "ERROR: cannot create a temporary directory to clone external $target"
+    log "Check permissions on $parent, then re-run the install."
+    exit 1
+  }
+  log "RECOVER: cloning external $target into its existing empty directory"
+  if [ -n "$TIMEOUT_CMD" ]; then
+    "$TIMEOUT_CMD" --foreground --kill-after=10s --signal=TERM "$CLONE_TIMEOUT" \
+      git clone "${clone_args[@]}" "$url" "$stage" || rc=$?
+  else
+    git clone "${clone_args[@]}" "$url" "$stage" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
+    if remove_partial_clone "$stage" "$target"; then
+      removed=1
+    fi
+    report_clone_failure "$rc" "$target" "$url" "$stage" "$removed"
+    exit 1
+  fi
+  if ! move_clone_into "$stage" "$target"; then
+    if remove_partial_clone "$stage" "$target"; then
+      removed=1
+    fi
+    report_clone_failure 1 "$target" "$url" "$stage" "$removed"
+    exit 1
+  fi
+  if ! remove_partial_clone "$stage" "$target"; then
+    log "NOTE: temporary clone directory $stage could not be removed; the checkout at $target is in place"
+  fi
+}
+
 # --- phase 2: act ------------------------------------------------------------
-while IFS=$'\t' read -r src_file rel url; do
+while IFS=$'\t' read -r src_file rel url clone_field; do
   [ -n "$rel" ] || continue
   target="$DEST/$rel"
 
@@ -240,12 +445,11 @@ while IFS=$'\t' read -r src_file rel url; do
       log "Install git, then re-run the install."
       exit 1
     fi
-    log "RECOVER: cloning external $target into its existing empty directory"
-    if ! git clone "$url" "$target"; then
-      log "ERROR: git clone failed for external $target"
-      log "Nothing else was modified. Recover by removing $target, then re-run"
-      log "the install, or clone $url into it yourself."
-      exit 1
+    if [ -n "$clone_field" ]; then
+      IFS=$'\034' read -r -a recovery_clone_args <<< "$clone_field"
+      recover_empty_checkout "$target" "$url" "${recovery_clone_args[@]}"
+    else
+      recover_empty_checkout "$target" "$url"
     fi
     continue
   fi
