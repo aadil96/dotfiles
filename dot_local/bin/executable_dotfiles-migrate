@@ -3,9 +3,10 @@
 #
 # This build implements `stage` (resumable validated archive extraction),
 # `rebase-links` (rewrite symlinks that point at a previous home directory),
-# `gpg-restore`, and `verify` (credential health and AgentMemory health). The
-# remaining subcommands (inventory, merge-report) are dispatched as
-# placeholders so later changes can fill them in without reshaping the CLI.
+# `inventory` (required-target and retired-service report), `gpg-restore`, and
+# `verify` (credential health and AgentMemory health). `merge-report` is
+# dispatched as a placeholder so a later change can fill it in without
+# reshaping the CLI.
 #
 # Rules:
 #   - anything that changes files defaults to a dry run; --apply opts in.
@@ -209,7 +210,18 @@ Commands:
       old one. Refuses (exit 2) when <root> is $HOME or a parent of it.
       Exit codes: 0 every link classified, 3 a link was skipped or undecided.
 
-  inventory <root>                                            (planned)
+  inventory <root> [--old-home PATH] [--new-home PATH] [--map OLD=NEW]...
+      Read-only required-target report for a staged tree. Every symlink target
+      is resolved against the staged tree and this host, grouped by component
+      (gstack, CUA Driver, legacy Snap, OpenClaw, AgentMemory, other), and
+      printed as REQUIRED TARGET | STATUS | NOTE. Supported replacement
+      layouts (current mise and AgentMemory installs) and --map prefix
+      mappings satisfy an old path instead of reporting it missing. Links and
+      unit files that would re-enable a retired service are marked
+      DO NOT ENABLE. Nothing is enabled, started, or written.
+      Exit codes: 0 every target resolves, 3 a target is missing or a retired
+      service is referenced.
+
   merge-report <staged> <live> [--conflicts-dir DIR]           (planned)
 
 Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
@@ -2014,6 +2026,354 @@ cmd_rebase_links() {
   log "Verdict: every symlink is classified (exit 0)"
 }
 
+# --- inventory ---------------------------------------------------------------
+#
+# A restored link can point at something the backup never contained: optional
+# runtime support, a driver, or a service the target host retired. Inventory
+# resolves every requirement before anything is applied and never writes,
+# enables, or starts anything.
+
+INVENTORY_ROOT=""
+INVENTORY_OLD_HOME=""
+INVENTORY_NEW_HOME=""
+INVENTORY_MAPS=()
+INVENTORY_ROWS=()
+INVENTORY_TOTAL=0
+INVENTORY_TREE=0
+INVENTORY_LIVE=0
+INVENTORY_MAPPED=0
+INVENTORY_MISSING=0
+INVENTORY_RETIRED=0
+
+# Component rules, tried in order against the absolute target path. The first
+# match wins; `other` is the fallback. Extend by adding a row.
+INVENTORY_COMPONENT_RULES=(
+  "gstack|*/.gstack/*"
+  "gstack|*/gstack/*"
+  "cua-driver|*cua-driver*"
+  "cua-driver|*CUA Driver*"
+  "snap|/snap/*"
+  "snap|/var/snap/*"
+  "snap|*snapd*"
+  "openclaw|*openclaw*"
+  "agentmemory|*agentmemory*"
+)
+
+# Retired services: matched against link targets and unit file paths. These are
+# reported DO NOT ENABLE; nothing here is ever started or enabled.
+INVENTORY_RETIRED_RULES=(
+  "/snap/*|Snap mounts are retired on this host"
+  "/var/snap/*|Snap data is retired on this host"
+  "*/snap/*.mount|Snap mount units are retired"
+  "*snapd.service|snapd is retired and must not be enabled"
+  "*snapd.socket|snapd is retired and must not be enabled"
+  "*snapd.seeded.service|snapd is retired and must not be enabled"
+)
+
+# Supported replacement layouts. A target from an old per-user install is
+# satisfied by the package manager's current layout. Rows are
+# "component|glob relative to the new home|subdirectory".
+INVENTORY_REPLACEMENT_RULES=(
+  "openclaw|.local/share/mise/installs/*openclaw*/*|bin"
+  "openclaw|.local/share/mise/installs/*openclaw*/*|"
+  "openclaw|.local/share/mise/installs/*openclaw*|bin"
+  "openclaw|.local/share/openclaw|bin"
+  "agentmemory|.local/share/mise/installs/*agentmemory*/*|bin"
+  "agentmemory|.local/share/mise/installs/*agentmemory*/*|"
+  "agentmemory|.local/share/mise/installs/*agentmemory*|"
+  "agentmemory|.agentmemory|bin"
+  "agentmemory|.agentmemory|packages/mcp"
+)
+
+INVENTORY_COMPONENTS=(gstack cua-driver snap openclaw agentmemory other)
+
+inv_component() {
+  local path="$1" rule component pattern
+  for rule in "${INVENTORY_COMPONENT_RULES[@]}"; do
+    IFS='|' read -r component pattern <<< "${rule}"
+    # shellcheck disable=SC2254
+    case "${path}" in
+      ${pattern}) printf '%s\n' "${component}"; return 0 ;;
+    esac
+  done
+  printf 'other\n'
+}
+
+inv_retired_reason() {
+  local path="$1" rule pattern reason
+  for rule in "${INVENTORY_RETIRED_RULES[@]}"; do
+    IFS='|' read -r pattern reason <<< "${rule}"
+    # shellcheck disable=SC2254
+    case "${path}" in
+      ${pattern}) printf '%s\n' "${reason}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+inv_apply_maps() {
+  local path="$1" entry old new suffix
+  for entry in ${INVENTORY_MAPS[@]+"${INVENTORY_MAPS[@]}"}; do
+    old="${entry%%=*}"
+    new="${entry#*=}"
+    [[ -n "${old}" && -n "${new}" ]] || continue
+    path_is_under "${path}" "${old}" || continue
+    suffix="$(path_suffix "${path}" "${old}")"
+    if [[ -z "${suffix}" ]]; then
+      printf '%s\n' "${new}"
+    else
+      printf '%s/%s\n' "${new%/}" "${suffix}"
+    fi
+    return 0
+  done
+  return 1
+}
+
+inv_replacement() {
+  local component="$1" basename="$2" rule comp relglob sub dir candidate
+  for rule in "${INVENTORY_REPLACEMENT_RULES[@]}"; do
+    IFS='|' read -r comp relglob sub <<< "${rule}"
+    [[ "${comp}" == "${component}" ]] || continue
+    while IFS= read -r dir; do
+      [[ -n "${dir}" ]] || continue
+      for candidate in "${dir}${sub:+/${sub}}/${basename}" "${dir}/${basename}"; do
+        if [[ -e "${candidate}" ]]; then
+          printf '%s\n' "${candidate}"
+          return 0
+        fi
+      done
+    done < <(compgen -G "${INVENTORY_NEW_HOME}/${relglob}" 2>/dev/null | LC_ALL=C sort)
+  done
+  return 1
+}
+
+inv_record() {
+  local component="$1" target="$2" status="$3" note="${4:-}"
+  note="${note//|//}"
+  note="${note//$'\n'/ }"
+  INVENTORY_ROWS+=("${component}|${target}|${status}|${note}")
+  INVENTORY_TOTAL=$((INVENTORY_TOTAL + 1))
+  case "${status}" in
+    "present in tree") INVENTORY_TREE=$((INVENTORY_TREE + 1)) ;;
+    "present live") INVENTORY_LIVE=$((INVENTORY_LIVE + 1)) ;;
+    "mapped to "*) INVENTORY_MAPPED=$((INVENTORY_MAPPED + 1)) ;;
+    missing) INVENTORY_MISSING=$((INVENTORY_MISSING + 1)) ;;
+    retired) INVENTORY_RETIRED=$((INVENTORY_RETIRED + 1)) ;;
+  esac
+}
+
+inv_resolve() {
+  local link_abs="$1" raw="$2" target component retired mapped candidate
+  local suffix rebased replacement base
+
+  if [[ "${raw}" == /* ]]; then
+    target="$(norm_abs "${raw}")" || target="${raw}"
+  elif ! target="$(norm_abs "$(dirname "${link_abs}")/${raw}")"; then
+    inv_record "$(inv_component "${raw}")" "${raw}" "missing" \
+      "relative target escapes the staged tree"
+    return
+  fi
+
+  component="$(inv_component "${target}")"
+  if retired="$(inv_retired_reason "${target}")"; then
+    inv_record "${component}" "${target}" "retired" "DO NOT ENABLE: ${retired}"
+    return
+  fi
+
+  if mapped="$(inv_apply_maps "${target}")"; then
+    if [[ -e "${mapped}" ]]; then
+      inv_record "${component}" "${target}" "mapped to ${mapped}" "explicit --map"
+    else
+      inv_record "${component}" "${target}" "missing" "explicit --map ${mapped} does not exist"
+    fi
+    return
+  fi
+
+  if path_is_under "${target}" "${INVENTORY_ROOT}" \
+      && [[ -e "${target}" || -L "${target}" ]]; then
+    inv_record "${component}" "${target}" "present in tree" "relative target inside the staged tree"
+    return
+  fi
+
+  if path_is_under "${target}" "${INVENTORY_NEW_HOME}"; then
+    if candidate="$(home_to_tree "${INVENTORY_ROOT}" "${INVENTORY_NEW_HOME}" "${target}")" \
+        && [[ -e "${candidate}" || -L "${candidate}" ]]; then
+      inv_record "${component}" "${target}" "present in tree" "matches the new home layout"
+      return
+    fi
+  fi
+
+  if [[ -e "${target}" || -L "${target}" ]]; then
+    inv_record "${component}" "${target}" "present live" ""
+    return
+  fi
+
+  if [[ -n "${INVENTORY_OLD_HOME}" ]] && path_is_under "${target}" "${INVENTORY_OLD_HOME}"; then
+    suffix="$(path_suffix "${target}" "${INVENTORY_OLD_HOME}")"
+    rebased="${INVENTORY_NEW_HOME%/}${suffix:+/${suffix}}"
+    if candidate="$(home_to_tree "${INVENTORY_ROOT}" "${INVENTORY_NEW_HOME}" "${rebased}")" \
+        && [[ -e "${candidate}" || -L "${candidate}" ]]; then
+      inv_record "${component}" "${target}" "present in tree" "rebased path ${rebased} is staged"
+      return
+    fi
+  fi
+
+  base="$(basename "${target}")"
+  if replacement="$(inv_replacement "${component}" "${base}")"; then
+    inv_record "${component}" "${target}" "mapped to ${replacement}" "supported replacement layout"
+    return
+  fi
+
+  inv_record "${component}" "${target}" "missing" \
+    "not in the staged tree, not on this host, and no ${component} replacement layout"
+}
+
+inv_scan_units() {
+  local file reason rel
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] || continue
+    reason="$(inv_retired_reason "${file}")" || continue
+    rel="${file#"${INVENTORY_ROOT%/}/"}"
+    inv_record "snap" "unit:${rel}" "retired" "DO NOT ENABLE: ${reason} (unit file in the staged tree)"
+  done < <(find "${INVENTORY_ROOT}" -mindepth 1 -type f -name 'snapd*' -print | LC_ALL=C sort)
+}
+
+inv_print_table() {
+  local component row comp target status note printed
+  for component in "${INVENTORY_COMPONENTS[@]}"; do
+    printed=0
+    for row in ${INVENTORY_ROWS[@]+"${INVENTORY_ROWS[@]}"}; do
+      IFS='|' read -r comp target status note <<< "${row}"
+      [[ "${comp}" == "${component}" ]] || continue
+      if (( printed == 0 )); then
+        log ""
+        log "${component}"
+        printf '  %-52s | %-16s | %s\n' "REQUIRED TARGET" "STATUS" "NOTE"
+        printf '  %s\n' "-----------------------------------------------------+------------------+------"
+        printed=1
+      fi
+      printf '  %-52s | %-16s | %s\n' "${target}" "${status}" "${note}"
+    done
+  done
+}
+
+inv_print_followups() {
+  local row comp target status note printed=0
+  for row in ${INVENTORY_ROWS[@]+"${INVENTORY_ROWS[@]}"}; do
+    IFS='|' read -r comp target status note <<< "${row}"
+    case "${status}" in
+      missing | retired)
+        if (( printed == 0 )); then
+          log ""
+          log "Manual follow-up:"
+          printed=1
+        fi
+        log "  ${comp}: ${target} — ${note}"
+        ;;
+    esac
+  done
+  if (( printed == 0 )); then
+    log ""
+    log "Manual follow-up: none"
+  fi
+}
+
+cmd_inventory() {
+  local root="" old_home="" new_home="" mapping link_abs raw
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --old-home)
+        [[ "$#" -ge 2 ]] || die 1 "--old-home requires a path argument"
+        old_home="$2"
+        shift
+        ;;
+      --old-home=*) old_home="${1#*=}" ;;
+      --new-home)
+        [[ "$#" -ge 2 ]] || die 1 "--new-home requires a path argument"
+        new_home="$2"
+        shift
+        ;;
+      --new-home=*) new_home="${1#*=}" ;;
+      --map)
+        [[ "$#" -ge 2 ]] || die 1 "--map requires OLD=NEW"
+        [[ "$2" == *=* ]] || die 1 "--map requires OLD=NEW, got: $2"
+        INVENTORY_MAPS+=("$2")
+        shift
+        ;;
+      --map=*)
+        mapping="${1#*=}"
+        [[ "${mapping}" == *=* ]] || die 1 "--map requires OLD=NEW, got: ${mapping}"
+        INVENTORY_MAPS+=("${mapping}")
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+          root="$1"
+          shift
+        done
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *)
+        [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+        root="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${root}" ]] || die 1 "usage: ${PROG} inventory <root> [--old-home PATH] [--new-home PATH] [--map OLD=NEW]..."
+  [[ -d "${root}" ]] || die 1 "staged tree not found: ${root}"
+  [[ -n "${new_home}" ]] || new_home="${HOME}"
+  [[ "${new_home}" == /* ]] || die 1 "--new-home must be an absolute path"
+  if [[ -n "${old_home}" && "${old_home}" != /* ]]; then
+    die 1 "--old-home must be an absolute path"
+  fi
+
+  INVENTORY_ROOT="$(cd "${root}" && pwd -P)" || die 1 "cannot resolve ${root}"
+  INVENTORY_NEW_HOME="$(norm_abs "${new_home}")" || die 1 "cannot normalize --new-home: ${new_home}"
+  INVENTORY_OLD_HOME=""
+  if [[ -n "${old_home}" ]]; then
+    INVENTORY_OLD_HOME="$(norm_abs "${old_home}")" || die 1 "cannot normalize --old-home: ${old_home}"
+  fi
+
+  log "Root: ${INVENTORY_ROOT}"
+  log "New home: ${INVENTORY_NEW_HOME}"
+  if [[ -n "${INVENTORY_OLD_HOME}" ]]; then
+    log "Old home: ${INVENTORY_OLD_HOME}"
+  fi
+  if [[ "${#INVENTORY_MAPS[@]}" -gt 0 ]]; then
+    log "Explicit mappings: ${INVENTORY_MAPS[*]}"
+  fi
+
+  while IFS= read -r link_abs; do
+    [[ -n "${link_abs}" ]] || continue
+    raw="$(readlink -- "${link_abs}" 2>/dev/null)" || raw=""
+    inv_resolve "${link_abs}" "${raw}"
+  done < <(find "${INVENTORY_ROOT}" -mindepth 1 -type l -print | LC_ALL=C sort)
+
+  inv_scan_units
+  inv_print_table
+  inv_print_followups
+
+  log ""
+  printf 'Summary: %d target(s): %d present in tree, %d present live, %d mapped, %d missing, %d retired\n' \
+    "${INVENTORY_TOTAL}" "${INVENTORY_TREE}" "${INVENTORY_LIVE}" "${INVENTORY_MAPPED}" \
+    "${INVENTORY_MISSING}" "${INVENTORY_RETIRED}"
+
+  if (( INVENTORY_MISSING > 0 || INVENTORY_RETIRED > 0 )); then
+    log "Verdict: partial — a required target is missing or a retired service is referenced (exit 3)"
+    exit 3
+  fi
+  log "Verdict: every required target resolves (exit 0)"
+}
+
 main() {
   [[ "$#" -gt 0 ]] || {
     usage >&2
@@ -2028,8 +2388,9 @@ main() {
     verify) cmd_verify "$@" ;;
     stage) cmd_stage "$@" ;;
     rebase-links) cmd_rebase_links "$@" ;;
-    inventory | merge-report)
-      warn "${command}: not implemented in this build"
+    inventory) cmd_inventory "$@" ;;
+    merge-report)
+      warn "merge-report: not implemented in this build"
       exit 3
       ;;
     -h | --help | help) usage ;;

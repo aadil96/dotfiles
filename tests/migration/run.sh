@@ -929,6 +929,130 @@ case_rebase_needs_old_home() {
   finish_case "${name}"
 }
 
+# --- inventory cases ---------------------------------------------------------
+
+case_inventory_present() {
+  local name="inventory reports a link whose target is staged as present in tree"
+  local base="${WORK}/inv-present" root home out rc
+  mkdir -p "${base}/tree/.config" "${base}/home"
+  printf 'x\n' > "${base}/tree/.config/x"
+  root="${base}/tree"
+  home="${base}/home"
+  ln -s "${home}/.config/x" "${root}/.config/link"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "REQUIRED TARGET" "prints the table header"
+  expect_contains "${out}" "present in tree" "names the status"
+  finish_case "${name}"
+}
+
+case_inventory_missing_gstack() {
+  local name="inventory groups a missing gstack target under its component (exit 3)"
+  local base="${WORK}/inv-gstack" root home out rc
+  mkdir -p "${base}/tree/.config" "${base}/home"
+  root="${base}/tree"
+  home="${base}/home"
+  ln -s "/old/home/.gstack/bin/gstack" "${root}/.config/gstack"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" $'\ngstack\n' "prints a gstack section"
+  expect_contains "${out}" "missing" "names the status"
+  expect_contains "${out}" "Manual follow-up" "lists the follow-up"
+  finish_case "${name}"
+}
+
+case_inventory_replacement() {
+  local name="inventory recognizes current OpenClaw and AgentMemory install layouts"
+  local base="${WORK}/inv-replacement" root home out rc
+  root="${base}/tree"
+  home="${base}/home"
+  mkdir -p "${root}/.config" \
+    "${home}/.local/share/mise/installs/openclaw/1.2.3/bin" \
+    "${home}/.agentmemory/bin"
+  printf 'x\n' > "${root}/.config/x"
+  : > "${home}/.local/share/mise/installs/openclaw/1.2.3/bin/openclaw"
+  : > "${home}/.agentmemory/bin/iii"
+  ln -s "/old/home/.local/share/openclaw/bin/openclaw" "${root}/.config/openclaw"
+  ln -s "/old/home/.agentmemory/bin/iii" "${root}/.config/agentmemory"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "mapped to ${home}/.local/share/mise/installs/openclaw/1.2.3/bin/openclaw" \
+    "maps OpenClaw to the mise layout"
+  expect_contains "${out}" "mapped to ${home}/.agentmemory/bin/iii" \
+    "maps AgentMemory to its current layout"
+  if [[ "${out}" == *"| missing"* ]]; then
+    CASE_ERR+="; a supported replacement layout was reported missing"
+  fi
+  finish_case "${name}"
+}
+
+case_inventory_retired() {
+  local name="inventory marks a retired Snap service DO NOT ENABLE (exit 3)"
+  local base="${WORK}/inv-retired" root home out rc
+  root="${base}/tree"
+  home="${base}/home"
+  mkdir -p "${root}/.config/systemd/user" "${home}"
+  ln -s "/lib/systemd/system/snapd.service" "${root}/.config/snapd"
+  printf '[Unit]\nDescription=test\n' > "${root}/.config/systemd/user/snapd.service"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" $'\nsnap\n' "prints a snap section"
+  expect_contains "${out}" "retired" "names the status"
+  expect_contains "${out}" "DO NOT ENABLE" "states the instruction"
+  expect_contains "${out}" "unit:" "reports the unit file in the tree"
+  finish_case "${name}"
+}
+
+case_inventory_map() {
+  local name="inventory resolves a missing target through an explicit --map"
+  local base="${WORK}/inv-map" root home out rc
+  root="${base}/tree"
+  home="${base}/home"
+  mkdir -p "${root}/.config" "${root}/mapped" "${home}"
+  : > "${root}/mapped/tool"
+  ln -s "/opt/legacy/tool" "${root}/.config/legacy"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status without a mapping"
+  expect_contains "${out}" "missing" "names the missing target"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" \
+    --map "/opt/legacy=${root}/mapped" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status with a mapping"
+  expect_contains "${out}" "mapped to ${root}/mapped/tool" "prints the mapping"
+  expect_contains "${out}" "explicit --map" "names the mapping source"
+  finish_case "${name}"
+}
+
+case_inventory_all_resolved() {
+  local name="inventory exits 0 when every required target resolves"
+  local base="${WORK}/inv-all" root home out rc
+  root="${base}/tree"
+  home="${base}/home"
+  mkdir -p "${root}/.config" "${home}/.agentmemory/bin"
+  printf 'x\n' > "${root}/.config/x"
+  : > "${home}/.agentmemory/bin/iii"
+  ln -s x "${root}/.config/relative"
+  ln -s "/old/home/.agentmemory/bin/iii" "${root}/.config/agentmemory"
+
+  out="$("${SCRIPT}" inventory "${root}" --new-home "${home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "Manual follow-up: none" "reports no follow-up"
+  expect_contains "${out}" "Verdict: every required target resolves" "prints the verdict"
+  finish_case "${name}"
+}
+
 # --- main --------------------------------------------------------------------
 
 if ! command -v gpg >/dev/null 2>&1; then
@@ -995,6 +1119,13 @@ case_rebase_escape
 case_rebase_preserved
 case_rebase_cycle
 case_rebase_needs_old_home
+
+case_inventory_present
+case_inventory_missing_gstack
+case_inventory_replacement
+case_inventory_retired
+case_inventory_map
+case_inventory_all_resolved
 
 printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
 [[ "${FAIL}" -eq 0 ]]

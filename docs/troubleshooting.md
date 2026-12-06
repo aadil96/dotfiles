@@ -309,3 +309,15 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   ```
 
   Only links whose old-home target exists after the rewrite are changed; escaping, dangling, and cyclic targets are listed with a reason and left alone. Full rules are in [Symlink and path rebase](operations/migration.md#symlink-and-path-rebase).
+
+### Restored symlink points at a missing component
+
+- **Symptom**: after a restore, a link resolves to nothing, or a restore would re-enable `snapd` or another service the host no longer runs. Typical targets are gstack runtime support, the CUA Driver, or a legacy Snap path.
+- **Cause**: the archive did not carry that component, the component now installs somewhere else, or the service is retired on the target host. A link can be valid on the old machine and have no counterpart here.
+- **Fix**: inventory the staged tree before applying it:
+
+  ```sh
+  dotfiles-migrate inventory "$HOME/migration/staging/tree" --old-home "/home/<old-user>"
+  ```
+
+  Read `Manual follow-up`: a missing target means copy it from the old machine, install the package, or add `--map OLD=NEW`. A `retired` row marked `DO NOT ENABLE` means the entry must be removed or relinked, never enabled. Current OpenClaw and AgentMemory install layouts are recognised automatically. Full rules are in [Dependency and retired-service inventory](operations/migration.md#dependency-and-retired-service-inventory).

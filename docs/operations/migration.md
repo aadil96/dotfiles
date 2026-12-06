@@ -26,7 +26,7 @@ Rules that apply to every section:
 
 - [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock)
 - [Staging the archive safely](#staging-the-archive-safely)
-- Inventory (planned)
+- [Dependency and retired-service inventory](#dependency-and-retired-service-inventory)
 - [Symlink and path rebase](#symlink-and-path-rebase)
 - [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
 - [Credential health after restore](#credential-health-after-restore)
@@ -717,6 +717,114 @@ An explicit probe is available when the client command is known:
 dotfiles-migrate verify --agentmemory --mcp-cmd "$(mise which agentmemory-mcp)"
 ```
 
+## Dependency and retired-service inventory
+
+A restore copies links and unit files that were valid on the old machine and are
+not necessarily valid on this one: optional runtime support that was never
+backed up, a driver that was installed separately, or a service the target host
+retired. `dotfiles-migrate inventory` resolves every required target before
+anything is applied, so a missing dependency is a reported row rather than a
+broken link discovered weeks later.
+
+Run it after [staging](#staging-the-archive-safely) and before
+[rebase-links](#symlink-and-path-rebase) or copying the tree into the live home.
+It is read-only: it never writes, enables, starts, or downloads anything.
+
+```sh
+dotfiles-migrate inventory "$HOME/migration/staging/tree" \
+  --old-home "/home/<old-user>"
+```
+
+`--old-home` lets a target recorded under the old home be matched against the
+staged tree. `--new-home` defaults to `$HOME`.
+
+### Reading the inventory table
+
+Every target is grouped by component, then printed as
+`REQUIRED TARGET | STATUS | NOTE`:
+
+```text
+gstack
+  REQUIRED TARGET                                | STATUS    | NOTE
+  -----------------------------------------------+-----------+------------------------------
+  /home/old-me/.gstack/bin/gstack                | missing   | not in the staged tree, ...
+
+openclaw
+  REQUIRED TARGET                                | STATUS    | NOTE
+  -----------------------------------------------+-----------+------------------------------
+  /home/old-me/.local/share/openclaw/bin/openclaw | mapped to /home/me/.local/share/mise/installs/openclaw/1.2.3/bin/openclaw | supported replacement layout
+```
+
+The components are `gstack`, `cua-driver`, `snap`, `openclaw`, `agentmemory`,
+and `other` for everything else. A component with no targets is omitted.
+
+| Status             | Meaning                                                               |
+| ------------------ | --------------------------------------------------------------------- |
+| `present in tree`  | The target exists in the staged tree; the restore is self-contained.  |
+| `present live`     | The target exists on this host; nothing has to be recovered.          |
+| `mapped to <path>` | A replacement layout or an explicit `--map` satisfies the old target. |
+| `missing`          | Nothing in the tree, on this host, or in a known layout provides it.  |
+| `retired`          | The target would re-enable a retired service. See below.              |
+
+A link is resolved in this order: retired check, explicit `--map`, the staged
+tree, this host, the rebased old-home path, then the supported replacement
+layouts. Target contents are never read or executed.
+
+### Supported replacement layouts
+
+Some components changed where they install. Instead of reporting those missing,
+the command recognises the current layout and prints the mapping:
+
+- **OpenClaw** — a mise install such as
+  `~/.local/share/mise/installs/openclaw/<version>/bin/openclaw`, or
+  `~/.local/share/openclaw/bin/`.
+- **AgentMemory** — a mise install, or the current `~/.agentmemory/` layout
+  (`bin/`, `packages/mcp/`).
+
+The rules live in `INVENTORY_REPLACEMENT_RULES` in
+`dot_local/bin/executable_dotfiles-migrate`; add a row there when a component
+moves again.
+
+### Adding a mapping
+
+When a target moved somewhere the script does not know, pass a prefix mapping.
+It applies to every target under the old prefix and is not stored anywhere:
+
+```sh
+dotfiles-migrate inventory "$HOME/migration/staging/tree" \
+  --old-home "/home/<old-user>" \
+  --map "/opt/legacy-tool=$HOME/.local/share/legacy-tool"
+```
+
+The mapping is reported as `mapped to <path>` with `explicit --map` in the note,
+so a report always shows why a target was considered satisfied.
+
+### Retired services: DO NOT ENABLE
+
+`snap` is retired on this host. A link into `/snap/`, `/var/snap/`, or a unit
+file such as `snapd.service` is reported as `retired` and marked
+`DO NOT ENABLE` with the reason. Nothing is stopped, started, enabled, or
+rewritten; the row exists so the service is not silently re-enabled during a
+restore. Remove or relink those entries deliberately, then re-run the inventory.
+
+### Manual follow-up
+
+After the table, `Manual follow-up` repeats every `missing` and `retired` row as
+one line per decision. A target is missing for one of three reasons, and each
+needs a different action:
+
+1. **Never backed up** — copy it from the old machine, or install the package.
+2. **Installed elsewhere on this host** — add a `--map` or a replacement rule.
+3. **Retired intentionally** — delete the link or the unit; do not re-enable it.
+
+### Inventory exit codes
+
+- `0` — every required target resolves (present in tree, present live, or
+  mapped).
+- `1` — usage error, or the tree does not exist.
+- `3` — partial: at least one target is missing, or a retired service is
+  referenced.
+
 ## Symlink and path rebase
 
 A backup made under another account, or under a home path that differs on the
@@ -725,8 +833,9 @@ keeps them; they are not broken files, they are absolute paths that only made
 sense on the old machine. `dotfiles-migrate rebase-links` classifies every link
 in a staged tree and rewrites the ones whose target provably exists.
 
-Run it after [staging](#staging-the-archive-safely) and before the dependency
-inventory or copying anything into the live home.
+Run it after [staging](#staging-the-archive-safely) and before
+[the dependency inventory](#dependency-and-retired-service-inventory) or copying
+anything into the live home.
 
 ```sh
 dotfiles-migrate rebase-links "$HOME/migration/staging/tree" \
