@@ -67,6 +67,7 @@ printf '%s\n' "$*" >>"${GIT_STUB_LOG:?GIT_STUB_LOG unset}"
 for arg in "$@"; do
   if [ "${arg}" = "status" ]; then
     [ -z "${GIT_STUB_STATUS:-}" ] || printf '%s\n' "${GIT_STUB_STATUS}"
+    [ -z "${GIT_STUB_STATUS_RC:-}" ] || exit "${GIT_STUB_STATUS_RC}"
     exit 0
   fi
   if [ "${arg}" = "--show-toplevel" ]; then
@@ -184,6 +185,7 @@ new_case() { # new_case <name>
   CASE_GIT_MODE=repo
   CASE_GIT_ROOT="${CASE_SRC}"
   CASE_GIT_STATUS=""
+  CASE_GIT_STATUS_RC=""
   CASE_NVIM_MODE=noop
   CASE_NVIM_FAIL_PASS=""
   CASE_NVIM_DRIFT=""
@@ -235,6 +237,7 @@ run_lock() {
       GIT_STUB_MODE="${CASE_GIT_MODE}" \
       GIT_STUB_ROOT="${CASE_GIT_ROOT}" \
       GIT_STUB_STATUS="${CASE_GIT_STATUS}" \
+      GIT_STUB_STATUS_RC="${CASE_GIT_STATUS_RC}" \
       GIT_STUB_LOG="${CASE_LOG}/git.log" \
       NVIM_STUB_MODE="${CASE_NVIM_MODE}" \
       NVIM_STUB_FAIL_PASS="${CASE_NVIM_FAIL_PASS}" \
@@ -394,6 +397,28 @@ case_sync_refuses_dirty_source() {
   expect_contains "${CASE_OUT}" 'review: git -C' 'review command missing'
   [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] ||
     CASE_ERR+='; refused sync still overwrote the source lockfile'
+  if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
+    CASE_ERR+='; refused sync ran a git write command'
+  fi
+}
+
+case_sync_refuses_status_failure() {
+  new_case sync_status_failure
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  # git status fails with no output: that must never read as "clean".
+  CASE_GIT_STATUS=""
+  CASE_GIT_STATUS_RC=128
+  local src_before
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'could not verify the source lockfile state with git' \
+    'fixed refusal message missing'
+  [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] ||
+    CASE_ERR+='; a failed git status still overwrote the source lockfile'
   if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
     CASE_ERR+='; refused sync ran a git write command'
   fi
@@ -660,6 +685,7 @@ run_case case_status_branch_differs 'a branch-only difference exits 3 and names 
 run_case case_status_without_chezmoi 'a missing chezmoi is refused'
 run_case case_sync_copies_without_committing 'sync copies live to source and never commits'
 run_case case_sync_refuses_dirty_source 'sync refuses over uncommitted source changes'
+run_case case_sync_refuses_status_failure 'sync refuses when git status fails even with empty output'
 run_case case_sync_refuses_outside_work_tree 'sync outside a git work tree is refused'
 run_case case_restore_converges 'restore converges the live lockfile to the managed one'
 run_case case_restore_final_drift_restores_snapshot 'a post-restore drift exits 3 and restores the pre-run snapshot'

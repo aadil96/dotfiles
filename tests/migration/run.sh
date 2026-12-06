@@ -2150,19 +2150,19 @@ case_stage_force_does_not_chmod_symlinked_tree() {
 }
 
 case_stage_state_file_symlink_not_followed() {
-  local name="stage replaces a symlinked state entry without truncating its target"
-  local base dest fixture_status fixture_error fixture_archive
+  local name="stage replaces symlinked error and digest entries without truncating their targets"
+  local base dest fixture_error fixture_archive
   local archive digest out rc
 
   base="${WORK}/stage-state-file-link"
   dest="${base}/dest"
-  fixture_status="${base}/status-fixture"
   fixture_error="${base}/error-fixture"
   fixture_archive="${base}/archive-fixture"
   mkdir -p "${base}" "${dest}/.dotfiles-migrate"
-  printf 'status-sentinel\n' >"${fixture_status}"
+  # status is a regular entry here: reading a symlinked status is refused by a
+  # separate case, so this one exercises the writes for error.txt and the digest.
+  printf 'status-sentinel\n' >"${dest}/.dotfiles-migrate/status"
   printf 'error-sentinel\n' >"${fixture_error}"
-  ln -s "${fixture_status}" "${dest}/.dotfiles-migrate/status"
   ln -s "${fixture_error}" "${dest}/.dotfiles-migrate/error.txt"
 
   archive="${base}/corrupt.tar.gz"
@@ -2175,12 +2175,8 @@ case_stage_state_file_symlink_not_followed() {
   rc=$?
 
   expect_eq "${rc}" 1 "exit status"
-  expect_eq "$(cat "${fixture_status}")" "status-sentinel" "status symlink target unchanged"
   expect_eq "$(cat "${fixture_error}")" "error-sentinel" "error.txt symlink target unchanged"
   expect_eq "$(cat "${fixture_archive}")" "${digest}" "archive.sha256 symlink target unchanged"
-  if [[ -L "${dest}/.dotfiles-migrate/status" ]]; then
-    CASE_ERR+="; the status entry is still a symlink"
-  fi
   if [[ -L "${dest}/.dotfiles-migrate/error.txt" ]]; then
     CASE_ERR+="; the error.txt entry is still a symlink"
   fi
@@ -2192,6 +2188,81 @@ case_stage_state_file_symlink_not_followed() {
     "integrity check failed" "error.txt entry holds the new failure detail"
   expect_eq "$(tr -d '[:space:]' <"${dest}/.dotfiles-migrate/archive.sha256")" \
     "${digest}" "archive.sha256 entry holds the digest"
+  finish_case "${name}"
+}
+
+case_stage_state_entries_atomic() {
+  local name="stage --resume replaces symlinked manifest, members, and progress without truncating their targets"
+  local base dest fixtures out rc entry
+  base="${WORK}/stage-entry-link"
+  dest="${base}/dest"
+  mkdir -p "${base}"
+
+  # Interrupt after one entry so the state is resumable and already holds a
+  # manifest, a members map, and a per-entry progress file.
+  out="$(DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=1 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "interrupted exit status"
+  expect_eq "$(stage_status "${dest}")" failed "interrupted status"
+
+  fixtures="${base}/fixtures"
+  mkdir -p "${fixtures}"
+  printf 'manifest-marker\n' >"${fixtures}/manifest"
+  printf 'members-marker\n' >"${fixtures}/members"
+  printf 'progress-marker\n' >"${fixtures}/progress"
+  for entry in manifest.txt members.tsv progress.tsv; do
+    rm -f "${dest}/.dotfiles-migrate/${entry}"
+  done
+  ln -s "${fixtures}/manifest" "${dest}/.dotfiles-migrate/manifest.txt"
+  ln -s "${fixtures}/members" "${dest}/.dotfiles-migrate/members.tsv"
+  ln -s "${fixtures}/progress" "${dest}/.dotfiles-migrate/progress.tsv"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "resume exit status"
+  expect_eq "$(stage_status "${dest}")" validated "resume status"
+  expect_eq "$(cat "${fixtures}/manifest")" "manifest-marker" "manifest symlink target unchanged"
+  expect_eq "$(cat "${fixtures}/members")" "members-marker" "members symlink target unchanged"
+  expect_eq "$(cat "${fixtures}/progress")" "progress-marker" "progress symlink target unchanged"
+  for entry in manifest.txt members.tsv progress.tsv; do
+    if [[ -L "${dest}/.dotfiles-migrate/${entry}" ]]; then
+      CASE_ERR+="; ${entry} is still a symlink"
+    elif [[ ! -f "${dest}/.dotfiles-migrate/${entry}" ]]; then
+      CASE_ERR+="; ${entry} is not a regular file"
+    fi
+  done
+  expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "exact file set"
+  finish_case "${name}"
+}
+
+case_stage_status_symlink_not_read() {
+  local name="stage refuses a symlinked status entry and never prints its contents"
+  local base dest fixture out rc
+  base="${WORK}/stage-status-link"
+  dest="${base}/dest"
+  fixture="${base}/status-fixture"
+
+  "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 \
+    || fail "${name} (could not stage the fixture archive)"
+  printf 'STATUS-MARKER-do-not-print\n' >"${fixture}"
+  rm -f "${dest}/.dotfiles-migrate/status"
+  ln -s "${fixture}" "${dest}/.dotfiles-migrate/status"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "refusing to read staging state entry 'status'" \
+    "fixed refusal message"
+  if [[ "${out}" == *"STATUS-MARKER"* ]]; then
+    CASE_ERR+="; the status symlink target contents were printed"
+  fi
+  expect_eq "$(cat "${fixture}")" "STATUS-MARKER-do-not-print" "fixture unchanged"
+  if [[ ! -L "${dest}/.dotfiles-migrate/status" ]]; then
+    CASE_ERR+="; the status entry was replaced instead of refused"
+  fi
   finish_case "${name}"
 }
 
@@ -2415,9 +2486,9 @@ case_rebase_needs_old_home() {
   finish_case "${name}"
 }
 
-case_rebase_fallback_preserves_link() {
-  local name="rebase-links fallback retargets the entry and keeps the original on failure"
-  local base="${WORK}/rebase-fallback" root old new out rc
+case_rebase_refuses_without_replacement() {
+  local name="rebase-links refuses when no atomic replacement primitive exists and keeps the link"
+  local base="${WORK}/rebase-refuse" root old new out rc
   new_rebase_fixture "${base}"
   root="${base}/tree"
   old="${base}/old-home/me"
@@ -2426,27 +2497,46 @@ case_rebase_fallback_preserves_link() {
   printf 'old\n' >"${old}/.config/x"
   ln -s "${old}/.config/x" "${root}/.config/link"
 
-  # (a) Without GNU mv -T the replacement must still retarget the link itself.
-  out="$(DOTFILES_MIGRATE_TEST_NO_MV_T=1 \
+  # No mv -T and no mv -h: there is no safe way to rename over the entry.
+  out="$(DOTFILES_MIGRATE_TEST_NO_MV_T=1 DOTFILES_MIGRATE_TEST_NO_MV_H=1 \
     "${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
   rc=$?
-  expect_eq "${rc}" 0 "fallback exit status"
-  expect_eq "$(readlink "${root}/.config/link")" "${new}/.config/x" \
-    "fallback retargeted the link"
-  expect_eq "$(cat "${old}/.config/x" 2>/dev/null)" "old" "old target intact after success"
+  expect_eq "${rc}" 2 "no-primitive exit status"
+  expect_contains "${out}" "supports neither -T nor -h" "names the missing primitive"
+  expect_eq "$(readlink "${root}/.config/link")" "${old}/.config/x" \
+    "original link is untouched (not retargeted indirectly)"
+  expect_eq "$(cat "${old}/.config/x" 2>/dev/null)" "old" "original target is intact"
+  if [[ -n "$(find "${root}" -maxdepth 2 -name '.dotfiles-migrate-link.*' -print 2>/dev/null)" ]]; then
+    CASE_ERR+="; a temporary replacement link was left behind"
+  fi
+  finish_case "${name}"
+}
 
-  # (b) A failed ln replacement must leave the original link and its target.
-  ln -sfn -- "${old}/.config/x" "${root}/.config/link"
-  out="$(DOTFILES_MIGRATE_TEST_NO_MV_T=1 DOTFILES_MIGRATE_TEST_LN_FAIL=1 \
+case_rebase_failure_keeps_original() {
+  local name="rebase-links keeps the original link and target when the rename fails"
+  local base="${WORK}/rebase-failure" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  mkdir -p "${old}/.config"
+  printf 'old\n' >"${old}/.config/x"
+  ln -s "${old}/.config/x" "${root}/.config/link"
+
+  out="$(DOTFILES_MIGRATE_TEST_MV_FAIL=1 \
     "${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
   rc=$?
   if (( rc == 0 )); then
-    CASE_ERR+="; a forced ln failure exited 0"
+    CASE_ERR+="; a failed replacement exited 0"
   fi
   expect_eq "$(readlink "${root}/.config/link")" "${old}/.config/x" \
     "original link survives a failed replacement"
   expect_eq "$(cat "${old}/.config/x" 2>/dev/null)" "old" \
     "original target survives a failed replacement"
+  expect_contains "${out}" "${root}/.config/link" "names the path that failed"
+  if [[ -n "$(find "${root}" -maxdepth 2 -name '.dotfiles-migrate-link.*' -print 2>/dev/null)" ]]; then
+    CASE_ERR+="; a temporary replacement link was left behind after a failure"
+  fi
   finish_case "${name}"
 }
 
@@ -3102,6 +3192,8 @@ case_stage_resume_requires_tree_identity
 case_stage_refuses_symlinked_state
 case_stage_force_does_not_chmod_symlinked_tree
 case_stage_state_file_symlink_not_followed
+case_stage_state_entries_atomic
+case_stage_status_symlink_not_read
 case_stage_rejects_dash_member
 case_stage_names_sharing_first_word
 
@@ -3113,7 +3205,8 @@ case_rebase_escape
 case_rebase_preserved
 case_rebase_cycle
 case_rebase_needs_old_home
-case_rebase_fallback_preserves_link
+case_rebase_refuses_without_replacement
+case_rebase_failure_keeps_original
 
 case_inventory_present
 case_inventory_missing_gstack

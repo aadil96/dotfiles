@@ -420,8 +420,14 @@ cmd_sync() {
   rel="${src#"${repo_root}"/}"
 
   # A copy over uncommitted source edits would hide work that was never
-  # reviewed. Refuse and print the review command instead.
-  if [[ -n "$(git -C "${repo_root}" status --porcelain -- "${rel}" 2>/dev/null)" ]]; then
+  # reviewed. Only a successful, empty status means clean: a git failure with
+  # empty output would otherwise read as "no changes" and copy anyway.
+  local status_out="" status_rc=0
+  status_out="$(git -C "${repo_root}" status --porcelain -- "${rel}" 2>/dev/null)" || status_rc=$?
+  if (( status_rc != 0 )); then
+    die 2 'could not verify the source lockfile state with git; refusing to copy'
+  fi
+  if [[ -n "${status_out}" ]]; then
     printf '%s: refusing: the source lockfile has uncommitted changes\n' "${PROG}" >&2
     printf 'review: git -C %q diff -- %q\n' "${repo_root}" "${rel}" >&2
     die 2 'commit or discard the source change, then re-run sync'

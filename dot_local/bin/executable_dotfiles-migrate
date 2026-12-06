@@ -114,19 +114,65 @@ make_private_dir() {
 }
 
 # GNU mv -T renames a source over a symlink itself instead of following a link
-# to a directory. Probe once and cache the answer; the test seam forces the
-# portable fallback so both paths are exercised.
+# to a directory. Probe the behavior rather than parsing --help: help text is
+# localized and may be wrapped in formatting. `mv -fT src dst`, with dst a
+# symlink to a directory, leaves dst a regular file and the directory empty;
+# without -T the source is moved inside the directory. The test seam forces the
+# "unsupported" answer so the portable fallback is exercised.
 MV_HAS_T=0
 MV_HAS_T_PROBED=0
 mv_supports_target_dir() {
+  local base src dst target
   if (( MV_HAS_T_PROBED == 0 )); then
     MV_HAS_T_PROBED=1
-    if [[ "${DOTFILES_MIGRATE_TEST_NO_MV_T:-}" != 1 ]] \
-      && mv --help 2>&1 | grep -q -- ' -T'; then
-      MV_HAS_T=1
+    if [[ "${DOTFILES_MIGRATE_TEST_NO_MV_T:-}" != 1 ]]; then
+      base="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-mvt.XXXXXX" 2>/dev/null)" || {
+        return 1
+      }
+      src="${base}/src"
+      dst="${base}/dst"
+      target="${base}/target"
+      mkdir -- "${target}" 2>/dev/null || true
+      if printf 'probe\n' >"${src}" \
+        && ln -s -- "${target}" "${dst}" \
+        && mv -fT -- "${src}" "${dst}" 2>/dev/null \
+        && [[ -f "${dst}" && ! -L "${dst}" ]] \
+        && [[ -z "$(ls -A -- "${target}" 2>/dev/null)" ]]; then
+        MV_HAS_T=1
+      fi
+      rm -rf -- "${base}"
     fi
   fi
   (( MV_HAS_T ))
+}
+
+# BSD mv -h renames a source over a symlink instead of following it. GNU mv has
+# no -h, so probe by actually moving a file onto a probe symlink; a build that
+# rejects the flag leaves both entries in place. The test seam forces the
+# "unsupported" answer so the refusal branch is exercised on any host.
+MV_HAS_H=0
+MV_HAS_H_PROBED=0
+mv_supports_no_dereference() {
+  local base src dst
+  if (( MV_HAS_H_PROBED == 0 )); then
+    MV_HAS_H_PROBED=1
+    if [[ "${DOTFILES_MIGRATE_TEST_NO_MV_H:-}" != 1 ]]; then
+      base="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-mvh.XXXXXX" 2>/dev/null)" || {
+        return 1
+      }
+      src="${base}/src"
+      dst="${base}/dst"
+      if printf 'probe\n' >"${src}" \
+        && ln -s -- "probe-old" "${dst}" \
+        && mv -fh -- "${src}" "${dst}" 2>/dev/null \
+        && [[ -f "${dst}" && ! -L "${dst}" ]] \
+        && [[ "$(cat -- "${dst}" 2>/dev/null)" == "probe" ]]; then
+        MV_HAS_H=1
+      fi
+      rm -rf -- "${base}"
+    fi
+  fi
+  (( MV_HAS_H ))
 }
 
 # True when directory $1 exists and holds at least one entry.
@@ -1469,12 +1515,48 @@ STAGE_INCLUDE_DIRS=0
 # match. A tree dropped at the path without that exact token is foreign.
 readonly STAGE_TREE_ID_NAME=".dotfiles-migrate-tree-id"
 
-stage_status() {
-  if [[ -n "${STAGE_STATE}" && -f "${STAGE_STATE}/status" ]]; then
-    tr -d '[:space:]' < "${STAGE_STATE}/status"
-  else
-    printf 'none'
+# Read one state entry for a decision or a diagnostic. Only a regular entry is
+# read: following a symlink here would print whatever it points at (the status
+# value is echoed in refusal messages). The refusal message is fixed and never
+# includes the entry's contents or its link target.
+stage_read_state_file() {
+  local dir="$1" name="$2" path
+  path="${dir}/${name}"
+  if [[ -L "${path}" ]]; then
+    die 2 "refusing to read staging state entry '${name}': it is a symlink"
   fi
+  if [[ ! -e "${path}" ]]; then
+    return 0
+  fi
+  if [[ ! -f "${path}" ]]; then
+    die 2 "refusing to read staging state entry '${name}': it is not a regular file"
+  fi
+  if ! tr -d '[:space:]' <"${path}" 2>/dev/null; then
+    die 2 "refusing to read staging state entry '${name}': it is unreadable"
+  fi
+}
+
+stage_status() {
+  local value=""
+  if [[ -n "${STAGE_STATE}" ]] \
+    && [[ -e "${STAGE_STATE}/status" || -L "${STAGE_STATE}/status" ]]; then
+    value="$(stage_read_state_file "${STAGE_STATE}" status)" || exit $?
+    [[ -n "${value}" ]] || value=none
+  else
+    value=none
+  fi
+  printf '%s' "${value}"
+}
+
+# Create a fresh 0600 file with an unpredictable name in the state directory.
+# Nothing pre-existing is opened: mktemp fails instead of following a symlink.
+stage_temp_state_file() {
+  local dir="$1" base="$2" tmp
+  tmp="$(mktemp "${dir}/.${base}.XXXXXX" 2>/dev/null)" || {
+    die 1 "could not create a temporary state file in ${dir}"
+  }
+  chmod 600 -- "${tmp}" 2>/dev/null || true
+  printf '%s\n' "${tmp}"
 }
 
 # Replace one state file without ever opening the existing entry for writing.
@@ -1485,10 +1567,7 @@ stage_status() {
 # leaves the old entry in place.
 stage_write_state_file() {
   local dir="$1" name="$2" tmp
-  tmp="$(mktemp "${dir}/.${name}.tmp.XXXXXX" 2>/dev/null)" || {
-    die 1 "could not create a temporary state file in ${dir}"
-  }
-  chmod 600 -- "${tmp}" 2>/dev/null || true
+  tmp="$(stage_temp_state_file "${dir}" "${name}")" || exit $?
   if ! cat > "${tmp}"; then
     rm -f -- "${tmp}"
     die 1 "could not write state file ${dir}/${name}"
@@ -1510,6 +1589,22 @@ stage_write_state_file() {
     rm -f -- "${tmp}"
     die 1 "could not replace state file ${dir}/${name}; the previous entry was left in place"
   fi
+}
+
+# Append to a state file through the same temp+rename path. The previous entry
+# is read only when it is a regular file (a symlink is treated as empty and is
+# replaced, never followed), the combined content is written to a fresh file,
+# and the rename keeps the update atomic. New data arrives on stdin.
+stage_append_state_file() {
+  local dir="$1" name="$2" path old=""
+  path="${dir}/${name}"
+  if [[ -f "${path}" && ! -L "${path}" ]]; then
+    old="$(cat -- "${path}")" || die 1 "could not read state file ${dir}/${name}"
+  fi
+  {
+    [[ -z "${old}" ]] || printf '%s\n' "${old}"
+    cat
+  } | stage_write_state_file "${dir}" "${name}"
 }
 
 stage_write_status() {
@@ -1884,13 +1979,14 @@ stage_reject_symlink_ancestors() {
 stage_build_manifest() {
   local -a names=() types=() details=()
   local name norm reason type i=0 unsafe_count=0 count line noun
-  local manifest_tmp="${STAGE_STATE}/manifest.txt.tmp"
-  local members_tmp="${STAGE_STATE}/members.tsv.tmp"
-  local unsafe_file="${STAGE_STATE}/tmp/unsafe.txt"
+  local manifest_tmp members_tmp unsafe_file
 
-  : > "${manifest_tmp}"
-  : > "${members_tmp}"
-  : > "${unsafe_file}"
+  # Fresh unpredictable names: these are written incrementally below, so they
+  # must never be an existing entry (a symlink would be followed by >>).
+  manifest_tmp="$(stage_temp_state_file "${STAGE_STATE}" manifest.build)" || exit $?
+  members_tmp="$(stage_temp_state_file "${STAGE_STATE}" members.build)" || exit $?
+  unsafe_file="$(stage_temp_state_file "${STAGE_STATE}/tmp" unsafe)" || exit $?
+  CLEANUP_PATHS+=("${manifest_tmp}" "${members_tmp}" "${unsafe_file}")
 
   while IFS= read -r name; do
     names+=("${name}")
@@ -1956,12 +2052,19 @@ stage_build_manifest() {
     exit 2
   fi
 
-  LC_ALL=C sort -u "${manifest_tmp}" -o "${STAGE_STATE}/manifest.txt"
+  # Publish each map through the atomic state writer: manifest.txt and
+  # members.tsv may already exist (a resume), and must never be opened in
+  # place where a symlink could redirect the write.
+  LC_ALL=C sort -u "${manifest_tmp}" \
+    | stage_write_state_file "${STAGE_STATE}" manifest.txt \
+    || die 1 "could not write state file ${STAGE_STATE}/manifest.txt"
   # One mapping per normalized path; first occurrence wins. The mapping is
   # tab-separated, so the key must be split on TAB: the default blank split
   # would use only the first word of a path and collapse distinct names such
   # as "meeting agenda.txt" and "meeting notes.txt".
-  LC_ALL=C sort -t $'\t' -u -k1,1 "${members_tmp}" -o "${STAGE_STATE}/members.tsv"
+  LC_ALL=C sort -t $'\t' -u -k1,1 "${members_tmp}" \
+    | stage_write_state_file "${STAGE_STATE}" members.tsv \
+    || die 1 "could not write state file ${STAGE_STATE}/members.tsv"
   rm -f "${manifest_tmp}" "${members_tmp}" "${unsafe_file}"
 
   # Test-only seam: DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD disables the
@@ -1980,7 +2083,9 @@ stage_build_manifest() {
 }
 
 stage_progress_mode() {
-  [[ -f "${STAGE_STATE}/progress.tsv" ]] || return 0
+  # Only a regular progress file is read; a symlink is treated as absent so its
+  # target is never parsed as this run's progress.
+  [[ -f "${STAGE_STATE}/progress.tsv" && ! -L "${STAGE_STATE}/progress.tsv" ]] || return 0
   awk -F'\t' '$1 == "# mode" { print $2; exit }' "${STAGE_STATE}/progress.tsv"
 }
 
@@ -2063,8 +2168,9 @@ stage_extract() {
   else
     mode=bulk
   fi
-  : > "${STAGE_STATE}/progress.tsv"
-  printf '# mode\t%s\n' "${mode}" > "${STAGE_STATE}/progress.tsv"
+  # Replace the header atomically; progress.tsv may be a leftover symlink from a
+  # tampered or interrupted state directory.
+  printf '# mode\t%s\n' "${mode}" | stage_write_state_file "${STAGE_STATE}" progress.tsv
 
   if [[ "${mode}" == per-entry ]]; then
     stage_extract_per_entry
@@ -2072,7 +2178,7 @@ stage_extract() {
     stage_extract_bulk
   fi
 
-  : > "${STAGE_STATE}/work.complete"
+  printf '1\n' | stage_write_state_file "${STAGE_STATE}" work.complete
   cp -a "${STAGE_WORK}/." "${STAGE_TREE}/" || {
     stage_fail "could not move extracted entries into ${STAGE_TREE}"
     exit 1
@@ -2106,7 +2212,8 @@ stage_extract_per_entry() {
       stage_fail "extraction failed for entry: ${original}" "archive: ${STAGE_ARCHIVE}" "exit: ${rc}"
       exit 1
     fi
-    printf '%d\t%s\n' "${count}" "${entry}" >> "${STAGE_STATE}/progress.tsv"
+    printf '%d\t%s\n' "${count}" "${entry}" \
+      | stage_append_state_file "${STAGE_STATE}" progress.tsv
     printf 'stage: [%d/%d] %s\n' "${count}" "${total}" "${entry}" >&2
 
     if [[ "${throttle}" =~ ^[0-9]+$ ]] && (( throttle > 0 )); then
@@ -2121,7 +2228,8 @@ stage_extract_per_entry() {
 
 stage_extract_bulk() {
   local entry line count=0 start=0 end=0 index=0 total="${#STAGE_REMAINING_ORIG[@]}" rc=0
-  local list="${STAGE_STATE}/tmp/entries.txt"
+  local list="${STAGE_STATE}/tmp/entries.txt" row chunk_rows=""
+  local progress_batch=""
   local -a chunk=() pipe_rc=()
 
   printf '%s\n' "${STAGE_REMAINING_ORIG[@]}" > "${list}"
@@ -2140,19 +2248,26 @@ stage_extract_bulk() {
         fi
         for entry in "${chunk[@]}"; do
           count=$((count + 1))
-          printf '%d\t%s\n' "${count}" "${STAGE_REMAINING_NORM[$index]}" >> "${STAGE_STATE}/progress.tsv"
+          printf -v row '%d\t%s' "${count}" "${STAGE_REMAINING_NORM[$index]}"
+          chunk_rows+="${row}"$'\n'
           index=$((index + 1))
         done
+        printf '%s' "${chunk_rows}" | stage_append_state_file "${STAGE_STATE}" progress.tsv
+        chunk_rows=""
         printf 'stage: [%d/%d] extracted a zip chunk\n' "${end}" "${total}" >&2
         start=$end
       done
       ;;
     *)
+      # The listing loop runs in a subshell, so collect its rows in a fresh
+      # temporary file and publish them with one atomic append afterwards.
+      progress_batch="$(stage_temp_state_file "${STAGE_STATE}/tmp" progress.batch)" || exit $?
+      CLEANUP_PATHS+=("${progress_batch}")
       set +e
       tar "${STAGE_TAR_OPTS[@]}" -xvf "${STAGE_PAYLOAD}" -C "${STAGE_WORK}" -T "${list}" 2>&1 \
         | while IFS= read -r line; do
             count=$((count + 1))
-            printf '%d\t%s\n' "${count}" "${line}" >> "${STAGE_STATE}/progress.tsv"
+            printf '%d\t%s\n' "${count}" "${line}" >> "${progress_batch}"
             printf 'stage: [%d/%d] %s\n' "${count}" "${total}" "${line}" >&2
           done
       pipe_rc=("${PIPESTATUS[@]}")
@@ -2161,6 +2276,8 @@ stage_extract_bulk() {
         stage_fail "extraction failed (tar exit ${pipe_rc[0]})"
         exit 1
       fi
+      cat -- "${progress_batch}" | stage_append_state_file "${STAGE_STATE}" progress.tsv
+      rm -f -- "${progress_batch}"
       ;;
   esac
 }
@@ -2770,40 +2887,40 @@ rebase_record_members() {
   done
 }
 
-# Probe which ln flag replaces the link itself (GNU -n, BSD -h). The probe
-# writes only a temporary name in the same directory and removes it; a build
-# that accepts neither flag returns non-zero so the caller can refuse before
-# touching the original link.
-rebase_ln_flag() {
-  local dir="$1" probe flag
-  probe="${dir}/.dotfiles-migrate-lnprobe.$$"
-  while [[ -e "${probe}" || -L "${probe}" ]]; do
-    probe="${probe}.x"
-  done
-  for flag in n h; do
-    if ln -sf"${flag}" -- "probe-target" "${probe}" 2>/dev/null; then
-      rm -f -- "${probe}" 2>/dev/null || true
-      printf '%s' "${flag}"
-      return 0
-    fi
-    rm -f -- "${probe}" 2>/dev/null || true
-  done
-  return 1
+# Commit a prepared replacement link over the original entry. Only a rename
+# primitive is used: the prepared link is renamed over the entry itself, so the
+# original is never removed before a complete replacement exists. A failure
+# leaves the temporary link removed and the original entry untouched.
+#
+# Test-only seam (inert unless set):
+#   DOTFILES_MIGRATE_TEST_MV_FAIL=1  Fail the rename after the temporary link
+#                                    exists, proving the original survives.
+rebase_commit_link() {
+  local tmp="$1" link_abs="$2"
+  shift 2
+  if [[ "${DOTFILES_MIGRATE_TEST_MV_FAIL:-}" == 1 ]]; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace ${link_abs}: the original link is unchanged"
+  fi
+  if ! mv "$@" -- "${tmp}" "${link_abs}"; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace ${link_abs}: the original link is unchanged"
+  fi
 }
 
-# Replace a link without following it. The replacement is created beside the
-# original first, so an interruption or a failed replacement never leaves the
-# original name missing: nothing removes it before a verified replacement
-# exists. GNU mv -T renames the temporary link over the entry itself. Where mv
-# lacks -T, ln -n / ln -h replaces the link entry (never its target); a build
-# that accepts neither flag is refused before anything is changed.
+# Replace a link without following it or deleting the original first. The
+# replacement is created beside the original. GNU mv -T renames it over the
+# entry; BSD mv -h does the same. A host with neither primitive is refused
+# (exit 2) and the original entry and its target are left exactly as they were.
+# No ln -s replacement is used: ln can unlink the entry before it creates the
+# new link, which would destroy it on failure.
 #
 # Test-only seams (inert unless set):
-#   DOTFILES_MIGRATE_TEST_NO_MV_T=1  Force the non-mv -T replacement path.
-#   DOTFILES_MIGRATE_TEST_LN_FAIL=1  Make the ln replacement fail, proving the
-#                                    original link and target survive.
+#   DOTFILES_MIGRATE_TEST_NO_MV_T=1  Force the portable replacement path.
+#   DOTFILES_MIGRATE_TEST_NO_MV_H=1  Force mv -h to look unsupported, so the
+#                                    no-primitive refusal is exercised.
 rebase_write_link() {
-  local link_abs="$1" new_target="$2" dir tmp old_target flag
+  local link_abs="$1" new_target="$2" dir tmp
   dir="$(dirname "${link_abs}")"
   tmp="${dir}/.dotfiles-migrate-link.$$"
   while [[ -e "${tmp}" || -L "${tmp}" ]]; do
@@ -2811,32 +2928,14 @@ rebase_write_link() {
   done
   ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
   if mv_supports_target_dir; then
-    if ! mv -fT -- "${tmp}" "${link_abs}"; then
-      rm -f -- "${tmp}"
-      die 1 "could not replace ${link_abs}"
-    fi
+    rebase_commit_link "${tmp}" "${link_abs}" -fT
     return 0
   fi
-  if ! flag="$(rebase_ln_flag "${dir}")"; then
+  if ! mv_supports_no_dereference; then
     rm -f -- "${tmp}"
-    die 1 "cannot safely replace ${link_abs}: mv lacks -T and ln accepts neither -n nor -h; nothing was changed"
+    die 2 "cannot safely replace ${link_abs}: mv supports neither -T nor -h; the original link was not changed"
   fi
-  if [[ "${DOTFILES_MIGRATE_TEST_LN_FAIL:-}" == 1 ]]; then
-    rm -f -- "${tmp}"
-    die 1 "test seam: refused to replace ${link_abs}; the original link is unchanged"
-  fi
-  old_target="$(readlink -- "${link_abs}" 2>/dev/null)" || old_target=""
-  if ! ln -sf"${flag}" -- "${new_target}" "${link_abs}"; then
-    # ln can unlink the entry before it creates the replacement. Restore the
-    # original target text when the name is gone; the verified replacement
-    # (tmp) is still present until this point.
-    if [[ -n "${old_target}" && ! -L "${link_abs}" && ! -e "${link_abs}" ]]; then
-      ln -s -- "${old_target}" "${link_abs}" 2>/dev/null || true
-    fi
-    rm -f -- "${tmp}"
-    die 1 "could not replace ${link_abs}"
-  fi
-  rm -f -- "${tmp}"
+  rebase_commit_link "${tmp}" "${link_abs}" -fh
 }
 
 print_rebase_table() {
