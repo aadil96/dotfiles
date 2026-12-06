@@ -105,13 +105,17 @@ Stop here if either value differs. Re-download instead of repairing.
 
 Staging needs the extracted tree, not just the archive. Compression ratios for dotfiles
 and caches vary widely, so either read the real expanded size or assume 2.5x the
-archive size. Define the working paths once; every later step reuses them:
+archive size. Define the working paths once and create the directories before the
+free-space check, so the check names a path that exists:
 
 ```sh
 MIGRATION="${HOME}/migration"
+WORK="${MIGRATION}/work"            # private scratch: listings, shape D unwrap
 TREE="${MIGRATION}/staged-tree"
-INVENTORY="${MIGRATION}/inventory.txt"
-UNWRAP="${MIGRATION}/unwrap"        # shape D only
+
+mkdir -m 0700 -- "$MIGRATION" 2>/dev/null || true   # parent may already exist
+mkdir -m 0700 -- "$WORK" || { echo "refusing: ${WORK} already exists" >&2; exit 1; }
+mkdir -m 0700 -- "$TREE" || { echo "refusing: ${TREE} already exists" >&2; exit 1; }
 
 # Free space on the filesystem that will hold the staging tree.
 df -h "$(dirname "$TREE")"
@@ -197,67 +201,91 @@ argument.
 
 ### Step 6 — Unwrap or unlock into fresh directories
 
-Every write goes into a directory created for this run. `mkdir -m 0700` fails on an
-existing path, so a second run cannot silently truncate the first tree:
+Every write goes into a directory created for this run (`$MIGRATION`, `$WORK`, and
+`$TREE` in step 3). `mkdir -m 0700` fails on an existing path, so a second run cannot
+silently truncate the first tree.
+
+Create the inventory under a new name before listing anything. `mktemp` never
+truncates an existing file:
 
 ```sh
-mkdir -m 0700 -- "$MIGRATION" 2>/dev/null || true   # parent may already exist
-mkdir -m 0700 -- "$TREE" || { echo "refusing: ${TREE} already exists" >&2; exit 1; }
+INVENTORY="$(mktemp "${WORK}/inventory.XXXXXX")" || { echo "cannot create an inventory" >&2; exit 1; }
 ```
 
-Pick the one shape that matches the archive. Run it in bash or zsh: `tee >(...)` is
-process substitution, which `sh`/`dash` cannot parse. This manual `$TREE` is separate
-from the `<dest>/tree` that `dotfiles-migrate stage` writes; use one path or the other,
-not both into the same directory.
+Pick the one shape that matches the archive. Run these in bash or zsh. Each step is
+checked and stops on failure, and no step uses `tee` or process substitution: the
+payload is streamed once for the listing and once for the extraction, so the two never
+race on a single stream. Shapes A and C set `pipefail` so a failed decompressor is not
+masked by `tar`'s exit status. This manual `$TREE` is separate from the `<dest>/tree`
+that `dotfiles-migrate stage` writes; use one path or the other, not both into the same
+directory.
 
 #### Shape A — AES ZIP containing `backup.tar.zst`
 
 Required: `7z` (AES), `zstd`, `tar`.
 
 ```sh
-7z x -so -p "$ARCHIVE" \
+set -o pipefail
+
+7z x -so -p "$ARCHIVE" backup.tar.zst \
   | zstd -dc \
-  | tee >(tar -tvf - > "$INVENTORY") >(tar -xf - -C "$TREE") >/dev/null
+  | tar -tf - > "$INVENTORY" \
+  || { echo "inventory failed; stopping" >&2; exit 1; }
+
+7z x -so -p "$ARCHIVE" backup.tar.zst \
+  | zstd -dc \
+  | tar -xf - -C "$TREE" \
+  || { echo "extract failed; stopping" >&2; exit 1; }
 ```
 
 `7z x -so` writes the decrypted inner file to stdout; `-p` with no value prompts. If the
-ZIP holds more than one member, name the one to stream:
-`7z x -so -p "$ARCHIVE" backup.tar.zst`. `zstd -dc` decompresses that inner stream
-**before** `tee` splits it, so both consumers read tar bytes. Sending the still-compressed
-bytes to `tar` is the bug this shape used to document: GNU tar exits 2 on a zstd header.
+ZIP holds more than one member, name the one to stream
+(`7z x -so -p "$ARCHIVE" backup.tar.zst`). `zstd -dc` decompresses the inner stream
+before `tar` reads it, so `tar` always receives tar bytes. Exit statuses are checked
+after each pipeline.
 
 #### Shape B — AES ZIP containing the files
 
 Required: `7z` only. There is no inner tar, so 7-Zip writes the decrypted tree directly:
 
 ```sh
-7z x -p -o"$TREE" "$ARCHIVE"
+7z l -p "$ARCHIVE" > "$INVENTORY" \
+  || { echo "inventory failed; stopping" >&2; exit 1; }
+7z x -p -o"$TREE" "$ARCHIVE" \
+  || { echo "extract failed; stopping" >&2; exit 1; }
 ```
 
-`-o` takes the directory with no space (`-o"$TREE"`). To inventory first, use
-`7z l -p "$ARCHIVE"`; it prompts again.
+`-o` takes the directory with no space (`-o"$TREE"`). Both commands use 7-Zip's prompt;
+the password is never in argv.
 
 #### Shape C — plain `backup.tar.zst`
 
 Required: `zstd`, `tar`.
 
 ```sh
-zstd -dc "$ARCHIVE" \
-  | tee >(tar -tvf - > "$INVENTORY") >(tar -xf - -C "$TREE") >/dev/null
+set -o pipefail
+
+zstd -dc "$ARCHIVE" | tar -tf - > "$INVENTORY" \
+  || { echo "inventory failed; stopping" >&2; exit 1; }
+zstd -dc "$ARCHIVE" | tar -xf - -C "$TREE" \
+  || { echo "extract failed; stopping" >&2; exit 1; }
 ```
 
 #### Shape D — `archive.zip.zst` (zstd-wrapped ZIP, no AES)
 
 Required: `zstd`, Info-ZIP `unzip`. `unzip` needs a seekable file, so unwrap into a new
-private directory first. A fresh directory and a fresh file are the no-truncation
-guarantee:
+file inside the private work directory first. The fresh directory plus a new file name
+is the no-truncation guarantee:
 
 ```sh
-mkdir -m 0700 -- "$UNWRAP" || { echo "refusing: ${UNWRAP} already exists" >&2; exit 1; }
-zstd -dc "$ARCHIVE" > "$UNWRAP/archive.zip"
-unzip -tqq "$UNWRAP/archive.zip"      # integrity, before anything can delete it
-unzip -q -o "$UNWRAP/archive.zip" -d "$TREE"
-unzip -Z1 "$UNWRAP/archive.zip" > "$INVENTORY"
+zstd -dc "$ARCHIVE" > "$WORK/archive.zip" \
+  || { echo "unwrap failed; stopping" >&2; exit 1; }
+unzip -tqq "$WORK/archive.zip" \
+  || { echo "integrity test failed; stopping" >&2; exit 1; }
+unzip -Z1 "$WORK/archive.zip" > "$INVENTORY" \
+  || { echo "inventory failed; stopping" >&2; exit 1; }
+unzip -q -o "$WORK/archive.zip" -d "$TREE" \
+  || { echo "extract failed; stopping" >&2; exit 1; }
 ```
 
 ### Step 7 — Validate, then remove
@@ -268,7 +296,7 @@ re-test the container before deleting anything:
 ```sh
 du -sh "$TREE"                     # plausible size, not near zero
 find "$TREE" -type f | wc -l       # files actually on disk
-wc -l "$INVENTORY"                 # entries recorded during the unlock (A and C)
+wc -l "$INVENTORY"                 # entries recorded during the unlock (A, C, D)
 test -d "$TREE/.config" && echo "config present"
 test -d "$TREE/.local/share" && echo "data present"
 ```
@@ -282,8 +310,8 @@ extraction **and** validation both succeed:
 7z t -p "$ARCHIVE"
 
 # Shape D: re-test the unwrapped ZIP, then remove only the unwrapped copy.
-unzip -tqq "$UNWRAP/archive.zip"
-rm -f "$UNWRAP/archive.zip"
+unzip -tqq "$WORK/archive.zip"
+rm -f "$WORK/archive.zip"
 
 # Shapes C and D: zstd stream checksum.
 zstd -t "$ARCHIVE"
@@ -333,8 +361,9 @@ elevated install.
 - [ ] Free space on the staging filesystem covers the expanded size
 - [ ] Required tools for the chosen shape confirmed (`7z`, `zstd`, `tar`, `unzip`)
 - [ ] Password entered by prompt, never in argv, history, or logs
-- [ ] Tree and unwrap directories were created new with mode `0700`
-- [ ] The inner stream was decompressed before it was split (shapes A and C)
+- [ ] Tree and work directories were created new with mode `0700`
+- [ ] The inventory file has a new name, not a truncated old one
+- [ ] Each listing and extraction was decompressed fully and its exit status checked
 - [ ] Staged file count matches the inventory
 - [ ] Container integrity-tested before any copy was removed
 - [ ] Downloaded archive kept until extraction and validation both succeeded

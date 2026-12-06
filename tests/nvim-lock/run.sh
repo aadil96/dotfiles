@@ -65,6 +65,10 @@ cat >"${STUB_BIN}/git" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"${GIT_STUB_LOG:?GIT_STUB_LOG unset}"
 for arg in "$@"; do
+  if [ "${arg}" = "status" ]; then
+    [ -z "${GIT_STUB_STATUS:-}" ] || printf '%s\n' "${GIT_STUB_STATUS}"
+    exit 0
+  fi
   if [ "${arg}" = "--show-toplevel" ]; then
     [ "${GIT_STUB_MODE:-repo}" = "repo" ] || exit 128
     printf '%s\n' "${GIT_STUB_ROOT:?GIT_STUB_ROOT unset}"
@@ -77,6 +81,18 @@ STUB
 cat >"${STUB_BIN}/nvim" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"${NVIM_STUB_LOG:?NVIM_STUB_LOG unset}"
+if [ -n "${NVIM_ENV_STUB_LOG:-}" ]; then
+  printf 'XDG_CONFIG_HOME=%s NVIM_APPNAME=%s\n' \
+    "${XDG_CONFIG_HOME:-}" "${NVIM_APPNAME:-}" >>"${NVIM_ENV_STUB_LOG}"
+fi
+if [ -n "${NVIM_STUB_FAIL_PASS:-}" ]; then
+  pass_file="${NVIM_STUB_LOG}.passes"
+  pass_count=0
+  [ ! -f "${pass_file}" ] || pass_count="$(cat "${pass_file}")"
+  pass_count=$((pass_count + 1))
+  printf '%s\n' "${pass_count}" >"${pass_file}"
+  [ "${pass_count}" != "${NVIM_STUB_FAIL_PASS}" ] || exit 1
+fi
 [ "${NVIM_STUB_MODE:-noop}" != "fail" ] || exit 1
 if [ "${NVIM_STUB_MODE:-noop}" = "copy" ]; then
   cp -- "${NVIM_STUB_SOURCE:?NVIM_STUB_SOURCE unset}" "${NVIM_STUB_LIVE:?NVIM_STUB_LIVE unset}"
@@ -135,30 +151,41 @@ new_case() { # new_case <name>
   : >"${CASE_LOG}/chezmoi.log"
   : >"${CASE_LOG}/git.log"
   : >"${CASE_LOG}/nvim.log"
+  : >"${CASE_LOG}/nvim-env.log"
   : >"${CASE_LOG}/timeout.log"
   CASE_PATH="${ALL_BIN}:${BASE_PATH}"
   CASE_GIT_MODE=repo
   CASE_GIT_ROOT="${CASE_SRC}"
+  CASE_GIT_STATUS=""
   CASE_NVIM_MODE=noop
+  CASE_NVIM_FAIL_PASS=""
+  CASE_XDG="${CASE_HOME}/.config"
+  CASE_NVIM_APPNAME=""
   CASE_OUT=""
   CASE_RC=0
 }
 
-# write_lock <path> <name:sha>...
+# write_lock <path> <name:sha[:branch]>...; branch defaults to main.
 write_lock() {
-  local path="$1" entry name sha first=1
+  local path="$1" entry name rest sha branch first=1
   shift
   {
     printf '{\n'
     for entry in "$@"; do
       name="${entry%%:*}"
-      sha="${entry##*:}"
+      rest="${entry#*:}"
+      sha="${rest%%:*}"
+      if [[ "${rest}" == *:* ]]; then
+        branch="${rest#*:}"
+      else
+        branch="main"
+      fi
       if ((first)); then
         first=0
       else
         printf ',\n'
       fi
-      printf '  "%s": { "branch": "main", "commit": "%s" }' "${name}" "${sha}"
+      printf '  "%s": { "branch": "%s", "commit": "%s" }' "${name}" "${branch}" "${sha}"
     done
     printf '\n}\n'
   } >"${path}"
@@ -169,17 +196,21 @@ run_lock() {
     env -i \
       HOME="${CASE_HOME}" \
       XDG_DATA_HOME="${CASE_HOME}/.local/share" \
-      XDG_CONFIG_HOME="${CASE_HOME}/.config" \
+      XDG_CONFIG_HOME="${CASE_XDG}" \
+      NVIM_APPNAME="${CASE_NVIM_APPNAME}" \
       PATH="${CASE_PATH}" \
       CHEZMOI_STUB_SOURCE="${SRC_LOCK}" \
       CHEZMOI_STUB_LOG="${CASE_LOG}/chezmoi.log" \
       GIT_STUB_MODE="${CASE_GIT_MODE}" \
       GIT_STUB_ROOT="${CASE_GIT_ROOT}" \
+      GIT_STUB_STATUS="${CASE_GIT_STATUS}" \
       GIT_STUB_LOG="${CASE_LOG}/git.log" \
       NVIM_STUB_MODE="${CASE_NVIM_MODE}" \
+      NVIM_STUB_FAIL_PASS="${CASE_NVIM_FAIL_PASS}" \
       NVIM_STUB_SOURCE="${SRC_LOCK}" \
       NVIM_STUB_LIVE="${LIVE}" \
       NVIM_STUB_LOG="${CASE_LOG}/nvim.log" \
+      NVIM_ENV_STUB_LOG="${CASE_LOG}/nvim-env.log" \
       TIMEOUT_STUB_LOG="${CASE_LOG}/timeout.log" \
       bash "${SCRIPT}" "$@" 2>&1
   )"
@@ -255,6 +286,20 @@ case_status_commit_differs() {
   expect_contains "${CASE_OUT}" 'commit differs: alpha.nvim' 'commit difference not named'
 }
 
+case_status_branch_differs() {
+  new_case status_branch_differs
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}:main"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}:dev"
+  run_lock status
+  [ "${CASE_RC}" -eq 3 ] || CASE_ERR+="; exit ${CASE_RC} (want 3)"
+  expect_contains "${CASE_OUT}" 'branch differs: alpha.nvim' 'branch difference not named'
+  expect_contains "${CASE_OUT}" 'live=dev' 'live branch not shown'
+  expect_contains "${CASE_OUT}" 'source=main' 'source branch not shown'
+  case "${CASE_OUT}" in
+    *'commit differs'*) CASE_ERR+="; a branch-only difference was reported as a commit difference" ;;
+  esac
+}
+
 case_status_without_chezmoi() {
   new_case without_chezmoi
   write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
@@ -288,8 +333,31 @@ case_sync_copies_without_committing() {
   expect_contains "${CASE_OUT}" 'commit: git -C' 'commit command missing'
   [ "$(grep -c 'rev-parse --show-toplevel$' "${CASE_LOG}/git.log" || true)" -eq 1 ] ||
     CASE_ERR+='; git work-tree check did not run exactly once'
+  if ! grep -Fq -- 'status --porcelain -- dot_config/nvim/lazy-lock.json' "${CASE_LOG}/git.log"; then
+    CASE_ERR+='; sync did not check the source lockfile for uncommitted changes'
+  fi
   if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
     CASE_ERR+='; sync ran a git write command'
+  fi
+}
+
+case_sync_refuses_dirty_source() {
+  new_case sync_dirty_source
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  CASE_GIT_STATUS=" M dot_config/nvim/lazy-lock.json"
+  local src_before
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'uncommitted changes' 'refusal reason missing'
+  expect_contains "${CASE_OUT}" 'review: git -C' 'review command missing'
+  [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] ||
+    CASE_ERR+='; refused sync still overwrote the source lockfile'
+  if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
+    CASE_ERR+='; refused sync ran a git write command'
   fi
 }
 
@@ -329,12 +397,62 @@ case_restore_converges() {
   if ! grep -Fqx -- '--headless +Lazy! restore +qa' "${CASE_LOG}/nvim.log"; then
     CASE_ERR+='; restore did not run nvim headless with Lazy! restore'
   fi
-  if ! grep -Fq -- '1800 nvim --headless +Lazy! restore +qa' "${CASE_LOG}/timeout.log"; then
-    CASE_ERR+='; restore was not timeout-bounded'
+  if ! grep -Fq -- '1800 env XDG_CONFIG_HOME=' "${CASE_LOG}/timeout.log" ||
+    ! grep -Fq -- 'nvim --headless +Lazy! restore +qa' "${CASE_LOG}/timeout.log"; then
+    CASE_ERR+='; restore was not timeout-bounded with the managed environment'
   fi
   [ "$(grep -c . "${CASE_LOG}/nvim.log" || true)" -eq 2 ] ||
     CASE_ERR+='; restore did not run exactly two headless nvim passes'
 }
+
+case_restore_uses_managed_config() {
+  new_case restore_managed_config
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  printf '%s\n' '-- fixture init' >"${CASE_HOME}/.config/nvim/init.lua"
+  CASE_XDG="${CASE_DIR}/hostile-config"
+  CASE_NVIM_APPNAME="hostile-app"
+  CASE_NVIM_MODE=copy
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 0 ] || CASE_ERR+="; exit ${CASE_RC} (want 0)"
+  local expected_env="${CASE_HOME}/.config"
+  local env_lines
+  env_lines="$(grep -c . "${CASE_LOG}/nvim-env.log" || true)"
+  [ "${env_lines}" -eq 2 ] || CASE_ERR+="; nvim did not run two environment-logged passes (${env_lines})"
+  while IFS= read -r line; do
+    [ "${line}" = "XDG_CONFIG_HOME=${expected_env} NVIM_APPNAME=nvim" ] ||
+      CASE_ERR+="; nvim saw a hostile or missing environment: ${line}"
+  done <"${CASE_LOG}/nvim-env.log"
+  if ! grep -Fq -- "-u ${expected_env}/nvim/init.lua --headless +Lazy! install +qa" \
+    "${CASE_LOG}/nvim.log"; then
+    CASE_ERR+='; restore did not pin the managed init.lua with -u'
+  fi
+  if ! grep -Fq -- "-u ${expected_env}/nvim/init.lua --headless +Lazy! restore +qa" \
+    "${CASE_LOG}/nvim.log"; then
+    CASE_ERR+='; restore did not pin the managed init.lua on the restore pass'
+  fi
+}
+
+case_restore_keeps_live_lock_on_failure() {
+  new_case restore_snapshot
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "gamma.nvim:${SHA_D}"
+  local live_before
+  live_before="$(cksum <"${LIVE}")"
+  CASE_NVIM_MODE=copy
+  CASE_NVIM_FAIL_PASS=2
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'live lockfile was restored unchanged' \
+    'fixed failure message missing'
+  [ "$(cksum <"${LIVE}")" = "${live_before}" ] ||
+    CASE_ERR+='; a failed restore discarded the live lockfile'
+}
+
 
 case_restore_handles_missing_plugin() {
   new_case restore_missing_plugin
@@ -394,10 +512,14 @@ run_case case_status_identical 'identical lockfiles exit 0 and print only a matc
 run_case case_status_live_ahead 'live-ahead drift exits 3 and names the plugin'
 run_case case_status_live_behind 'live-behind drift exits 3 and names the plugin'
 run_case case_status_commit_differs 'a commit difference is reported as drift'
+run_case case_status_branch_differs 'a branch-only difference exits 3 and names the field'
 run_case case_status_without_chezmoi 'a missing chezmoi is refused'
 run_case case_sync_copies_without_committing 'sync copies live to source and never commits'
+run_case case_sync_refuses_dirty_source 'sync refuses over uncommitted source changes'
 run_case case_sync_refuses_outside_work_tree 'sync outside a git work tree is refused'
 run_case case_restore_converges 'restore converges the live lockfile to the managed one'
+run_case case_restore_uses_managed_config 'restore pins the managed config despite a hostile environment'
+run_case case_restore_keeps_live_lock_on_failure 'a failed restore keeps the pre-run live lockfile'
 run_case case_restore_handles_missing_plugin 'restore converges when the live file lacks plugins'
 run_case case_restore_reports_nvim_failure 'a failing nvim run is reported as an error'
 run_case case_restore_without_nvim 'restore without nvim is refused'

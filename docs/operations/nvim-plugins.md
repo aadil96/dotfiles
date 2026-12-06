@@ -33,7 +33,12 @@ dotfiles-nvim-lock status    # MATCH
 `restore` installs any configured plugin that is not installed yet, copies the
 managed lockfile back over the live one, and runs `:Lazy restore` headless with
 a 30-minute bound so the installed plugins are checked out at the managed
-commits. Nothing is committed anywhere.
+commits. Both passes run with `XDG_CONFIG_HOME=$HOME/.config` and
+`NVIM_APPNAME=nvim` fixed (and `-u ~/.config/nvim/init.lua` when it exists), so
+an inherited environment cannot point Neovim at another config. If either nvim
+pass fails, the live lockfile is restored to its pre-run content and the command
+exits 1: a failed restore never discards a deliberate update. Nothing is
+committed anywhere.
 
 `status` compares lockfiles only; it cannot see whether the plugin checkouts
 themselves exist. A fresh machine reports `MATCH` immediately after apply even
@@ -71,8 +76,11 @@ git -C ~/.local/share/chezmoi commit -m 'chore: update Neovim plugin lockfile'
 ```
 
 It never commits and refuses to copy unless the source file is inside a git work
-tree. After the commit, `chezmoi apply` (or `chezmoi update`) moves the same
-lockfile to every machine.
+tree. It also refuses (exit 2) when the source lockfile has staged or unstaged
+changes, and prints the review command: commit or discard those edits before
+adopting the live file, so sync cannot hide work that was never reviewed. After
+the commit, `chezmoi apply` (or `chezmoi update`) moves the same lockfile to
+every machine.
 
 ## Check for drift
 
@@ -80,19 +88,22 @@ lockfile to every machine.
 dotfiles-nvim-lock status
 ```
 
-The report prints only the header paths and the differing plugin names, never
-whole files. Exit codes:
+The report prints only the header paths and the differing plugin names with the
+field that differs (missing, extra, branch, or commit), never whole files. Exit
+codes:
 
 | Code | Meaning |
 | --- | --- |
 | 0 | live and managed lockfiles are identical |
 | 1 | usage error or a runtime failure (nvim failed, unparsable lockfile) |
-| 2 | refused: no `chezmoi`, no source lockfile, no `nvim`, source not in a git work tree |
-| 3 | drift: `live-behind`, `live-ahead`, or differing commits |
+| 2 | refused: no `chezmoi`, no source lockfile, no `nvim`, source not in a git work tree, uncommitted source changes |
+| 3 | drift: `live-behind`, `live-ahead`, or a differing branch or commit |
 
 `live-behind` means the repository records plugins the live file lacks; use
 `restore`. `live-ahead` means the live file holds state the repository does not;
-use `sync` after confirming the update was intended.
+use `sync` after confirming the update was intended. A branch-only difference
+(the commits match) is still drift: `restore` takes the managed branch, and
+`sync` adopts the live one.
 
 ## Manual fallback
 

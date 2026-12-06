@@ -35,12 +35,21 @@ CASE_ERR=""
 HAVE_GPG=0
 command -v gpg >/dev/null 2>&1 && HAVE_GPG=1
 
-# Skip a case (and only that case) when gpg is absent. The stage, rebase,
-# inventory, and merge cases do not depend on gpg and must still run.
+# Skip a case (and only that case) when gpg is absent. Only cases that generate,
+# import, or verify a real key may use this; credential, staging, and permission
+# cases run without gpg.
 need_gpg() {
   (( HAVE_GPG )) && return 0
   skip "$1 (gpg not available)"
   return 1
+}
+
+# A credential-only verify run exits 3 without gpg because the signing row is
+# SKIP; with a working key the same rows exit 0.
+expect_verify_ok() { # expect_verify_ok <rc> <label>
+  local want=0
+  (( HAVE_GPG )) || want=3
+  expect_eq "$1" "${want}" "$2"
 }
 
 cleanup() {
@@ -787,7 +796,6 @@ case_no_key_files() {
 
 case_credentials_healthy() {
   local name="verify --credentials reports a working gh token, identity, and signing"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-healthy/home" args="${WORK}/cred-healthy/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-healthy"
@@ -798,10 +806,12 @@ case_credentials_healthy() {
     "${SCRIPT}" verify --credentials 2>&1)"
   rc=$?
 
-  expect_eq "${rc}" 0 "exit status"
+  expect_verify_ok "${rc}" "exit status"
   expect_contains "${out}" "CHECK" "prints the table header"
   expect_contains "${out}" "authenticated for github.com" "healthy credential row"
-  expect_contains "${out}" "good signature" "signing row"
+  if (( HAVE_GPG )); then
+    expect_contains "${out}" "good signature" "signing row"
+  fi
   expect_contains "$(<"${args}")" "rate_limit" "probes the API for reachability"
   if [[ "${out}" == *ghp_* || "$(<"${args}")" == *ghp_* ]]; then
     CASE_ERR+="; a token value reached the output or a command line"
@@ -811,7 +821,6 @@ case_credentials_healthy() {
 
 case_credentials_invalid() {
   local name="verify --credentials treats a rejected token as definitive (exit 2) and prints the reauth path"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-invalid/home" args="${WORK}/cred-invalid/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-invalid"
@@ -834,7 +843,6 @@ case_credentials_invalid() {
 
 case_credentials_offline() {
   local name="verify --credentials reports a network failure as unreachable, not as an invalid token"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-offline/home" args="${WORK}/cred-offline/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-offline"
@@ -858,7 +866,6 @@ case_credentials_offline() {
 
 case_credentials_offline_stale() {
   local name="verify --credentials classifies an offline network before stale invalid-token text (exit 3, no reauth)"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-offline-stale/home" args="${WORK}/cred-offline-stale/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-offline-stale"
@@ -880,7 +887,6 @@ case_credentials_offline_stale() {
 
 case_credentials_token_absent() {
   local name="verify --credentials reports a missing token as exit 3 with a reauth step, even without a server response"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-notoken/home" out rc
   new_verify_home "${home}" >/dev/null
 
@@ -903,7 +909,6 @@ case_credentials_token_absent() {
 
 case_credentials_local_reject() {
   local name="verify --credentials does not treat a local refusal without an HTTP response as a rejected token"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-local/home" out rc
   new_verify_home "${home}" >/dev/null
 
@@ -923,7 +928,6 @@ case_credentials_local_reject() {
 
 case_credentials_stale_status_api_wins() {
   local name="verify --credentials accepts the api probe over stale invalid-token text in the credential store"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-stale/home" args="${WORK}/cred-stale/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-stale"
@@ -934,7 +938,7 @@ case_credentials_stale_status_api_wins() {
     "${SCRIPT}" verify --credentials 2>&1)"
   rc=$?
 
-  expect_eq "${rc}" 0 "exit status"
+  expect_verify_ok "${rc}" "exit status"
   expect_contains "${out}" "authenticated for github.com" "the reachable api probe decides"
   if [[ "${out}" == *"gh auth login"* || "${out}" == *"| FAIL"* ]]; then
     CASE_ERR+="; stale local text produced a reauth instruction or a failure"
@@ -944,7 +948,6 @@ case_credentials_stale_status_api_wins() {
 
 case_credentials_probes_pinned() {
   local name="verify --credentials pins both probes to github.com and names the credential source"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-pinned/home" args="${WORK}/cred-pinned/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-pinned"
@@ -955,7 +958,7 @@ case_credentials_probes_pinned() {
     "${SCRIPT}" verify --credentials 2>&1)"
   rc=$?
 
-  expect_eq "${rc}" 0 "exit status"
+  expect_verify_ok "${rc}" "exit status"
   expect_contains "$(<"${args}")" "api rate_limit" "reachability probe runs"
   expect_contains "$(<"${args}")" "auth token -h github.com" "token-presence probe is pinned to github.com"
   expect_contains "${out}" "gh credential source" "prints the credential source row"
@@ -970,7 +973,6 @@ case_credentials_probes_pinned() {
 
 case_no_secret_diagnostics() {
   local name="verify never prints captured command output on failure and leaves no canary in temp files"
-  need_gpg "${name}" || return
   local base="${WORK}/secret-diag" home="${WORK}/secret-diag/home" am="${WORK}/secret-diag/am"
   local tmp="${WORK}/secret-diag/tmp" cred_out cred_rc am_out am_rc
   mkdir -p "${base}" "${tmp}"
@@ -1060,7 +1062,6 @@ case_no_secret_diagnostics_on_disk() {
 
 case_credentials_gh_absent() {
   local name="verify --credentials skips the credential check when gh is absent"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-nogh/home" out rc
   new_verify_home "${home}" >/dev/null
 
@@ -1079,7 +1080,6 @@ case_credentials_gh_absent() {
 
 case_credentials_hosts_perms() {
   local name="verify warns on a group-readable hosts.yml and not on an owner-only one"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-perms/home" hosts out rc
   local -a env_args
   new_verify_home "${home}" >/dev/null
@@ -1097,7 +1097,7 @@ case_credentials_hosts_perms() {
   chmod 600 "${hosts}"
   out="$(env "${env_args[@]}" "${SCRIPT}" verify --credentials 2>&1)"
   rc=$?
-  expect_eq "${rc}" 0 "exit status with owner-only permissions"
+  expect_verify_ok "${rc}" "exit status with owner-only permissions"
   if [[ "${out}" == *"want 600"* ]]; then
     CASE_ERR+="; warned on an owner-only file"
   fi
@@ -1106,7 +1106,6 @@ case_credentials_hosts_perms() {
 
 case_credentials_staged_copy() {
   local name="verify --credentials fails on a hosts.yml copied into the staging directory (exit 2)"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-staged/home" stage="${WORK}/cred-staged/stage" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${stage}/tree/.config/gh"
@@ -1146,7 +1145,6 @@ case_credentials_staged_copy_no_live() {
 
 case_credentials_staged_symlink() {
   local name="verify --credentials reports a symlinked staged credential by target and never reads it"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-staged-link/home" stage="${WORK}/cred-staged-link/stage" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${stage}/tree/.config/gh"
@@ -1168,7 +1166,6 @@ case_credentials_staged_symlink() {
 
 case_credentials_staging_clean() {
   local name="verify --credentials reports a clean staging directory with no credential finding"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-staged-clean/home" stage="${WORK}/cred-staged-clean/stage" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${stage}/tree/.config/mise" "${stage}/tree/.ssh"
@@ -1180,7 +1177,7 @@ case_credentials_staging_clean() {
     "${SCRIPT}" verify --credentials --staging-dir "${stage}" 2>&1)"
   rc=$?
 
-  expect_eq "${rc}" 0 "exit status"
+  expect_verify_ok "${rc}" "exit status"
   if [[ "${out}" == *"FOUND"* ]]; then
     CASE_ERR+="; a clean staging directory produced a credential finding"
   fi
@@ -1190,7 +1187,6 @@ case_credentials_staging_clean() {
 
 case_credentials_staging_live_overlap() {
   local name="verify --credentials still warns when the live credential file is inside the staging directory"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-staged-overlap/home" out rc
   new_verify_home "${home}" >/dev/null
 
@@ -1207,7 +1203,6 @@ case_credentials_staging_live_overlap() {
 
 case_verify_no_keyring_created() {
   local name="verify --credentials leaves a fresh home without a keyring and still prints every row"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-fresh/home" out rc
   mkdir -p "${home}"
 
@@ -1220,7 +1215,11 @@ case_verify_no_keyring_created() {
   if [[ -e "${home}/.gnupg" ]]; then
     CASE_ERR+="; the read-only report created ${home}/.gnupg"
   fi
-  expect_contains "${out}" "no secret keyring" "explains the skipped signing row"
+  if (( HAVE_GPG )); then
+    expect_contains "${out}" "no secret keyring" "explains the skipped signing row"
+  else
+    expect_contains "${out}" "git or gpg not installed" "explains the skipped signing row"
+  fi
   expect_contains "${out}" "gh hosts.yml perms" "prints the credential rows"
   expect_contains "${out}" "gh credential" "prints the credential result"
   expect_contains "${out}" "git user.name" "prints the identity rows"
@@ -1231,7 +1230,6 @@ case_verify_no_keyring_created() {
 
 case_verify_empty_keyring_untouched() {
   local name="verify --credentials leaves an existing empty keyring directory untouched"
-  need_gpg "${name}" || return
   local home="${WORK}/cred-empty-ring/home" out rc before after
   mkdir -p "${home}/.gnupg"
   chmod 700 "${home}/.gnupg"
@@ -1245,13 +1243,16 @@ case_verify_empty_keyring_untouched() {
 
   expect_eq "${rc}" 3 "exit status"
   expect_eq "${after}" "${before}" "gpg never initialized the empty keyring"
-  expect_contains "${out}" "gpg was not run" "states that no keyring probe ran"
+  if (( HAVE_GPG )); then
+    expect_contains "${out}" "gpg was not run" "states that no keyring probe ran"
+  else
+    expect_contains "${out}" "git or gpg not installed" "states that no keyring probe could run"
+  fi
   finish_case "${name}"
 }
 
 case_network_probe_skipped_without_timeout() {
   local name="verify reports SKIP for network probes when no timeout command exists"
-  need_gpg "${name}" || return
   local home="${WORK}/no-timeout/home" args="${WORK}/no-timeout/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/no-timeout"
