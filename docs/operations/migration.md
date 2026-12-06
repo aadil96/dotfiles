@@ -354,6 +354,19 @@ The command refuses (exit 2) when `<dest>` is `$HOME` itself or a parent of
 `$HOME`, so a mistyped destination cannot scatter a restore over the live home
 directory. Choose a subdirectory such as `$HOME/migration/staging`.
 
+A non-empty `<dest>/tree` is replaced only when `.dotfiles-migrate` records the
+same archive digest and a status this tool wrote. A tree without that state is
+refused (exit 2) and left exactly as it was, and the refusal creates no state.
+`--force` preserves such a tree by renaming it to
+`<dest>/.dotfiles-migrate/tree-replaced-<UTC-time>`, prints the new path, and
+only then extracts. A corrupt or unsafe archive fails before any existing tree
+is moved or deleted.
+
+Everything a stage writes is private: the script sets `umask 077`, creates the
+state and tree directories `0700`, and keeps staged files at `0600`. These are
+staging modes, not restore modes — the modes a file receives in the live home
+are decided when the tree is merged, not copied from the stage.
+
 ### Layout
 
 | Path                                      | Purpose                                                    |
@@ -419,8 +432,9 @@ Resume rules:
   continues. Entries already present in `tree/` are skipped. Entries completed
   before an interruption are recovered from the work area; a partially written
   batch is discarded and re-extracted rather than promoted into the tree.
-- **Different archive digest** — refused with exit 2. `--force` clears `tree/`
-  and the state directory first, then starts over.
+- **Different archive digest** — refused with exit 2. `--force` replaces the
+  tree: an owned tree is cleared, and a tree without matching state is renamed
+  to `.dotfiles-migrate/tree-replaced-<UTC-time>` and preserved, never deleted.
 - **Status `validated`** — refused with exit 2 unless `--force` is given.
 - **No state directory** — treated as a fresh stage.
 
@@ -442,7 +456,8 @@ scrolled. To recover from a failure:
   escape check failed; `error.txt` has the detail.
 - `2` — refused before extraction: unsafe destination, encrypted archive,
   unsafe entry, a symlink that is an ancestor of another entry, insufficient
-  disk space, or a resume against a different or already validated archive.
+  disk space, a non-empty tree this tool did not create, or a resume against a
+  different or already validated archive.
 - `3` — reserved for partial results; staging does not currently return it.
 
 The script contains test-only interruption seams used by
@@ -1011,9 +1026,13 @@ reads it.
 
 The only writes go to `--conflicts-dir`, which defaults to `<staged-tree>/../conflicts`.
 That directory must not be inside `<live-root>`, and the command refuses with exit 2 when
-it is. This matters when the live root is `$HOME`: the default lands inside it, so name a
-directory outside the home, as above. A refused run creates nothing, so a wrong path leaves
-no trace.
+it is. It must also be new or empty, and no component of its path may be a symlink: a
+reused directory that already holds files is refused (exit 2) rather than mixed with this
+run's copies, and a symlink anywhere in the path is refused instead of followed. The
+directory is created with mode `0700`. A refused run creates nothing, so a wrong path
+leaves no trace. When the live root is `$HOME`, the default lands inside it, so name a
+directory outside the home, as above. Because the directory is not reused, choose a fresh
+name for each run instead of pointing at an earlier report.
 
 ### Reading the merge table
 
@@ -1048,8 +1067,10 @@ explains the classification with sizes, and never prints file contents.
 
 For every conflict the report copies the staged version to
 `<conflicts-dir>/<relpath>.staged` and the live version to
-`<conflicts-dir>/<relpath>.live`, and prints both paths. Files keep their permission bits;
-symlinks are reproduced as symlinks, never followed. Compare them directly:
+`<conflicts-dir>/<relpath>.live`, and prints both paths. Both copies are written mode
+`0600`: a conflict copy is private evidence, not a restore, so it never inherits the
+source's group or other bits. Symlinks are reproduced as symlinks, never followed.
+Compare them directly:
 
 ```sh
 diff -u "$CONFLICTS/.config/nvim/init.lua.live" "$CONFLICTS/.config/nvim/init.lua.staged"
@@ -1164,8 +1185,9 @@ compare. Resolved conflicts are absent from it, which makes the list the remaini
 
 - `0` — every conflict is resolved; nothing is unresolved. Nothing was written live.
 - `1` — usage error: missing arguments, an unreadable rules file, a malformed rule line.
-- `2` — refused: the conflicts directory would be inside the live root, or the staged tree
-  and the live root are the same path.
+- `2` — refused: the conflicts directory would be inside the live root, is not new or
+  empty, or its path contains a symlink; or the staged tree and the live root are the
+  same path.
 - `3` — partial: at least one conflict is unresolved.
 
 A conflict is not a failure. It is the point of the report: the live file was preserved,

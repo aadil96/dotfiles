@@ -16,6 +16,12 @@
 #     3 partial (skips reported)
 set -euo pipefail
 
+# Everything this tool writes holds personal data or credentials: the staged
+# home tree, the payload of an encrypted backup, the copy of a replaced tree,
+# and conflict copies. Set the mask once, before anything is created, so no
+# write depends on the caller's umask.
+umask 077
+
 readonly PROG="${0##*/}"
 
 CLEANUP_PATHS=()
@@ -91,6 +97,27 @@ first_line() {
 # Portable permission bits (GNU stat, then BSD stat).
 file_mode() {
   stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true
+}
+
+# Create one directory level with mode 0700. A symlink is refused rather than
+# followed, and an existing real directory is reused as-is. Never widens a mode.
+make_private_dir() {
+  local dir="$1"
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing ${dir}: it is a symlink"
+  fi
+  if [[ -e "${dir}" ]]; then
+    [[ -d "${dir}" ]] || die 1 "${dir} exists and is not a directory"
+    return 0
+  fi
+  mkdir -m 700 -- "${dir}" || die 1 "could not create ${dir}"
+}
+
+# True when directory $1 exists and holds at least one entry.
+dir_has_entries() {
+  local dir="$1"
+  [[ -d "${dir}" ]] || return 1
+  [[ -n "$(ls -A -- "${dir}" 2>/dev/null)" ]]
 }
 
 # True when $2 resolves to a path inside directory $1.
@@ -210,7 +237,15 @@ Commands:
       --resume  continue an interrupted stage whose recorded digest matches
                 this archive (status started, extracted, or failed).
       --force   replace an existing stage, including a validated one or one
-                from a different archive. Clears <dest>/tree first.
+                from a different archive. An owned tree is cleared; a tree this
+                tool did not create is never deleted, only renamed to
+                <dest>/.dotfiles-migrate/tree-replaced-<UTC time> first.
+      A non-empty <dest>/tree is only replaced when .dotfiles-migrate records the
+      same archive digest and a status this tool wrote. Anything else is refused
+      (exit 2) and left untouched, so an unrelated directory is never lost; the
+      refusal creates no state. A corrupt or unsafe archive fails before any
+      existing tree is moved or deleted. Everything written is private: state
+      and tree directories 0700, staged files 0600.
       Refuses (exit 2) when <dest> is $HOME or a parent of $HOME, when the
       archive is encrypted, when it contains unsafe entries, or when free
       space is insufficient. Never writes outside <dest>.
@@ -257,7 +292,10 @@ Commands:
       Live-only paths are out of scope and reported only as a count.
       --conflicts-dir DIR  Where both versions of a conflict are kept as
                     <relpath>.staged and <relpath>.live. Defaults to
-                    <staged>/../conflicts. Must not be inside <live>.
+                    <staged>/../conflicts. The directory must be new or empty
+                    and no component of its path may be a symlink; it is
+                    created mode 0700 and the copies are written mode 0600.
+                    Must not be inside <live>.
       --rules FILE  Lines of '<path-or-glob><TAB><rule>' with rule one of
                     identical, prefer-staged, prefer-live, skip. An exact path
                     wins over a glob; otherwise the first match wins. A rule
@@ -270,8 +308,9 @@ Commands:
       --protect DIR  Also treat <DIR> as machine-local state. Repeatable.
                     Absolute paths are mapped under <live> or --new-home.
       Nothing under <live> is created, modified, or deleted.
-      Exit codes: 0 no unresolved conflict, 2 refused (conflicts directory
-      inside the live root), 3 an unresolved conflict remains.
+      Exit codes: 0 no unresolved conflict, 2 refused (a conflicts directory
+      inside the live root, not new or empty, or reached through a symlink),
+      3 an unresolved conflict remains.
 
 Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
 EOF
@@ -1754,7 +1793,8 @@ stage_replay_partial() {
 
 stage_extract() {
   local norm original kind total already=0 mode
-  mkdir -p "${STAGE_TREE}" "${STAGE_STATE}/tmp"
+  make_private_dir "${STAGE_TREE}"
+  make_private_dir "${STAGE_STATE}/tmp"
 
   if [[ -d "${STAGE_WORK}" ]]; then
     if [[ -f "${STAGE_STATE}/work.complete" ]]; then
@@ -1807,7 +1847,7 @@ stage_extract() {
     return 0
   fi
 
-  mkdir -p "${STAGE_WORK}"
+  make_private_dir "${STAGE_WORK}"
   if [[ -n "${DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES:-}" || -n "${DOTFILES_MIGRATE_THROTTLE_MS:-}" ]]; then
     mode=per-entry
   else
@@ -2000,9 +2040,32 @@ stage_verify() {
   log "stage: status=validated (state: ${STAGE_STATE})"
 }
 
+# A destination written by an older run (or a looser umask) may carry modes that
+# expose the staged data. Tighten only the two directories this tool owns; the
+# user's archive and any foreign tree are never touched.
+stage_tighten_existing() {
+  local dir mode
+  for dir in "${STAGE_STATE}" "${STAGE_TREE}"; do
+    [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+    mode="$(file_mode "${dir}")"
+    [[ -n "${mode}" && "${mode}" != 700 ]] || continue
+    warn "${dir} was mode ${mode}; tightening it to 0700"
+    chmod 700 -- "${dir}" 2>/dev/null || warn "could not tighten ${dir} to 0700"
+  done
+}
+
+# Staged data stays private while it sits in <dest>. The modes a restored home
+# receives are decided when the tree is merged, not taken from the stage.
+stage_tighten_tree() {
+  [[ -d "${STAGE_TREE}" ]] || return 0
+  find "${STAGE_TREE}" -type d -exec chmod 700 {} + 2>/dev/null || true
+  find "${STAGE_TREE}" -type f -exec chmod 600 {} + 2>/dev/null || true
+}
+
 cmd_stage() {
   local archive="" dest="" resume=0 force=0
   local status existing_digest digest reset=0 home_real dest_prefix dest_real
+  local owned=0 tree_occupied=0 replace_tree=0 stamp moved collision
 
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -2073,55 +2136,86 @@ cmd_stage() {
 
   digest="$(stage_sha256 "${archive}")"
 
+  # Ownership is decided before anything under <dest> is written. A tree this
+  # tool did not create is never modified, and a refused run leaves no trace.
+  tree_occupied=0
+  if dir_has_entries "${STAGE_TREE}"; then
+    tree_occupied=1
+  fi
+
   status="$(stage_status)"
-  if [[ -d "${STAGE_STATE}" ]]; then
-    existing_digest=""
-    if [[ -f "${STAGE_STATE}/archive.sha256" ]]; then
-      existing_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256")"
+  existing_digest=""
+  if [[ -d "${STAGE_STATE}" && -f "${STAGE_STATE}/archive.sha256" ]]; then
+    existing_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256")"
+  fi
+  if [[ -n "${existing_digest}" && "${existing_digest}" == "${digest}" ]]; then
+    case "${status}" in
+      started | extracted | validated | failed) owned=1 ;;
+    esac
+  fi
+
+  if (( ! owned )); then
+    if [[ -d "${STAGE_STATE}" ]]; then
+      if [[ -z "${existing_digest}" ]]; then
+        (( force )) || die 2 "destination has staging state without an archive digest; pass --force to reset"
+      elif [[ "${existing_digest}" != "${digest}" ]]; then
+        (( force )) || die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
+      else
+        # A matching digest with an unrecognized status is not proof of ownership.
+        (( force )) || die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
+      fi
+    elif (( tree_occupied && ! force )); then
+      die 2 "refusing to replace ${STAGE_TREE}: it is not empty and has no staging state from this tool; move it aside or pass --force"
     fi
-    if [[ -z "${existing_digest}" ]]; then
-      if (( force )); then
-        reset=1
-      else
-        die 2 "destination has staging state without an archive digest; pass --force to reset"
-      fi
-    elif [[ "${existing_digest}" != "${digest}" ]]; then
-      if (( force )); then
-        reset=1
-      else
-        die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
-      fi
-    elif [[ "${status}" == validated ]]; then
-      if (( force )); then
-        reset=1
-      else
-        die 2 "destination is already validated; pass --force to stage again"
-      fi
-    elif [[ "${status}" == started || "${status}" == extracted || "${status}" == failed ]]; then
-      if (( force )); then
-        reset=1
-      elif (( resume )); then
-        :
-      else
-        die 2 "destination has an unfinished stage (status ${status}); re-run with --resume or --force"
-      fi
-    elif [[ "${status}" == none || -z "${status}" ]]; then
-      reset=1
-    else
-      die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
-    fi
-  else
+    (( tree_occupied )) && replace_tree=1
     reset=1
+  else
+    case "${status}" in
+      validated)
+        if (( force )); then
+          reset=1
+        else
+          die 2 "destination is already validated; pass --force to stage again"
+        fi
+        ;;
+      started | extracted | failed)
+        if (( force )); then
+          reset=1
+        elif (( resume )); then
+          :
+        else
+          die 2 "destination has an unfinished stage (status ${status}); re-run with --resume or --force"
+        fi
+        ;;
+      none | '')
+        reset=1
+        ;;
+      *)
+        if (( force )); then
+          reset=1
+        else
+          die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
+        fi
+        ;;
+    esac
   fi
 
   if (( reset )); then
-    rm -rf -- "${STAGE_TREE}" "${STAGE_STATE}" 2>/dev/null || true
-    mkdir -p "${STAGE_STATE}/tmp" || die 1 "could not create ${STAGE_STATE}"
+    # State is this tool's own namespace. The tree is not touched here: an
+    # invalid archive must fail before an existing tree is moved or deleted.
+    for moved in "${STAGE_STATE}"/tree-replaced-*; do
+      [[ -e "${moved}" ]] || continue
+      warn "removing the preserved tree from an earlier run: ${moved}"
+    done
+    rm -rf -- "${STAGE_STATE}" 2>/dev/null || true
+    make_private_dir "${STAGE_STATE}"
+    make_private_dir "${STAGE_STATE}/tmp"
     printf '%s\n' "${digest}" > "${STAGE_STATE}/archive.sha256"
     stage_write_status started
   else
+    stage_tighten_existing
     rm -rf "${STAGE_STATE}/tmp"
-    mkdir -p "${STAGE_STATE}/tmp" || die 1 "could not create ${STAGE_STATE}/tmp"
+    make_private_dir "${STAGE_STATE}/tmp"
     rm -f "${STAGE_STATE}/error.txt"
     stage_write_status started
   fi
@@ -2152,8 +2246,33 @@ cmd_stage() {
   stage_detect_tar_options
   stage_build_manifest
   stage_check_space
+
+  # The archive is valid. Only now may the tree change: an owned tree is
+  # cleared, and a foreign tree is renamed aside (same filesystem) instead of
+  # being deleted, so nothing the user put there is lost.
+  if (( replace_tree )); then
+    stamp="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null)" || stamp=""
+    [[ -n "${stamp}" ]] || stamp="$(date -u +%Y%m%dT%H%M%S)"
+    moved="${STAGE_STATE}/tree-replaced-${stamp}"
+    collision=1
+    while [[ -e "${moved}" || -L "${moved}" ]]; do
+      moved="${STAGE_STATE}/tree-replaced-${stamp}-${collision}"
+      collision=$((collision + 1))
+    done
+    if ! mv -- "${STAGE_TREE}" "${moved}"; then
+      stage_fail "could not move the existing tree aside; nothing was replaced" \
+        "tree: ${STAGE_TREE}" "target: ${moved}"
+      exit 1
+    fi
+    chmod 700 -- "${moved}" 2>/dev/null || true
+    log "stage: preserved the existing tree at ${moved}"
+  elif (( reset )); then
+    rm -rf -- "${STAGE_TREE}" 2>/dev/null || true
+  fi
+
   stage_extract
   stage_check_no_escape
+  stage_tighten_tree
   stage_verify
 }
 
@@ -2937,23 +3056,56 @@ file_size() {
   stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1" 2>/dev/null || printf '?'
 }
 
-# Absolute path with every existing ancestor resolved, without creating
-# anything. Used to validate --conflicts-dir before the directory exists.
-merge_realish() {
-  local path="$1" suffix="" base
-  [[ -n "${path}" ]] || return 1
-  while [[ ! -e "${path}" && ! -L "${path}" ]]; do
-    [[ "${path}" != "/" && "${path}" != "." ]] || break
-    suffix="/$(basename "${path}")${suffix}"
-    path="$(dirname "${path}")"
-  done
-  if [[ -d "${path}" ]]; then
-    base="$(cd "${path}" && pwd -P)" || return 1
+# Resolve --conflicts-dir to a lexical absolute path without following any
+# symlink. Every existing component except the final one must be a real
+# directory, and the final one must not be a symlink either: a reused path
+# cannot redirect the copies outside the directory the user named.
+merge_resolve_conflicts() {
+  local raw="$1" abs rest part cur="" old_ifs="${IFS}"
+  local -a parts=()
+  if [[ "${raw}" == /* ]]; then
+    abs="$(norm_abs "${raw}")" || die 1 "cannot resolve --conflicts-dir: ${raw}"
   else
-    base="$(cd "$(dirname "${path}")" && pwd -P)" || return 1
-    suffix="/$(basename "${path}")${suffix}"
+    abs="$(norm_abs "$(pwd -P)/${raw}")" || die 1 "cannot resolve --conflicts-dir: ${raw}"
   fi
-  printf '%s\n' "${base%/}${suffix}"
+  [[ "${abs}" != / ]] || die 2 "refusing the filesystem root as --conflicts-dir"
+  rest="${abs#/}"
+  IFS='/'
+  read -r -a parts <<< "${rest}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "${part}" ]] || continue
+    cur="${cur}/${part}"
+    if [[ -L "${cur}" ]]; then
+      die 2 "refusing --conflicts-dir ${abs}: ${cur} is a symlink"
+    fi
+    if [[ -e "${cur}" && "${cur}" != "${abs}" && ! -d "${cur}" ]]; then
+      die 2 "refusing --conflicts-dir ${abs}: ${cur} is not a directory"
+    fi
+  done
+  MERGE_CONFLICTS="${abs}"
+}
+
+# Require a conflicts directory that is new or empty, and create it 0700. The
+# resolver above already refused a symlink in the path, so this mkdir cannot be
+# redirected outside the named directory. An existing directory with content is
+# refused instead of being mixed with this run's copies.
+merge_prepare_conflicts() {
+  local dir="${MERGE_CONFLICTS}"
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing --conflicts-dir ${dir}: it is a symlink"
+  fi
+  if [[ -e "${dir}" ]]; then
+    if [[ ! -d "${dir}" ]]; then
+      die 2 "refusing --conflicts-dir ${dir}: it exists and is not a directory"
+    fi
+    if dir_has_entries "${dir}"; then
+      die 2 "refusing --conflicts-dir ${dir}: it is not empty; use a new or empty directory"
+    fi
+    chmod 700 -- "${dir}" 2>/dev/null || warn "could not tighten ${dir} to 0700"
+    return 0
+  fi
+  make_private_dir "${dir}"
 }
 
 # Why a staged relative path is protected, or failure when it is not.
@@ -3082,16 +3234,48 @@ merge_same_target() {
   return 1
 }
 
-# Print the destination for one conflict copy, creating its directory.
+# Print the destination for one conflict copy, creating its directory tree one
+# level at a time with mode 0700 so a pre-existing symlink cannot be traversed.
 merge_conflict_path() {
   local rel="$1" suffix="$2" dest
   dest="${MERGE_CONFLICTS}/${rel}${suffix}"
-  mkdir -p -- "$(dirname "${dest}")" || die 1 "could not create $(dirname "${dest}")"
+  merge_make_private_dirs "$(dirname -- "${dest}")"
   printf '%s\n' "${dest}"
 }
 
+# Create every missing component of $1 (which must sit under MERGE_CONFLICTS)
+# with mode 0700. A symlink or a non-directory in the way is refused: the copy
+# then cannot land outside the directory named on the command line.
+merge_make_private_dirs() {
+  local dir="$1" rel cur="${MERGE_CONFLICTS}" part old_ifs="${IFS}"
+  local -a parts=()
+  if [[ "${dir}" == "${MERGE_CONFLICTS}" ]]; then
+    return 0
+  fi
+  rel="${dir#"${MERGE_CONFLICTS%/}/"}"
+  if [[ -z "${rel}" || "${rel}" == "${dir}" || "${rel}" == .. || "${rel}" == ../* ]]; then
+    die 2 "refusing a conflict copy outside ${MERGE_CONFLICTS}: ${dir}"
+  fi
+  IFS='/'
+  read -r -a parts <<< "${rel}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "${part}" && "${part}" != . ]] || continue
+    cur="${cur}/${part}"
+    if [[ -L "${cur}" ]]; then
+      die 2 "refusing to write through the symlink ${cur}"
+    fi
+    if [[ -e "${cur}" ]]; then
+      [[ -d "${cur}" ]] || die 2 "refusing ${cur}: it exists and is not a directory"
+      continue
+    fi
+    mkdir -m 700 -- "${cur}" || die 1 "could not create ${cur}"
+  done
+}
+
 # Reproduce one entry at <dest> without following symlinks. A symlink stays a
-# symlink; a file keeps its mode. On failure MERGE_COPY_ERR says why.
+# symlink; a file is copied private (0600), because a conflict copy is evidence
+# rather than a restore. On failure MERGE_COPY_ERR says why.
 merge_copy_entry() {
   local src="$1" dest="$2" target
   MERGE_COPY_ERR=""
@@ -3106,8 +3290,13 @@ merge_copy_entry() {
       return 1
     }
   elif [[ -f "${src}" ]]; then
-    cp -p -- "${src}" "${dest}" || {
+    cp -pP -- "${src}" "${dest}" || {
       MERGE_COPY_ERR="could not copy the file"
+      return 1
+    }
+    chmod 600 -- "${dest}" || {
+      MERGE_COPY_ERR="could not restrict the copy mode"
+      rm -f -- "${dest}" 2>/dev/null || true
       return 1
     }
   else
@@ -3323,7 +3512,7 @@ print_merge_followups() {
 
 cmd_merge_report() {
   local staged="" live="" conflicts="" rules="" new_home="" protection=""
-  local rel staged_path live_path conflicts_real entry_file
+  local rel staged_path live_path entry_file
   local -a protect_raw=()
 
   while [[ "$#" -gt 0 ]]; do
@@ -3406,13 +3595,10 @@ cmd_merge_report() {
   if [[ -z "${conflicts}" ]]; then
     conflicts="$(dirname "${MERGE_STAGED}")/conflicts"
   fi
-  [[ "${conflicts}" == /* ]] || conflicts="${PWD}/${conflicts}"
-  conflicts_real="$(merge_realish "${conflicts}")" \
-    || die 1 "cannot resolve --conflicts-dir: ${conflicts}"
-  if path_is_under "${conflicts_real}" "${MERGE_LIVE}"; then
-    die 2 "refusing to write conflict copies inside the live root (${conflicts_real}); pass --conflicts-dir with a path outside ${MERGE_LIVE}"
+  merge_resolve_conflicts "${conflicts}"
+  if path_is_under "${MERGE_CONFLICTS}" "${MERGE_LIVE}"; then
+    die 2 "refusing to write conflict copies inside the live root (${MERGE_CONFLICTS}); pass --conflicts-dir with a path outside ${MERGE_LIVE}"
   fi
-  MERGE_CONFLICTS="${conflicts_real}"
 
   # --protect arguments arrive as raw text; the protections are resolved once
   # the live root and the new home are known.
@@ -3421,6 +3607,10 @@ cmd_merge_report() {
   done
 
   merge_load_rules "${rules}"
+
+  # Only now, with every argument validated, create the output directory. It
+  # must be new or empty, and it is never reused for a second run.
+  merge_prepare_conflicts
 
   require_cmd find
   require_cmd cmp

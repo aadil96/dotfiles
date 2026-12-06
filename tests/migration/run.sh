@@ -1464,6 +1464,120 @@ case_stage_post_extract_no_escape() {
   finish_case "${name}"
 }
 
+case_stage_refuses_foreign_tree() {
+  local name="stage refuses a non-empty tree it did not create and leaves no state"
+  local dest="${WORK}/stage-foreign" out rc
+  mkdir -p "${dest}/tree"
+  printf 'keep me\n' > "${dest}/tree/important.txt"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "not empty" "explains the refusal"
+  expect_eq "$(cat "${dest}/tree/important.txt" 2>/dev/null)" "keep me" "unrelated file intact"
+  if [[ -e "${dest}/.dotfiles-migrate" ]]; then
+    CASE_ERR+="; a refused run created staging state"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_force_preserves_foreign_tree() {
+  local name="stage --force preserves a foreign tree under tree-replaced-* and validates the new tree"
+  local dest="${WORK}/stage-foreign-force" out rc moved
+  mkdir -p "${dest}/tree"
+  printf 'keep me\n' > "${dest}/tree/important.txt"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(stage_status "${dest}")" validated "status"
+  expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "new tree file set"
+  moved="$(find "${dest}/.dotfiles-migrate" -maxdepth 1 -type d -name 'tree-replaced-*' 2>/dev/null | head -n 1)"
+  if [[ -z "${moved}" ]]; then
+    CASE_ERR+="; the replaced tree was not preserved"
+  else
+    expect_eq "$(cat "${moved}/important.txt" 2>/dev/null)" "keep me" "preserved file content"
+    expect_contains "${out}" "${moved}" "prints the preserved path"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_digest_mismatch_untouched() {
+  local name="stage refuses a different archive over an existing tree and leaves it untouched"
+  local dest="${WORK}/stage-mismatch" out rc before
+  "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 \
+    || fail "${name} (could not stage the first archive)"
+  before="$(merge_snapshot "${dest}/tree")"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "different archive" "names the digest mismatch"
+  expect_eq "$(merge_snapshot "${dest}/tree")" "${before}" "tree unchanged"
+  expect_eq "$(stage_status "${dest}")" validated "status unchanged"
+  finish_case "${name}"
+}
+
+case_stage_corrupt_keeps_occupied_tree() {
+  local name="a corrupt archive fails without moving or deleting an occupied tree"
+  local base="${WORK}/stage-corrupt-tree" dest out rc before moved
+  dest="${base}/dest"
+  mkdir -p "${base}" "${dest}/tree"
+  printf 'keep me\n' > "${dest}/tree/important.txt"
+  head -c 100 "${STAGE}/archive.tar.gz" > "${base}/corrupt.tar.gz"
+  before="$(merge_snapshot "${dest}/tree")"
+
+  out="$("${SCRIPT}" stage "${base}/corrupt.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+
+  if (( rc == 0 )); then
+    CASE_ERR+="; a corrupt archive exited 0"
+  fi
+  expect_eq "$(merge_snapshot "${dest}/tree")" "${before}" "tree untouched"
+  moved="$(find "${dest}" -maxdepth 2 -name 'tree-replaced-*' 2>/dev/null | head -n 1)"
+  if [[ -n "${moved}" ]]; then
+    CASE_ERR+="; a corrupt archive moved the tree aside (${moved})"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_private_modes() {
+  local name="stage under umask 022 writes 0700 directories and 0600 staged files"
+  local dest="${WORK}/stage-modes" out rc mode
+  out="$( umask 022; "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1 )"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(perm "${dest}/.dotfiles-migrate")" 700 "state directory mode"
+  expect_eq "$(perm "${dest}/.dotfiles-migrate/tmp")" 700 "unwrap directory mode"
+  expect_eq "$(perm "${dest}/tree")" 700 "tree directory mode"
+  mode="$(perm "${dest}/tree/a/f1")"
+  expect_eq "${mode}" 600 "extracted file mode"
+  if [[ "${mode}" != ?00 ]]; then
+    CASE_ERR+="; a staged file exposes group/other bits (${mode})"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_tightens_loose_state() {
+  local name="stage warns and tightens a pre-existing 0755 state directory on resume"
+  local dest="${WORK}/stage-tighten" out rc
+  DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=2 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 || true
+  chmod 755 "${dest}/.dotfiles-migrate"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "tightening" "warns about the loose mode"
+  expect_eq "$(perm "${dest}/.dotfiles-migrate")" 700 "state directory tightened"
+  finish_case "${name}"
+}
+
 # --- rebase-links cases ------------------------------------------------------
 
 case_rebase_account_rename() {
@@ -1771,8 +1885,12 @@ case_merge_conflict_copies() {
     "staged copy content"
   expect_eq "$(cat "${base}/conflicts/.config/differ.live")" "live-version" \
     "live copy content"
-  expect_eq "$(perm "${base}/conflicts/.config/differ.staged")" \
-    "$(perm "${base}/staged/.config/differ")" "staged copy keeps the file mode"
+  # A conflict copy is private evidence, not a restore: even when the source is
+  # group-readable, the copy must not expose group or other bits.
+  expect_eq "$(perm "${base}/conflicts/.config/differ.staged")" 600 \
+    "staged copy is private"
+  expect_eq "$(perm "${base}/conflicts/.config/differ.live")" 600 \
+    "live copy is private"
   expect_contains "${out}" "${base}/conflicts/.config/differ.staged" "prints the staged copy path"
   expect_contains "${out}" "${base}/conflicts/.config/differ.live" "prints the live copy path"
 
@@ -1934,16 +2052,108 @@ case_merge_new_home_rebase() {
   ln -s "${base}/future-home/.config/tool" "${base}/staged/.config/tool-link"
   ln -s "${base}/live/.config/tool" "${base}/live/.config/tool-link"
 
-  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/conflicts-default" 2>&1)"
   rc=$?
   expect_eq "${rc}" 3 "exit status without --new-home"
   expect_row "${out}" ".config/tool-link" "CONFLICT" "differing text is a conflict by default"
 
   out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/conflicts-newhome" \
     --new-home "${base}/future-home" 2>&1)"
   rc=$?
   expect_eq "${rc}" 0 "exit status with --new-home"
   expect_row "${out}" ".config/tool-link" "IDENTICAL" "rebased target is identical"
+  finish_case "${name}"
+}
+
+case_merge_conflicts_dir_symlink_parent() {
+  local name="merge-report refuses a conflicts path with a symlink component and writes nothing"
+  local base="${WORK}/merge-symlink-parent" out rc before
+  new_merge_fixture "${base}"
+  printf 'staged\n' > "${base}/staged/.config/differ"
+  printf 'live\n' > "${base}/live/.config/differ"
+  ln -s "${base}/live" "${base}/redirect"
+  before="$(merge_snapshot "${base}/live")"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/redirect/conflicts" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "symlink" "names the symlink component"
+  expect_eq "$(merge_snapshot "${base}/live")" "${before}" "live root untouched"
+  if [[ -e "${base}/live/conflicts" ]]; then
+    CASE_ERR+="; a refused run wrote through the symlink"
+  fi
+  finish_case "${name}"
+}
+
+case_merge_conflicts_dir_nonempty() {
+  local name="merge-report refuses a non-empty conflicts directory"
+  local base="${WORK}/merge-nonempty" out rc
+  new_merge_fixture "${base}"
+  mkdir -p "${base}/conflicts"
+  printf 'stale\n' > "${base}/conflicts/old"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "not empty" "explains the refusal"
+  expect_eq "$(cat "${base}/conflicts/old")" "stale" "existing file untouched"
+  finish_case "${name}"
+}
+
+case_merge_conflicts_dir_empty_ok() {
+  local name="merge-report accepts an existing empty conflicts directory and tightens it"
+  local base="${WORK}/merge-empty" out rc
+  new_merge_fixture "${base}"
+  mkdir -p "${base}/conflicts"
+  chmod 755 "${base}/conflicts"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(perm "${base}/conflicts")" 700 "empty directory tightened"
+  finish_case "${name}"
+}
+
+case_merge_conflicts_dir_private() {
+  local name="merge-report creates a fresh conflicts directory 0700 and writes 0600 copies"
+  local base="${WORK}/merge-private" out rc
+  new_merge_fixture "${base}"
+  printf 'staged\n' > "${base}/staged/.config/differ"
+  chmod 644 "${base}/staged/.config/differ"
+  printf 'live\n' > "${base}/live/.config/differ"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/conflicts" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_eq "$(perm "${base}/conflicts")" 700 "conflicts directory mode"
+  expect_eq "$(perm "${base}/conflicts/.config")" 700 "conflict subdirectory mode"
+  expect_eq "$(perm "${base}/conflicts/.config/differ.staged")" 600 "staged copy mode"
+  expect_eq "$(perm "${base}/conflicts/.config/differ.live")" 600 "live copy mode"
+  finish_case "${name}"
+}
+
+case_merge_conflicts_dir_relative() {
+  local name="merge-report keeps resolving a relative conflicts directory against the working directory"
+  local base="${WORK}/merge-relative" out rc
+  new_merge_fixture "${base}"
+  printf 'staged\n' > "${base}/staged/.config/differ"
+  printf 'live\n' > "${base}/live/.config/differ"
+
+  out="$( cd "${base}" && "${SCRIPT}" merge-report staged live \
+    --conflicts-dir relative-conflicts 2>&1 )"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_eq "$(cat "${base}/relative-conflicts/.config/differ.staged")" "staged" \
+    "relative directory receives the copy"
   finish_case "${name}"
 }
 
@@ -2052,6 +2262,12 @@ case_stage_zst_zip
 case_stage_refuses_home
 case_stage_symlink_ancestor_refused
 case_stage_post_extract_no_escape
+case_stage_refuses_foreign_tree
+case_stage_force_preserves_foreign_tree
+case_stage_digest_mismatch_untouched
+case_stage_corrupt_keeps_occupied_tree
+case_stage_private_modes
+case_stage_tightens_loose_state
 
 case_rebase_account_rename
 case_rebase_chain
@@ -2076,6 +2292,11 @@ case_merge_local_state
 case_merge_rules
 case_merge_refuses_live_conflicts_dir
 case_merge_new_home_rebase
+case_merge_conflicts_dir_symlink_parent
+case_merge_conflicts_dir_nonempty
+case_merge_conflicts_dir_empty_ok
+case_merge_conflicts_dir_private
+case_merge_conflicts_dir_relative
 
 case_no_bash4_expansions
 
