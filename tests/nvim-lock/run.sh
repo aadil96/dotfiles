@@ -1,0 +1,406 @@
+#!/usr/bin/env bash
+# Offline tests for dotfiles-nvim-lock (issue #88).
+#
+# Every case runs the helper against a mktemp fixture HOME with a stub
+# chezmoi/nvim/git/timeout on PATH, so the real $HOME, the real chezmoi source,
+# and the network are never touched. The managed lockfile and the live lockfile
+# are fixture files; no Neovim plugin content is generated.
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SCRIPT="${REPO}/dot_local/bin/executable_dotfiles-nvim-lock"
+LAZY_LUA="${REPO}/dot_config/nvim/lua/config/lazy.lua"
+BASE_PATH="/usr/bin:/bin"
+
+SHA_A=1111111111111111111111111111111111111111
+SHA_B=2222222222222222222222222222222222222222
+SHA_C=3333333333333333333333333333333333333333
+SHA_D=4444444444444444444444444444444444444444
+
+# Isolate the harness from the caller's real HOME and XDG directories.
+TEST_HOME="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-nvim-lock-home.XXXXXX")"
+export HOME="${TEST_HOME}/home"
+export XDG_CONFIG_HOME="${HOME}/.config"
+export XDG_DATA_HOME="${HOME}/.local/share"
+export XDG_STATE_HOME="${HOME}/.local/state"
+export XDG_CACHE_HOME="${HOME}/.cache"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
+mkdir -p "${HOME}/.config/nvim" "${XDG_DATA_HOME}" "${XDG_STATE_HOME}" "${XDG_CACHE_HOME}" "${XDG_CONFIG_HOME}"
+
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-nvim-lock-tests.XXXXXX")"
+cleanup() { rm -rf "${WORK}" "${TEST_HOME}"; }
+trap cleanup EXIT
+
+PASS=0
+FAIL=0
+CASE_ERR=""
+
+pass() { PASS=$((PASS + 1)); printf 'PASS  %s\n' "$*"; }
+fail() { FAIL=$((FAIL + 1)); printf 'FAIL  %s\n' "$*"; }
+
+expect_contains() { # expect_contains <text> <needle> <description>
+  case "$1" in
+    *"$2"*) return 0 ;;
+    *) CASE_ERR+="; $3 (missing '$2')" ;;
+  esac
+}
+
+# --- stubs ------------------------------------------------------------------
+STUB_BIN="${WORK}/bin"
+mkdir -p "${STUB_BIN}"
+
+cat >"${STUB_BIN}/chezmoi" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${CHEZMOI_STUB_LOG:?CHEZMOI_STUB_LOG unset}"
+if [ "${1:-}" = "source-path" ]; then
+  [ -n "${CHEZMOI_STUB_SOURCE:-}" ] || exit 1
+  printf '%s\n' "${CHEZMOI_STUB_SOURCE}"
+  exit 0
+fi
+exit 0
+STUB
+
+cat >"${STUB_BIN}/git" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${GIT_STUB_LOG:?GIT_STUB_LOG unset}"
+for arg in "$@"; do
+  if [ "${arg}" = "--show-toplevel" ]; then
+    [ "${GIT_STUB_MODE:-repo}" = "repo" ] || exit 128
+    printf '%s\n' "${GIT_STUB_ROOT:?GIT_STUB_ROOT unset}"
+    exit 0
+  fi
+done
+exit 0
+STUB
+
+cat >"${STUB_BIN}/nvim" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${NVIM_STUB_LOG:?NVIM_STUB_LOG unset}"
+[ "${NVIM_STUB_MODE:-noop}" != "fail" ] || exit 1
+if [ "${NVIM_STUB_MODE:-noop}" = "copy" ]; then
+  cp -- "${NVIM_STUB_SOURCE:?NVIM_STUB_SOURCE unset}" "${NVIM_STUB_LIVE:?NVIM_STUB_LIVE unset}"
+fi
+exit 0
+STUB
+
+cat >"${STUB_BIN}/timeout" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${TIMEOUT_STUB_LOG:?TIMEOUT_STUB_LOG unset}"
+shift
+exec "$@"
+STUB
+
+chmod +x "${STUB_BIN}/chezmoi" "${STUB_BIN}/git" "${STUB_BIN}/nvim" "${STUB_BIN}/timeout"
+
+# stage_bin <dir> <cmd>...; symlink only the named stubs so a case can omit one.
+stage_bin() {
+  local dir="$1" cmd
+  shift
+  mkdir -p "${dir}"
+  for cmd in "$@"; do
+    ln -sf "${STUB_BIN}/${cmd}" "${dir}/${cmd}"
+  done
+}
+
+ALL_BIN="${WORK}/bin-all"
+stage_bin "${ALL_BIN}" chezmoi git nvim timeout
+
+# make_restricted_bin <dir> <stub>...; only core utilities plus the named
+# stubs, so a refusal case proves the tool is absent instead of relying on the
+# host not having it installed.
+make_restricted_bin() {
+  local dir="$1" util stub
+  shift
+  mkdir -p "${dir}"
+  for util in bash cat cp dirname grep mktemp rm sed sort awk; do
+    ln -sf "$(command -v "${util}")" "${dir}/${util}"
+  done
+  for stub in "$@"; do
+    ln -sf "${STUB_BIN}/${stub}" "${dir}/${stub}"
+  done
+}
+
+# --- fixture helpers --------------------------------------------------------
+
+new_case() { # new_case <name>
+  CASE_DIR="${WORK}/cases/$1"
+  rm -rf "${CASE_DIR}"
+  CASE_HOME="${CASE_DIR}/home"
+  CASE_SRC="${CASE_DIR}/src"
+  CASE_LOG="${CASE_DIR}/log"
+  LIVE="${CASE_HOME}/.config/nvim/lazy-lock.json"
+  SRC_LOCK="${CASE_SRC}/dot_config/nvim/lazy-lock.json"
+  mkdir -p "${CASE_HOME}/.config/nvim" "$(dirname "${SRC_LOCK}")" "${CASE_LOG}"
+  : >"${CASE_LOG}/chezmoi.log"
+  : >"${CASE_LOG}/git.log"
+  : >"${CASE_LOG}/nvim.log"
+  : >"${CASE_LOG}/timeout.log"
+  CASE_PATH="${ALL_BIN}:${BASE_PATH}"
+  CASE_GIT_MODE=repo
+  CASE_GIT_ROOT="${CASE_SRC}"
+  CASE_NVIM_MODE=noop
+  CASE_OUT=""
+  CASE_RC=0
+}
+
+# write_lock <path> <name:sha>...
+write_lock() {
+  local path="$1" entry name sha first=1
+  shift
+  {
+    printf '{\n'
+    for entry in "$@"; do
+      name="${entry%%:*}"
+      sha="${entry##*:}"
+      if ((first)); then
+        first=0
+      else
+        printf ',\n'
+      fi
+      printf '  "%s": { "branch": "main", "commit": "%s" }' "${name}" "${sha}"
+    done
+    printf '\n}\n'
+  } >"${path}"
+}
+
+run_lock() {
+  CASE_OUT="$(
+    env -i \
+      HOME="${CASE_HOME}" \
+      XDG_DATA_HOME="${CASE_HOME}/.local/share" \
+      XDG_CONFIG_HOME="${CASE_HOME}/.config" \
+      PATH="${CASE_PATH}" \
+      CHEZMOI_STUB_SOURCE="${SRC_LOCK}" \
+      CHEZMOI_STUB_LOG="${CASE_LOG}/chezmoi.log" \
+      GIT_STUB_MODE="${CASE_GIT_MODE}" \
+      GIT_STUB_ROOT="${CASE_GIT_ROOT}" \
+      GIT_STUB_LOG="${CASE_LOG}/git.log" \
+      NVIM_STUB_MODE="${CASE_NVIM_MODE}" \
+      NVIM_STUB_SOURCE="${SRC_LOCK}" \
+      NVIM_STUB_LIVE="${LIVE}" \
+      NVIM_STUB_LOG="${CASE_LOG}/nvim.log" \
+      TIMEOUT_STUB_LOG="${CASE_LOG}/timeout.log" \
+      bash "${SCRIPT}" "$@" 2>&1
+  )"
+  CASE_RC=$?
+}
+
+# --- cases ------------------------------------------------------------------
+
+case_lazy_sets_missing_false() {
+  if ! grep -Eq '^[[:space:]]*missing = false,' "${LAZY_LUA}"; then
+    CASE_ERR+="; lazy.lua no longer sets install.missing = false"
+  fi
+  if ! grep -Fq 'dotfiles-nvim-lock' "${LAZY_LUA}"; then
+    CASE_ERR+="; lazy.lua does not name the update path"
+  fi
+}
+
+case_help() {
+  new_case help
+  run_lock --help
+  [ "${CASE_RC}" -eq 0 ] || CASE_ERR+="; exit ${CASE_RC} (want 0)"
+  expect_contains "${CASE_OUT}" 'Usage:' 'usage text missing'
+  expect_contains "${CASE_OUT}" 'restore' 'restore not documented'
+}
+
+case_unknown_command() {
+  new_case unknown
+  run_lock frobnicate
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'unknown command: frobnicate' 'unknown command not named'
+}
+
+case_status_identical() {
+  new_case status_identical
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  run_lock status
+  [ "${CASE_RC}" -eq 0 ] || CASE_ERR+="; exit ${CASE_RC} (want 0)"
+  expect_contains "${CASE_OUT}" 'MATCH' 'match message missing'
+  case "${CASE_OUT}" in
+    *'"branch"'*) CASE_ERR+="; output looks like it printed the whole lockfile" ;;
+  esac
+}
+
+case_status_live_ahead() {
+  new_case status_live_ahead
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}" "gamma.nvim:${SHA_C}"
+  run_lock status
+  [ "${CASE_RC}" -eq 3 ] || CASE_ERR+="; exit ${CASE_RC} (want 3)"
+  expect_contains "${CASE_OUT}" 'live-ahead' 'ahead not classified'
+  expect_contains "${CASE_OUT}" 'gamma.nvim' 'changed plugin not named'
+  expect_contains "${CASE_OUT}" 'sync' 'sync next step missing'
+}
+
+case_status_live_behind() {
+  new_case status_live_behind
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}" "gamma.nvim:${SHA_C}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  run_lock status
+  [ "${CASE_RC}" -eq 3 ] || CASE_ERR+="; exit ${CASE_RC} (want 3)"
+  expect_contains "${CASE_OUT}" 'live-behind' 'behind not classified'
+  expect_contains "${CASE_OUT}" 'gamma.nvim' 'missing plugin not named'
+  expect_contains "${CASE_OUT}" 'restore' 'restore next step missing'
+}
+
+case_status_commit_differs() {
+  new_case status_commit_differs
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_B}"
+  run_lock status
+  [ "${CASE_RC}" -eq 3 ] || CASE_ERR+="; exit ${CASE_RC} (want 3)"
+  expect_contains "${CASE_OUT}" 'commit differs: alpha.nvim' 'commit difference not named'
+}
+
+case_status_without_chezmoi() {
+  new_case without_chezmoi
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+  make_restricted_bin "${WORK}/bin-no-chezmoi" git nvim timeout
+  CASE_PATH="${WORK}/bin-no-chezmoi"
+  run_lock status
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'chezmoi is not on PATH' 'missing chezmoi not reported'
+}
+
+case_sync_copies_without_committing() {
+  new_case sync_copy
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_D}"
+  local live_before src_before
+  live_before="$(cksum <"${LIVE}")"
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 0 ] || CASE_ERR+="; exit ${CASE_RC} (want 0)"
+  if cmp -s "${LIVE}" "${SRC_LOCK}"; then
+    :
+  else
+    CASE_ERR+="; source lockfile does not match the live lockfile after sync"
+  fi
+  [ "$(cksum <"${LIVE}")" = "${live_before}" ] || CASE_ERR+='; sync modified the live lockfile'
+  [ "$(cksum <"${SRC_LOCK}")" != "${src_before}" ] || CASE_ERR+='; sync did not change the source lockfile'
+  expect_contains "${CASE_OUT}" 'review: git -C' 'review command missing'
+  expect_contains "${CASE_OUT}" 'commit: git -C' 'commit command missing'
+  [ "$(grep -c 'rev-parse --show-toplevel$' "${CASE_LOG}/git.log" || true)" -eq 1 ] ||
+    CASE_ERR+='; git work-tree check did not run exactly once'
+  if grep -Eq '(^| )commit( |$)|(^| )add( |$)' "${CASE_LOG}/git.log"; then
+    CASE_ERR+='; sync ran a git write command'
+  fi
+}
+
+case_sync_refuses_outside_work_tree() {
+  new_case sync_no_repo
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_B}" "gamma.nvim:${SHA_C}"
+  CASE_GIT_MODE=none
+  local src_before
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'not inside a git work tree' 'refusal reason missing'
+  [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] || CASE_ERR+='; refused sync still copied the lockfile'
+}
+
+case_restore_converges() {
+  new_case restore_converges
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}" "beta.nvim:${SHA_B}"
+  CASE_NVIM_MODE=copy
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 0 ] || CASE_ERR+="; exit ${CASE_RC} (want 0)"
+  if cmp -s "${LIVE}" "${SRC_LOCK}"; then
+    :
+  else
+    CASE_ERR+='; live lockfile did not converge to the managed source'
+  fi
+  expect_contains "${CASE_OUT}" 'MATCH' 'match not reported after restore'
+  if ! grep -Fqx -- '--headless +Lazy! install +qa' "${CASE_LOG}/nvim.log"; then
+    CASE_ERR+='; restore did not install plugins before restoring'
+  fi
+  if ! grep -Fqx -- '--headless +Lazy! restore +qa' "${CASE_LOG}/nvim.log"; then
+    CASE_ERR+='; restore did not run nvim headless with Lazy! restore'
+  fi
+  if ! grep -Fq -- '1800 nvim --headless +Lazy! restore +qa' "${CASE_LOG}/timeout.log"; then
+    CASE_ERR+='; restore was not timeout-bounded'
+  fi
+  [ "$(grep -c . "${CASE_LOG}/nvim.log" || true)" -eq 2 ] ||
+    CASE_ERR+='; restore did not run exactly two headless nvim passes'
+}
+
+case_restore_handles_missing_plugin() {
+  new_case restore_missing_plugin
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}" "gamma.nvim:${SHA_C}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+  CASE_NVIM_MODE=copy
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 0 ] || CASE_ERR+="; exit ${CASE_RC} (want 0)"
+  if ! cmp -s "${LIVE}" "${SRC_LOCK}"; then
+    CASE_ERR+='; live lockfile did not converge to the managed source'
+  fi
+}
+
+case_restore_reports_nvim_failure() {
+  new_case restore_nvim_failure
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+  CASE_NVIM_MODE=fail
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'nvim failed while installing plugins' 'nvim failure not reported'
+}
+
+case_restore_without_nvim() {
+  new_case restore_no_nvim
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+  make_restricted_bin "${WORK}/bin-no-nvim" chezmoi git timeout
+  CASE_PATH="${WORK}/bin-no-nvim"
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 2 ] || CASE_ERR+="; exit ${CASE_RC} (want 2)"
+  expect_contains "${CASE_OUT}" 'nvim is not on PATH' 'missing nvim not reported'
+  [ ! -s "${CASE_LOG}/nvim.log" ] || CASE_ERR+='; nvim was invoked without being on PATH'
+}
+
+# --- runner -----------------------------------------------------------------
+run_case() { # run_case <function> <label>
+  CASE_ERR=""
+  "$1"
+  if [ -z "${CASE_ERR}" ]; then
+    pass "$2"
+  else
+    fail "$2${CASE_ERR}"
+  fi
+}
+
+run_case case_lazy_sets_missing_false 'lazy.lua disables startup installs of missing plugins'
+run_case case_help '--help documents the commands and exits 0'
+run_case case_unknown_command 'an unknown command is a usage error'
+run_case case_status_identical 'identical lockfiles exit 0 and print only a match'
+run_case case_status_live_ahead 'live-ahead drift exits 3 and names the plugin'
+run_case case_status_live_behind 'live-behind drift exits 3 and names the plugin'
+run_case case_status_commit_differs 'a commit difference is reported as drift'
+run_case case_status_without_chezmoi 'a missing chezmoi is refused'
+run_case case_sync_copies_without_committing 'sync copies live to source and never commits'
+run_case case_sync_refuses_outside_work_tree 'sync outside a git work tree is refused'
+run_case case_restore_converges 'restore converges the live lockfile to the managed one'
+run_case case_restore_handles_missing_plugin 'restore converges when the live file lacks plugins'
+run_case case_restore_reports_nvim_failure 'a failing nvim run is reported as an error'
+run_case case_restore_without_nvim 'restore without nvim is refused'
+
+printf '\nSummary: %d passed, %d failed\n' "${PASS}" "${FAIL}"
+[ "${FAIL}" -eq 0 ]

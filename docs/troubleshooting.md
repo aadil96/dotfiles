@@ -121,6 +121,21 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
 - **2026-11-23:** An installer leftover `~/.zprofile` prepended a hardcoded Node 26.6.0 path and shadowed mise. That file is not managed. Mise shims own `node`. If `node` is not the mise binary, remove the stale `~/.zprofile` and check `mise which node`.
 
+### Neovim rewrote lazy-lock.json after apply
+
+- **Symptom:** right after an install or `chezmoi apply`, `~/.config/nvim/lazy-lock.json` no longer matches the repository copy — `chezmoi diff` shows plugin commits that the repo does not record, or plugins appear that the repo never added. On another run, apply restores the repository version and the change disappears.
+- **Cause:** the lockfile has two writers. lazy.nvim installs missing plugins at startup and rewrites `lazy-lock.json` with whatever commits it checked out, while chezmoi installs the repository copy. A machine still running an older `lazy.lua` (without `install.missing = false`), or a session where plugins were updated or installed manually, produces that drift.
+- **Fix:** apply the repository version and let the helper converge:
+
+  ```sh
+  chezmoi apply ~/.config/nvim/lazy-lock.json
+  dotfiles-nvim-lock status     # 0 identical, 3 lists the differing plugin names
+  dotfiles-nvim-lock restore    # check installed plugins out at the managed commits
+  ```
+
+- If the divergence was a deliberate `:Lazy update`, do not restore it: run `dotfiles-nvim-lock sync`, review, and commit the source lockfile instead.
+- Current configuration sets `install.missing = false`, so ordinary startup no longer writes the file. See [Neovim plugins and the managed lockfile](operations/nvim-plugins.md) for ownership, the update workflow, and the manual `:Lazy restore` / `:Lazy update` fallbacks.
+
 ### OpenCode automatic updates
 
 - OpenCode uses `version = "latest"` and `auto_update = "24h"` in the global mise configuration. Mise checks at tool launches through shims/`mise exec`, or in the background at prompts in an activated shell. This is usage-triggered, not a daily scheduled job.

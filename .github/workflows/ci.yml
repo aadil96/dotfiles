@@ -70,6 +70,9 @@ jobs:
       - name: Hook recovery tests
         run: bash tests/hooks/run.sh
 
+      - name: Neovim lockfile tests
+        run: bash tests/nvim-lock/run.sh
+
   sandbox:
     name: Sandbox (${{ matrix.distro }})
     runs-on: ubuntu-latest
