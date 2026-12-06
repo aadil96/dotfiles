@@ -29,7 +29,7 @@ Rules that apply to every section:
 - Symlink and path rebase (planned)
 - [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
 - [Credential health after restore](#credential-health-after-restore)
-- Service health after restore (planned)
+- [AgentMemory health after restore](#agentmemory-health-after-restore)
 
 ## Large encrypted backup: download and unlock
 
@@ -492,7 +492,8 @@ The rows, in order:
 Exit codes:
 
 - `0` — every check ran and passed.
-- `2` — the saved GitHub token is definitively invalid.
+- `2` — the saved GitHub token is definitively invalid, or an installed
+  AgentMemory service does not answer.
 - `3` — partial: some checks were skipped or warned (for example `gh` is not
   installed, the network was down, the credential file is group-readable).
 - `1` — usage error.
@@ -531,3 +532,84 @@ CLI and re-run `verify --credentials` even when the integration works.
 - After rotating a token, revoke the old authorization in GitHub under
   **Settings → Applications → Authorized OAuth Apps** (GitHub CLI), so a
   restored copy of the old file is useless.
+
+## AgentMemory health after restore
+
+AgentMemory can be installed, enabled, and still unavailable to the session that
+needs it. Three layers have to line up: the local user service, the HTTP
+endpoint it serves, and the MCP registration that the agent host reads when it
+starts a session.
+
+```sh
+dotfiles-migrate verify --agentmemory
+```
+
+The check is read-only. It never sends an auth header or a key, and the recall
+probe sends only a fixed health query.
+
+### Reading the AgentMemory table
+
+| Row                    | What it proves                                                                       |
+| ---------------------- | ------------------------------------------------------------------------------------ |
+| `agentmemory service`  | The user unit is active and enabled, or the reason it cannot be read.                |
+| `agentmemory endpoint` | The local endpoint answers; HTTP 401 still counts as reachable.                      |
+| `agentmemory mcp`      | A recall probe runs when a client is registered; otherwise a manual step is printed. |
+
+Statuses and exit codes match the credential check: `0` working, `3` partial or
+skipped, `2` a service that is installed and enabled but not answering, `1`
+usage.
+
+### What the endpoint status means
+
+The probe is `http://localhost:3111/agentmemory/livez` with a short timeout.
+
+- **HTTP 200** — the service is up and the endpoint is ready.
+- **HTTP 401 or 403** — the service is up and protected. `livez` is reachable;
+  the running server simply expects its secret, so a plain localhost probe
+  without one is refused. This is a pass, not a failure. The check never sends
+  the key.
+- **Connection refused** — nothing is listening on the port. The service is
+  down, or it has not finished starting.
+- **Timeout** — something is filtering or the port is wrong. Check `ss -ltnp`
+  for the port the service actually bound.
+- **Host resolution failure** — a broken hosts file or proxy setting, not a
+  service problem.
+
+### Matching a failure to its cause
+
+| Detail in the table                        | Cause                                                       | Next command                                        |
+| ------------------------------------------ | ----------------------------------------------------------- | --------------------------------------------------- |
+| `unit not installed`                       | The user unit was never restored.                           | `systemctl --user enable --now agentmemory.service` |
+| `not active (state: inactive, enabled)`    | Installed and enabled, but not running.                     | `systemctl --user start agentmemory.service`        |
+| `active (enabled)` + `connection refused`  | The unit is up, the daemon inside is not.                   | `journalctl --user -u agentmemory.service -n 40`    |
+| `active (enabled)` + `timeout`             | Wrong port, or a firewall.                                  | `ss -ltnp`                                          |
+| `no agentmemory MCP entry ... host config` | The host has no MCP registration.                           | `mise which agentmemory-mcp`                        |
+| `no recall response ... may predate`       | Registered, but the session is older than the registration. | Start a new session.                                |
+| `systemd user bus unavailable`             | A container or WSL without user systemd.                    | Check the service on the host.                      |
+
+The AgentMemory service is `Type=forking` with a 180-second start timeout: the
+CLI exits after its worker daemon is ready, so a service that looks `inactive`
+immediately after a start may still be coming up. Re-check with
+`systemctl --user status agentmemory.service` before restarting in a loop.
+
+### Why a new session may be required
+
+An agent host reads its MCP configuration when a session starts. Registering or
+repairing the AgentMemory server does not reach a session that is already
+running, so a restored machine can show a working service, a healthy endpoint,
+and no AgentMemory tools at all. The `agentmemory mcp` row reports that state
+instead of faking a recall: start a new session and the tools appear.
+
+### Recovery path
+
+1. Confirm the service: `systemctl --user is-active agentmemory.service`.
+2. Confirm the endpoint: `curl -sS -o /dev/null -w '%{http_code}' http://localhost:3111/agentmemory/livez`.
+3. Confirm the registration: `mise which agentmemory-mcp`, then check the
+   agentmemory server entry in the opencode or codex config.
+4. Start a new session, then re-run `dotfiles-migrate verify --agentmemory`.
+
+An explicit probe is available when the client command is known:
+
+```sh
+dotfiles-migrate verify --agentmemory --mcp-cmd "$(mise which agentmemory-mcp)"
+```

@@ -90,8 +90,9 @@ make_tool_path() {
   done
 }
 
-# Stub for gh. It logs its argv so a case can prove no token or key value is
-# passed on a command line.
+# Stubs for gh, systemctl, curl, and the AgentMemory MCP server. Every stub
+# logs its argv so a case can prove no token, key, or auth header is passed or
+# printed.
 write_stubs() {
   local bin="$1"
   mkdir -p "${bin}"
@@ -122,7 +123,60 @@ esac
 exit 1
 STUB
 
-  chmod +x "${bin}/gh"
+  cat >"${bin}/systemctl" <<'STUB'
+#!/usr/bin/env bash
+printf 'systemctl %s\n' "$*" >>"${FAKE_ARG_LOG:-/dev/null}"
+case "${FAKE_AM_SERVICE:-active}" in
+  active)
+    case "$*" in
+      *is-active*) printf 'active\n'; exit 0 ;;
+      *is-enabled*) printf 'enabled\n'; exit 0 ;;
+    esac
+    ;;
+  inactive)
+    case "$*" in
+      *is-active*) printf 'inactive\n'; exit 3 ;;
+      *is-enabled*) printf 'enabled\n'; exit 0 ;;
+    esac
+    ;;
+  missing)
+    case "$*" in
+      *is-active*) printf 'inactive\n'; exit 3 ;;
+      *is-enabled*) printf 'Failed to get unit file state for agentmemory.service: No such file or directory\n' >&2; exit 1 ;;
+    esac
+    ;;
+esac
+exit 1
+STUB
+
+  cat >"${bin}/curl" <<'STUB'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >>"${FAKE_ARG_LOG:-/dev/null}"
+case "${FAKE_AM_HTTP:-200}" in
+  200) printf '200'; exit 0 ;;
+  401) printf '401'; exit 0 ;;
+  refused)
+    printf 'curl: (7) Failed to connect to localhost port 3111: Connection refused\n' >&2
+    printf '000'
+    exit 7
+    ;;
+  timeout)
+    printf 'curl: (28) Connection timed out after 5001 milliseconds\n' >&2
+    printf '000'
+    exit 28
+    ;;
+esac
+exit 7
+STUB
+
+  cat >"${bin}/agentmemory-mcp" <<'STUB'
+#!/usr/bin/env bash
+printf 'agentmemory-mcp %s\n' "$*" >>"${FAKE_ARG_LOG:-/dev/null}"
+cat >/dev/null
+printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"probe ok"}]}}'
+STUB
+
+  chmod +x "${bin}/gh" "${bin}/systemctl" "${bin}/curl" "${bin}/agentmemory-mcp"
 }
 
 # Verify fixture HOME: Git identity, a signing key that works, and an
@@ -137,6 +191,17 @@ new_verify_home() {
   printf 'github.com:\n    oauth_token: ghp_FAKEtokenNOTreal123456789\n    user: tester\n' \
     >"${dir}/.config/gh/hosts.yml"
   chmod 600 "${dir}/.config/gh/hosts.yml"
+  printf '%s\n' "${dir}"
+}
+
+# AgentMemory fixture HOME; pass "with-mcp" to register the MCP server.
+new_agentmemory_home() {
+  local dir="$1" registration="${2:-with-mcp}"
+  mkdir -p "${dir}/.config/opencode"
+  if [[ "${registration}" == with-mcp ]]; then
+    printf '{"mcp":{"agentmemory":{"type":"local","command":["agentmemory-mcp"]}}}\n' \
+      >"${dir}/.config/opencode/opencode.json"
+  fi
   printf '%s\n' "${dir}"
 }
 
@@ -353,6 +418,100 @@ case_credentials_hosts_perms() {
   finish_case "${name}"
 }
 
+case_agentmemory_active() {
+  local name="verify --agentmemory reports an active service, a live endpoint, and a working recall"
+  local home="${WORK}/am-active/home" args="${WORK}/am-active/args.log" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+  mkdir -p "${WORK}/am-active"
+  : >"${args}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_ARG_LOG="${args}" FAKE_AM_SERVICE=active FAKE_AM_HTTP=200 \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "active (enabled)" "service row"
+  expect_contains "${out}" "HTTP 200" "endpoint row"
+  expect_contains "${out}" "recall returned a response" "recall row"
+  finish_case "${name}"
+}
+
+case_agentmemory_inactive() {
+  local name="verify --agentmemory treats an installed but inactive service as unreachable (exit 2)"
+  local home="${WORK}/am-inactive/home" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_AM_SERVICE=inactive FAKE_AM_HTTP=refused \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "not active" "names the service state"
+  expect_contains "${out}" "systemctl --user start agentmemory.service" "gives the recovery command"
+  finish_case "${name}"
+}
+
+case_agentmemory_refused() {
+  local name="verify --agentmemory separates an active service from an unreachable endpoint"
+  local home="${WORK}/am-refused/home" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_AM_SERVICE=active FAKE_AM_HTTP=refused \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "active (enabled)" "service is still reported as active"
+  expect_contains "${out}" "connection refused" "names the endpoint failure"
+  if [[ "${out}" == *"not active"* ]]; then
+    CASE_ERR+="; an active service was reported as inactive"
+  fi
+  finish_case "${name}"
+}
+
+case_agentmemory_auth_required() {
+  local name="verify --agentmemory reports HTTP 401 as reachable and never sends an auth header"
+  local home="${WORK}/am-401/home" args="${WORK}/am-401/args.log" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+  mkdir -p "${WORK}/am-401"
+  : >"${args}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_ARG_LOG="${args}" FAKE_AM_SERVICE=active FAKE_AM_HTTP=401 \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "reachable, authentication required" "401 is not a failure"
+  expect_contains "${out}" "| OK" "endpoint row is OK"
+  if [[ "$(<"${args}")" == *"-H"* || "$(<"${args}")" == *"Authorization"* || "${out}" == *"Bearer"* ]]; then
+    CASE_ERR+="; an auth header was sent or printed"
+  fi
+  finish_case "${name}"
+}
+
+case_agentmemory_no_mcp() {
+  local name="verify --agentmemory prints a manual MCP step when no client is registered"
+  local home="${WORK}/am-nomcp/home" out rc
+  new_agentmemory_home "${home}" no-mcp >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_AM_SERVICE=active FAKE_AM_HTTP=200 \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "no agentmemory MCP entry" "names the missing registration"
+  expect_contains "${out}" "register the agentmemory MCP server" "prints the manual step"
+  if [[ "${out}" == *"recall returned a response"* ]]; then
+    CASE_ERR+="; reported a recall that never ran"
+  fi
+  finish_case "${name}"
+}
+
 # --- main --------------------------------------------------------------------
 
 if ! command -v gpg >/dev/null 2>&1; then
@@ -390,6 +549,11 @@ case_credentials_invalid
 case_credentials_offline
 case_credentials_gh_absent
 case_credentials_hosts_perms
+case_agentmemory_active
+case_agentmemory_inactive
+case_agentmemory_refused
+case_agentmemory_auth_required
+case_agentmemory_no_mcp
 
 printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
 [[ "${FAIL}" -eq 0 ]]

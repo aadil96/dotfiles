@@ -2,9 +2,9 @@
 # dotfiles-migrate — offline helpers for the dotfiles migration runbook.
 #
 # This build implements the CLI skeleton, `gpg-restore`, and `verify`
-# (credential health). The remaining subcommands (stage, rebase-links,
-# inventory, merge-report) are dispatched as placeholders so later changes can
-# fill them in without reshaping the CLI.
+# (credential health and AgentMemory health). The remaining subcommands
+# (stage, rebase-links, inventory, merge-report) are dispatched as
+# placeholders so later changes can fill them in without reshaping the CLI.
 #
 # Rules:
 #   - anything that changes files defaults to a dry run; --apply opts in
@@ -96,17 +96,21 @@ Commands:
       --force is given. Never reads a passphrase from argv or prints key
       material.
 
-  verify [--credentials] [--staging-dir DIR]
-      Post-restore health check for the restored credentials.
+  verify [--credentials] [--agentmemory] [--staging-dir DIR] [--mcp-cmd CMD]
+      Post-restore health check. Without a group flag it runs every group.
       --credentials  GitHub CLI credential state (rejected token vs
                      unreachable network), the saved credential file's
                      permissions and staging overlap, Git identity, and a
                      signed commit in a disposable repository.
+      --agentmemory  agentmemory.service state, the local /agentmemory/livez
+                     endpoint, and an MCP recall when a client is configured.
       --staging-dir  warn when a credential file sits inside this directory,
                      which would put it into a shared backup.
+      --mcp-cmd      explicit MCP client command for the recall probe.
       Never prints a token, a key, or an auth header.
-      Exit codes: 0 all good, 2 a definitively invalid credential, 3 partial
-      (warnings or skipped checks).
+      Exit codes: 0 all good, 2 a definitively invalid credential or an
+      installed AgentMemory service that does not answer, 3 partial (warnings
+      or skipped checks).
 
   stage <archive> <dest> [--resume] [--force]                 (planned)
   rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
@@ -358,6 +362,9 @@ cmd_gpg_restore() {
 # --- verify ------------------------------------------------------------------
 
 GH_PROBE_TIMEOUT=10
+HTTP_TIMEOUT=5
+AM_UNIT="agentmemory.service"
+AM_URL="http://localhost:3111/agentmemory/livez"
 
 VERIFY_ROWS=()
 VERIFY_NEXT=()
@@ -373,6 +380,11 @@ SIGN_LOG=""
 
 GH_OUT=""
 GH_RC=0
+SYS_OUT=""
+SYS_RC=0
+HTTP_CODE=""
+HTTP_ERR=""
+HTTP_RC=0
 
 # Append one row to the verification table. A row is "name|status|detail"; '|'
 # is folded out of the detail so the table stays parseable.
@@ -430,8 +442,13 @@ gh_run() {
   GH_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" gh "$@" 2>&1)" || GH_RC=$?
 }
 
-# A stubbed `gh` may print anything; keep a secret out of the table. The saved
-# credential lives in hosts.yml, so this path is not secret itself.
+sys_run() {
+  SYS_RC=0
+  SYS_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" systemctl "$@" 2>&1)" || SYS_RC=$?
+}
+
+# `gh` and `curl` stubs may print anything; keep a secret out of the table.
+# The saved credential lives in hosts.yml, so this path is not secret itself.
 gh_hosts_file() {
   printf '%s/hosts.yml\n' "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/gh}"
 }
@@ -579,18 +596,184 @@ check_git_signing() {
   esac
 }
 
+http_probe() {
+  local url="$1" err
+  err="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-http.XXXXXX")" \
+    || die 1 "could not create a temporary directory"
+  CLEANUP_PATHS+=("${err}")
+  HTTP_RC=0
+  HTTP_CODE="$(curl --silent --show-error --max-time "${HTTP_TIMEOUT}" \
+    --output /dev/null --write-out '%{http_code}' "${url}" 2>"${err}")" || HTTP_RC=$?
+  HTTP_ERR="$(<"${err}")"
+}
+
+# True when a host config mentions an agentmemory MCP server. Grep is enough:
+# the point is "is a client registered", not to parse the file.
+find_agentmemory_mcp_config() {
+  local base="${XDG_CONFIG_HOME:-${HOME}/.config}" file
+  for file in \
+    "${base}/opencode/opencode.json" \
+    "${base}/opencode/opencode.jsonc" \
+    "${base}/opencode/ocx.jsonc" \
+    "${HOME}/.opencode.json" \
+    "${base}/codex/config.toml" \
+    "${HOME}/.codex/config.toml"; do
+    if [[ -f "${file}" ]] && grep -q 'agentmemory' "${file}" 2>/dev/null; then
+      printf '%s\n' "${file}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+MCP_RESULT=""
+MCP_DETAIL=""
+
+# Send the minimal MCP handshake plus one harmless recall call over stdio and
+# require a JSON-RPC result. No user data is included in the query.
+mcp_recall_probe() {
+  local cmd="$1" out="" rc=0
+  local -a argv=()
+  read -r -a argv <<< "${cmd}"
+  MCP_RESULT=failed
+  MCP_DETAIL="no MCP command"
+  if [[ "${#argv[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  out="$(
+    {
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"dotfiles-migrate","version":"1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recall","arguments":{"query":"dotfiles-migrate health probe"}}}'
+    } | run_timeout 20 "${argv[@]}" 2>&1
+  )" || rc=$?
+
+  if [[ "${out}" == *'"result"'* ]]; then
+    MCP_RESULT=ok
+    MCP_DETAIL="recall returned a response"
+  elif [[ "${out}" == *'"error"'* ]]; then
+    MCP_DETAIL="recall returned an error: $(first_line "${out}")"
+  else
+    MCP_DETAIL="no recall response (exit ${rc}); the session may predate the connection"
+  fi
+}
+
+check_agentmemory_mcp() {
+  local mcp_cmd="$1" cfg=""
+  cfg="$(find_agentmemory_mcp_config || true)"
+
+  if [[ -n "${mcp_cmd}" ]]; then
+    mcp_recall_probe "${mcp_cmd}"
+  elif [[ -n "${cfg}" ]]; then
+    if command -v agentmemory-mcp >/dev/null 2>&1; then
+      mcp_recall_probe agentmemory-mcp
+    else
+      record_check "agentmemory mcp" SKIP "registered in ${cfg}; the server binary is not on PATH"
+      record_next "mise which agentmemory-mcp    # register that path, then start a new session"
+      return
+    fi
+  else
+    record_check "agentmemory mcp" SKIP "no agentmemory MCP entry in the opencode or codex host config"
+    record_next "register the agentmemory MCP server in the host config, then start a new session"
+    return
+  fi
+
+  if [[ "${MCP_RESULT}" == ok ]]; then
+    record_check "agentmemory mcp" OK "${MCP_DETAIL}"
+  else
+    record_check "agentmemory mcp" FAIL "${MCP_DETAIL}"
+    record_next "start a new session: the host registers MCP servers at session start"
+  fi
+}
+
+check_agentmemory() {
+  local mcp_cmd="$1" service_state=unknown endpoint_ok=0
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    record_check "agentmemory service" SKIP "systemd not available (container or WSL?); check the service on the host"
+  else
+    sys_run --user is-active "${AM_UNIT}"
+    local active_out="${SYS_OUT}" active_rc="${SYS_RC}"
+    sys_run --user is-enabled "${AM_UNIT}"
+    local enabled_out="${SYS_OUT}" enabled_rc="${SYS_RC}"
+
+    if [[ "${active_out}" == *"Failed to connect to bus"* || "${active_out}" == *"not been booted with systemd"* ]]; then
+      record_check "agentmemory service" SKIP "systemd user bus unavailable; check the service on the host"
+    elif [[ "${active_rc}" -eq 0 && "${active_out}" == "active" ]]; then
+      service_state=active
+      record_check "agentmemory service" OK "active (${enabled_out})"
+    elif [[ "${enabled_rc}" -ne 0 && ( "${enabled_out}" == *"not-found"* || "${enabled_out}" == *"No such file"* || "${active_out}" == *"could not be found"* ) ]]; then
+      service_state=missing
+      record_check "agentmemory service" SKIP "unit not installed (${active_out})"
+      record_next "install agentmemory, then: systemctl --user enable --now ${AM_UNIT}"
+    else
+      service_state=inactive
+      record_check "agentmemory service" FAIL "not active (state: ${active_out}, ${enabled_out})"
+      record_next "systemctl --user start ${AM_UNIT}    # then journalctl --user -u ${AM_UNIT} -n 40"
+    fi
+  fi
+
+  http_probe "${AM_URL}"
+  if [[ "${HTTP_RC}" -eq 0 ]]; then
+    case "${HTTP_CODE}" in
+      2??)
+        endpoint_ok=1
+        record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE} at ${AM_URL}"
+        ;;
+      401 | 403)
+        endpoint_ok=1
+        record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE}: reachable, authentication required (no key sent)"
+        record_next "the running server requires a key; a plain localhost probe without one is expected to be refused"
+        ;;
+      *)
+        record_check "agentmemory endpoint" FAIL "HTTP ${HTTP_CODE} at ${AM_URL}"
+        record_next "journalctl --user -u ${AM_UNIT} -n 40    # the endpoint answered, the service is unhealthy"
+        ;;
+    esac
+  elif [[ "${HTTP_ERR}" == *"onnection refused"* ]]; then
+    record_check "agentmemory endpoint" FAIL "connection refused: nothing is listening on localhost:3111"
+    record_next "systemctl --user restart ${AM_UNIT}"
+  elif [[ "${HTTP_RC}" -eq 28 || "${HTTP_ERR}" == *"imed out"* ]]; then
+    record_check "agentmemory endpoint" FAIL "timeout: localhost:3111 does not answer (port mismatch or firewall)"
+    record_next "ss -ltnp    # confirm which port the service actually listens on"
+  elif [[ "${HTTP_ERR}" == *"resolve"* || "${HTTP_ERR}" == *"resolve host"* ]]; then
+    record_check "agentmemory endpoint" FAIL "host resolution failed: $(first_line "${HTTP_ERR}")"
+    record_next "check the hostname and port, then re-run: dotfiles-migrate verify --agentmemory"
+  else
+    record_check "agentmemory endpoint" FAIL "curl exit ${HTTP_RC}: $(first_line "${HTTP_ERR}")"
+  fi
+
+  # An installed service that does not answer is the failure this check exists
+  # to catch, so it is a hard verdict rather than a partial one.
+  if [[ "${service_state}" == active || "${service_state}" == inactive ]]; then
+    if [[ "${endpoint_ok}" -eq 0 ]]; then
+      VERIFY_HARD=1
+    fi
+  fi
+
+  check_agentmemory_mcp "${mcp_cmd}"
+}
+
 cmd_verify() {
-  local do_credentials=0 staging_dir=""
+  local do_credentials=0 do_agentmemory=0 staging_dir="" mcp_cmd=""
 
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
       --credentials) do_credentials=1 ;;
+      --agentmemory) do_agentmemory=1 ;;
       --staging-dir)
         [[ "$#" -ge 2 ]] || die 1 "--staging-dir requires a directory argument"
         staging_dir="$2"
         shift
         ;;
       --staging-dir=*) staging_dir="${1#*=}" ;;
+      --mcp-cmd)
+        [[ "$#" -ge 2 ]] || die 1 "--mcp-cmd requires a command argument"
+        mcp_cmd="$2"
+        shift
+        ;;
+      --mcp-cmd=*) mcp_cmd="${1#*=}" ;;
       -h | --help)
         usage
         exit 0
@@ -610,8 +793,9 @@ cmd_verify() {
     [[ -d "${staging_dir}" ]] || die 1 "staging directory not found: ${staging_dir}"
   fi
 
-  if ((do_credentials == 0)); then
+  if ((do_credentials == 0 && do_agentmemory == 0)); then
     do_credentials=1
+    do_agentmemory=1
   fi
 
   if ((do_credentials)); then
@@ -619,6 +803,11 @@ cmd_verify() {
     check_gh_credentials "${staging_dir}"
     check_git_identity
     check_git_signing
+  fi
+
+  if ((do_agentmemory)); then
+    log "AgentMemory checks"
+    check_agentmemory "${mcp_cmd}"
   fi
 
   print_verify_table
@@ -638,7 +827,7 @@ cmd_verify() {
 
   log ""
   if ((VERIFY_HARD)); then
-    log "Verdict: a credential is definitively invalid (exit 2)"
+    log "Verdict: a credential is definitively invalid, or an installed service does not answer (exit 2)"
     exit 2
   fi
   if ((VERIFY_FAIL || VERIFY_WARN || VERIFY_SKIP)); then

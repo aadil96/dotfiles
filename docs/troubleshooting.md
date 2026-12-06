@@ -270,3 +270,17 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   ```
 
   `gh auth login` needs a browser-capable session. Treat a `WARN api.github.com unreachable` row differently from `FAIL saved token rejected by GitHub`: offline cannot be fixed by logging in again. Full steps are in [Credential health after restore](operations/migration.md#credential-health-after-restore).
+
+### AgentMemory tools missing after a restore
+
+- **Symptom**: after restoring a machine, an agent session has no AgentMemory tools at all, and `systemctl --user is-active agentmemory.service` reports `inactive`. Memory works again in a later session.
+- **Cause**: three separate layers must line up, and a restore can leave any of them behind. The user service may be installed but not started; a started service may not have bound `localhost:3111` yet; and an agent host reads its MCP configuration only when a session starts, so a session that predates the registration never sees the tools.
+- **Fix**: check all three, then start a new session:
+
+  ```sh
+  dotfiles-migrate verify --agentmemory
+  systemctl --user status agentmemory.service
+  ```
+
+  The table separates the causes: `not active` is the service, `connection refused` with an active unit is the daemon or its startup, and `no agentmemory MCP entry` or `no recall response ... may predate` means the host registration or the session, not the service. `HTTP 401` on `/agentmemory/livez` is a healthy, protected service, not a failure.
+- **Note**: the unit is `Type=forking` with a 180-second start timeout, so re-check `status` before restarting it in a loop. Full steps are in [AgentMemory health after restore](operations/migration.md#agentmemory-health-after-restore).
