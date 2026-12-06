@@ -67,6 +67,9 @@ jobs:
       - name: Migration CLI tests
         run: bash tests/migration/run.sh
 
+      - name: Hook recovery tests
+        run: bash tests/hooks/run.sh
+
   sandbox:
     name: Sandbox (${{ matrix.distro }})
     runs-on: ubuntu-latest

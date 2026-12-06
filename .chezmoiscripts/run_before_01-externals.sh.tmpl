@@ -1,0 +1,222 @@
+#!/bin/bash
+# chezmoi template: pre-apply recovery for git-repo externals (runs on EVERY
+# apply, after the conflict guard and the one-time prereqs hook).
+#
+# Why this hook exists (#80)
+#   When a managed git-repo external's checkout is missing but chezmoi still
+#   records that it wrote the target, apply asks
+#   ".config/opencode has changed since chezmoi last wrote it?" and, on an
+#   unattended run with no TTY, dies with "could not open a new TTY". A
+#   targeted state reset used to be needed before apply could continue.
+#
+# Why it does not clear chezmoi's recorded state
+#   The obvious fix - `chezmoi state delete` for the recorded target - cannot
+#   run from a hook. The outer apply holds the bolt lock on the persistent
+#   state file, so every nested `chezmoi state get|delete` dies with
+#   "timeout obtaining persistent state lock, is another instance of chezmoi
+#   running?" (reproduced against v2.72.1; `chezmoi managed`/`cat` stay
+#   lock-free, `state` does not). Deleting the state file or racing the lock is
+#   not an option, so this hook recovers through the checkout instead.
+#
+# How the recovery works
+#   chezmoi decides clone-vs-pull when it READS the source state, which happens
+#   before any run_before hook, but it prompts for a dirty target when it
+#   APPLIES it, which happens after. That leaves the target's presence as the
+#   one safe lever:
+#     usable checkout -> leave it completely alone, including local changes.
+#     missing target  -> create it as an EMPTY directory. chezmoi already chose
+#                        "clone", and `git clone` accepts an existing empty
+#                        directory, so apply clones with its own arguments and
+#                        never reaches the prompt. When the external is not due
+#                        for a refresh yet, the empty directory simply stays
+#                        until it is; the next due run then finds it and the
+#                        branch below clones it.
+#     empty directory -> chezmoi already chose "pull", which fails outside a
+#                        repository (leftover from an interrupted clone), so
+#                        clone it here and let apply's pull succeed. This
+#                        recovery clone is a plain `git clone`; the external's
+#                        own `.clone` args are not replayed.
+#     other content   -> stop BEFORE apply can prompt, and touch nothing.
+#
+# This hook never deletes, moves, or rewrites an external's contents. It only
+# creates an empty target or clones into one that is already empty.
+#
+# Known limitation: .chezmoiignore is not evaluated here (it needs chezmoi's
+# template renderer). No git-repo external target in this repo is ignored; if
+# one ever is, this hook would still prepare an empty directory for it.
+set -euo pipefail
+
+log() { printf '[portable-install] %s\n' "$*"; }
+
+DEST="${CHEZMOI_DEST_DIR:-$HOME}"
+DEST="${DEST%/}"
+
+SRC="${CHEZMOI_SOURCE_DIR:-${CHEZMOI_WORKING_TREE:-}}"
+if [ -z "$SRC" ] || [ ! -d "$SRC" ]; then
+  log "SKIP: cannot locate the chezmoi source directory; external recovery not attempted"
+  exit 0
+fi
+
+# --- collect git-repo externals from .chezmoiexternal.toml + .chezmoiexternals/
+#
+# Emits one line per git-repo external: "<source file>\t<target>\t<url>".
+# A top-level section header ["<target>"] opens a record and the section's own
+# type/url keys fill it in. Sub-tables such as ["<target>".clone] and
+# ["<target>".pull] are not settings of the external itself, so they end the
+# record and their keys are ignored. Go template directives match none of these
+# patterns and are skipped, which is why an unrendered template cannot be
+# mistaken for a target.
+read_externals() {
+  local files=() f
+  if [ -f "$SRC/.chezmoiexternal.toml" ]; then
+    files+=("$SRC/.chezmoiexternal.toml")
+  fi
+  for f in "$SRC"/.chezmoiexternals/*; do
+    if [ -f "$f" ]; then
+      files+=("$f")
+    fi
+  done
+  [ "${#files[@]}" -gt 0 ] || return 0
+
+  awk '
+    function value_of(line,   quote) {
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      if (substr(line, 1, 1) != "\"") return ""
+      line = substr(line, 2)
+      quote = index(line, "\"")
+      if (quote == 0) return ""
+      return substr(line, 1, quote - 1)
+    }
+    function flush() {
+      if (cur != "" && type == "git-repo") printf "%s\t%s\t%s\n", fname, cur, url
+      cur = ""
+      type = ""
+      url = ""
+      fname = ""
+    }
+    /^[[:space:]]*\[/ {
+      flush()
+      h = $0
+      sub(/^[[:space:]]*/, "", h)
+      if (h ~ /^\["[^"]*"\][[:space:]]*(#.*)?$/) {
+        sub(/^\["/, "", h)
+        sub(/"\][[:space:]]*(#.*)?$/, "", h)
+        cur = h
+        fname = FILENAME
+      }
+      next
+    }
+    /^[[:space:]]*type[[:space:]]*=/ {
+      if (cur != "" && type == "") type = value_of($0)
+      next
+    }
+    /^[[:space:]]*url[[:space:]]*=/ {
+      if (cur != "" && url == "") url = value_of($0)
+      next
+    }
+    END { flush() }
+  ' "${files[@]}"
+}
+
+externals="$(read_externals)"
+if [ -z "$externals" ]; then
+  exit 0
+fi
+
+# A literal Go-template opener, built at runtime so this file contains no
+# template action of its own.
+tmpl_open="$(printf '%s%s' '{' '{')"
+
+is_empty_dir() {
+  local listing
+  [ -d "$1" ] || return 1
+  listing="$(ls -A "$1" 2>/dev/null)" || return 1
+  [ -z "$listing" ]
+}
+
+# --- phase 1: validate every external before changing anything ---------------
+# Collecting problems first keeps the failure message honest ("nothing was
+# modified") even when several externals are involved.
+problems=()
+while IFS=$'\t' read -r src_file rel url; do
+  [ -n "$rel" ] || continue
+  case "/$rel/" in
+    //* | */../*)
+      problems+=("$rel is not a plain relative target path (from $src_file)")
+      continue
+      ;;
+  esac
+  target="$DEST/$rel"
+
+  if [ -e "$target/.git" ]; then
+    continue
+  fi
+  if [ -e "$target" ] && [ ! -d "$target" ]; then
+    problems+=("$target exists but is not a directory (from $src_file)")
+    continue
+  fi
+  if [ -d "$target" ] && ! is_empty_dir "$target"; then
+    problems+=("$target holds content that is not a git checkout (from $src_file)")
+    continue
+  fi
+  case "$url" in
+    "" | *"$tmpl_open"*)
+      problems+=("$target has no usable url in $src_file (missing or templated)")
+      continue
+      ;;
+  esac
+done <<< "$externals"
+
+if [ "${#problems[@]}" -gt 0 ]; then
+  log "ERROR: ${#problems[@]} git-repo external(s) cannot be recovered automatically:"
+  for p in "${problems[@]}"; do
+    log "  $p"
+  done
+  log "Nothing was deleted or moved; your content was preserved."
+  log "Recover with either option, then re-run the install:"
+  log "  1. move the path aside:  mv <path> <path>.backup-<timestamp>"
+  log "  2. keep a copy elsewhere, then remove <path> and re-run"
+  log "An existing checkout never needs its url, so a missing or templated url"
+  log "only blocks recovery of a missing or empty target."
+  exit 1
+fi
+
+# --- phase 2: act ------------------------------------------------------------
+while IFS=$'\t' read -r src_file rel url; do
+  [ -n "$rel" ] || continue
+  target="$DEST/$rel"
+
+  if [ -e "$target/.git" ]; then
+    log "preserve external: $target"
+    continue
+  fi
+
+  if [ -d "$target" ]; then
+    # Empty directory: chezmoi already chose "pull" for this run, which fails
+    # outside a repository. Clone it now so that pull succeeds.
+    if ! command -v git >/dev/null 2>&1; then
+      log "ERROR: git is not available, so external $target cannot be restored"
+      log "Install git, then re-run the install."
+      exit 1
+    fi
+    log "RECOVER: cloning external $target into its existing empty directory"
+    if ! git clone "$url" "$target"; then
+      log "ERROR: git clone failed for external $target"
+      log "Nothing else was modified. Recover by removing $target, then re-run"
+      log "the install, or clone $url into it yourself."
+      exit 1
+    fi
+    continue
+  fi
+
+  # Missing target: chezmoi already chose "clone" for this run. An empty
+  # directory lets `git clone` land without the dirty-target prompt.
+  if ! mkdir -p "$target"; then
+    log "ERROR: cannot create $target for external recovery"
+    log "Check permissions on $(dirname "$target"), then re-run the install."
+    exit 1
+  fi
+  log "RECOVER: prepared empty directory at $target; apply will clone it"
+done <<< "$externals"
+
+exit 0

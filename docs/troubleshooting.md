@@ -21,6 +21,24 @@
 - **Recovery**: move or back up the conflicting file(s) listed in the message (or merge your changes into the managed version), then re-run the install one-liner. Nothing is ever deleted or moved automatically; the guard only reports.
 - Externals (mise, devpod, fonts, opencode config, zsh-autosuggestions) are excluded from the conflict scan — they are expected to refresh.
 
+### chezmoi apply stops at the OpenCode checkout
+
+- **Symptom:** `chezmoi apply` (or the install one-liner) prints `.config/opencode has changed since chezmoi last wrote it?` and then `chezmoi: .config/opencode: could not open a new TTY: open /dev/tty: no such device or address`, so an unattended run stops. On a terminal it waits for an answer instead.
+- **Cause:** the OpenCode checkout (`~/.config/opencode`) is gone, but chezmoi still records that it wrote that target. A missing directory whose last-written state says it was a directory counts as a dirty target, so apply asks for confirmation instead of cloning it again.
+- **Fix:** re-run the install one-liner (or `chezmoi apply`). The `run_before_01-externals` hook prepares the missing checkout before apply runs, so no prompt appears:
+  - a missing target is created as an empty directory, and chezmoi's own `git clone` lands in it;
+  - a leftover empty directory (an interrupted clone) is cloned by the hook, and apply's `git pull --ff-only` then succeeds;
+  - a real checkout is left completely alone, so **local changes inside a real checkout are never touched**, and apply's own pull decides what to do with them.
+- If the path holds content that is not a git checkout, the hook stops before apply, names the path, keeps the content, and prints two recovery options: move it aside (`mv <path> <path>.backup-<timestamp>`) or keep a copy elsewhere and remove it, then re-run. Nothing is ever deleted or moved automatically.
+- The hook cannot clear chezmoi's recorded state from inside apply: the outer apply holds the persistent-state lock, so a nested `chezmoi state delete` fails with `timeout obtaining persistent state lock`. That is why recovery works through the checkout. The targeted reset is still available when no apply is running, and is equivalent:
+
+  ```sh
+  chezmoi state delete --bucket=entryState --key="$HOME/.config/opencode"
+  chezmoi state delete --bucket=gitRepoExternalState --key="$HOME/.config/opencode"
+  ```
+
+- The same recovery applies to the other git-repo external, `~/.zsh/zsh-autosuggestions`; the hook reads every git-repo external from `.chezmoiexternal.toml` and `.chezmoiexternals/*`. File and archive externals (mise, devpod, fonts) are not touched.
+
 ### Re-running a one-shot hook (run_once)
 
 - One-shot hooks (`run_once_*`) run exactly once and skip on later applies. To force a hook to run again, reset chezmoi's script state:
