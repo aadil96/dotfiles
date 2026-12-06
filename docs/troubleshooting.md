@@ -106,6 +106,16 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - Retry a failed installation per tool with `mise install <tool>` (or run `mise install` again); the mise binary lives at `~/.local/bin/mise`
 - If apply stops while downloading `~/.local/bin/mise` with a checksum error, the pin in `.chezmoiexternals/mise.toml.tmpl` and the release `SHASUMS256.txt` disagree. Copy the raw-binary checksums for `linux-x64`, `linux-arm64`, `macos-x64`, and `macos-arm64` from that file, and keep `$version` equal to `MISE_VERSION` in `.github/workflows/ci.yml`.
 - If the install is skipped entirely, check whether `DOTFILES_TEST_SKIP_PACKAGES=1` is set (test-only escape hatch, not for normal installs).
+- If apply appears hung on one package, see [mise install stalls on a package](#mise-install-stalls-on-a-package).
+
+### mise install stalls on a package
+
+- **Symptom:** `chezmoi apply` (or the install one-liner) appears hung after most tools installed, usually while fetching one npm package. The install log stops growing, and retrying later with npm or a plain `mise install` completes it.
+- **Cause:** a single package download had no per-tool time bound, so one stalled connection held the whole `mise install`. Other release downloads slowing down are ordinary network variance; only the stall blocks progress.
+- **What the hook does now:** `run_onchange_after_01-install-packages` bounds the whole install (1,800 seconds) and, on failure, lists the tools `mise ls --missing` still reports. Each missing tool is retried individually twice under a 900-second bound, logging `STALL/FAILED: <tool> (attempt N)`. npm-backed tools then fall back to `npm install -g`. `timeout` provides the bounds when installed; macOS without it runs the commands unbounded as before. Override the limits with `DOTFILES_MISE_INSTALL_TIMEOUT` and `DOTFILES_MISE_TOOL_TIMEOUT`.
+- **Recovery:** re-run the install one-liner. Completed tools are skipped, so only the missing tool is retried; use `mise install <tool>` to retry one tool directly.
+- **npm fallback caveat:** the fallback is only used for `npm:` tools, runs `npm install -g <package>`, and then verifies the executable (`openclaw`, `opencode`, `agentmemory-mcp`, `agentmemory`, `gemini`, `wrangler`, `aicommits`, `caveman-code`). A missing executable still fails the tool, and the global npm copy may differ from the mise pin and is not tracked by mise. Re-running `mise install` remains the source of truth.
+- **Still failing:** follow [mise install fails](#mise-install-fails), check [Tool excluded during install](#tool-excluded-during-install), and for CI or sandbox lanes see [Full sandbox lane fails after mise install](#full-sandbox-lane-fails-after-mise-install). A downgrade after re-running apply is covered by [chezmoi apply downgrades agentmemory, cloudflared, or OpenClaw](#chezmoi-apply-downgrades-agentmemory-cloudflared-or-openclaw).
 
 ### Stale ~/.zprofile shadows node
 

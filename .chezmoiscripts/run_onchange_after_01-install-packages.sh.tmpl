@@ -5,6 +5,23 @@
 # config file changes. Mise binary must already exist at $HOME/.local/bin/mise
 # (placed by the chezmoi external) or on PATH.
 #
+# Bounded install and stalled-download recovery (#81)
+#   A single slow or stalled package download used to hang the whole apply with
+#   no indication of which tool was stuck. The install is now bounded and
+#   recoverable per tool:
+#     - the whole `mise install` runs under a time bound;
+#     - on failure, `mise ls --missing` names the tools that are still absent;
+#     - each missing tool is retried individually (bounded, two attempts) with
+#       a "STALL/FAILED: <tool> (attempt N)" line so the stuck tool is visible;
+#     - npm-backed tools fall back to `npm install -g`, and the resulting
+#       executable is verified before the tool counts as recovered;
+#     - a final `mise ls --missing` lists anything still missing together with
+#       the manual command.
+#   Each tool is handled independently, so a re-run reuses the tools that
+#   already installed and only retries the remainder.
+#   `timeout` bounds each network command when available. macOS does not ship
+#   `timeout` by default, so there commands run unbounded exactly as before.
+#
 # Escape hatch: DOTFILES_TEST_SKIP_PACKAGES=1 skips this step entirely — used
 # by the sandbox test harness/CI for time-bounded lanes.
 set -euo pipefail
@@ -33,9 +50,234 @@ if [ ! -f "$MISE_CONFIG" ]; then
   exit 1
 fi
 
+# Generous bounds: a slow but healthy download still completes. They only stop
+# an install that stopped making progress. Override for local diagnosis.
+INSTALL_TIMEOUT="${DOTFILES_MISE_INSTALL_TIMEOUT:-1800}"
+TOOL_TIMEOUT="${DOTFILES_MISE_TOOL_TIMEOUT:-900}"
+
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD="$(command -v timeout)"
+else
+  TIMEOUT_CMD=""
+fi
+
+run_bounded() { # run_bounded <seconds> <command> [args...]
+  local seconds="$1"
+  shift
+  if [ -n "$TIMEOUT_CMD" ]; then
+    "$TIMEOUT_CMD" "$seconds" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Prints one tool name per line for the tools mise reports as missing. Lazy
+# entries are installed on first use by design, so they are not failures here.
+missing_tools() {
+  local out
+  if ! out="$("$MISE" ls --missing 2>/dev/null)"; then
+    return 1
+  fi
+  printf '%s\n' "$out" | awk '
+    /^[[:space:]]*$/ { next }
+    /\(lazy\)/ { next }
+    /^Tool[[:space:]]/ { next }
+    /^No[[:space:]]/ { next }
+    { print $1 }
+  '
+}
+
+# The npm package behind an `npm:` tool, empty for every other backend.
+npm_package() {
+  case "$1" in
+    npm:*) printf '%s\n' "${1#npm:}" ;;
+    *) return 0 ;;
+  esac
+}
+
+# The executable a package installs. Unknown packages return an empty string:
+# the fallback then reports that the executable cannot be verified rather than
+# assuming a name.
+npm_binary() {
+  case "$1" in
+    openclaw) printf 'openclaw\n' ;;
+    @opencode/cli) printf 'opencode\n' ;;
+    @agentmemory/mcp) printf 'agentmemory-mcp\n' ;;
+    @agentmemory/agentmemory) printf 'agentmemory\n' ;;
+    @google/gemini-cli) printf 'gemini\n' ;;
+    wrangler) printf 'wrangler\n' ;;
+    aicommits) printf 'aicommits\n' ;;
+    @juliusbrussee/caveman-code) printf 'caveman-code\n' ;;
+    *) return 0 ;;
+  esac
+}
+
+# The version requested in mise.toml for an npm package, empty when unset or a
+# floating "latest" (the npm fallback then installs the package unpinned).
+npm_requested_version() {
+  local pkg="$1" line version
+  [ -f "$MISE_CONFIG" ] || return 0
+  line="$(awk -v key="npm:$pkg" '
+    {
+      s = $0
+      sub(/^[[:space:]]+/, "", s)
+      k = "\"" key "\""
+      if (index(s, k) == 1 && substr(s, length(k) + 1) ~ /^[[:space:]]*=/) {
+        print
+        exit
+      }
+    }
+  ' "$MISE_CONFIG")"
+  [ -n "$line" ] || return 0
+  # Inline table: { version = "x", ... }; plain string: = "x"
+  version="$(printf '%s\n' "$line" | sed -n 's/.*[[:space:]]version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p')"
+  if [ -z "$version" ]; then
+    version="$(printf '%s\n' "$line" | sed -n 's/^[^=]*=[[:space:]]*"\([^"]*\)".*/\1/p')"
+  fi
+  case "$version" in
+    "" | latest) return 0 ;;
+  esac
+  printf '%s\n' "$version"
+}
+
+# Retries one missing tool twice under the tool bound. npm-backed tools then
+# fall back to a global npm install with executable verification. Sets
+# RECOVER_METHOD to mise|npm on success.
+RECOVER_METHOD=""
+recover_tool() { # recover_tool <tool>
+  local tool="$1" attempt pkg version bin
+  RECOVER_METHOD=""
+
+  attempt=1
+  while [ "$attempt" -le 2 ]; do
+    if run_bounded "$TOOL_TIMEOUT" "$MISE" install "$tool"; then
+      RECOVER_METHOD="mise"
+      log "RECOVERED: $tool (mise install succeeded on attempt $attempt)"
+      return 0
+    fi
+    log "STALL/FAILED: $tool (attempt $attempt)"
+    attempt=$((attempt + 1))
+  done
+
+  pkg="$(npm_package "$tool")"
+  if [ -z "$pkg" ]; then
+    log "ERROR: $tool is still missing after 2 bounded attempts"
+    return 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    log "ERROR: npm is not available, so $pkg cannot be installed directly"
+    log "Install Node/npm, then retry: $MISE install $tool"
+    return 1
+  fi
+
+  version="$(npm_requested_version "$pkg")"
+  if [ -n "$version" ]; then
+    log "FALLBACK: npm install -g $pkg  (requested $version)"
+  else
+    log "FALLBACK: npm install -g $pkg"
+  fi
+  log "NOTE: a global npm copy may differ from the mise pin and is not tracked by mise."
+
+  if [ -n "$version" ]; then
+    if ! run_bounded "$TOOL_TIMEOUT" npm install -g "$pkg@$version"; then
+      log "ERROR: npm fallback failed for $pkg"
+      log "Retry manually: npm install -g $pkg@$version"
+      return 1
+    fi
+  else
+    if ! run_bounded "$TOOL_TIMEOUT" npm install -g "$pkg"; then
+      log "ERROR: npm fallback failed for $pkg"
+      log "Retry manually: npm install -g $pkg"
+      return 1
+    fi
+  fi
+
+  bin="$(npm_binary "$pkg")"
+  if [ -z "$bin" ]; then
+    log "ERROR: $pkg was installed but its executable is unknown; verify it manually"
+    return 1
+  fi
+  if ! command -v "$bin" >/dev/null 2>&1; then
+    log "ERROR: $pkg installed but its executable '$bin' is not on PATH"
+    log "Reinstall it with: npm install -g $pkg"
+    return 1
+  fi
+  RECOVER_METHOD="npm"
+  log "VERIFIED: $bin is executable (npm fallback)"
+  return 0
+}
+
+started=$SECONDS
+
 "$MISE" trust "$MISE_CONFIG"
-if ! "$MISE" install; then
-  log "ERROR: mise install failed for some tools — retry per tool with: $MISE install <tool>, or run $MISE install again"
+
+if run_bounded "$INSTALL_TIMEOUT" "$MISE" install; then
+  log "mise install complete in $((SECONDS - started))s"
+  exit 0
+fi
+
+log "MISE: whole install did not finish cleanly; retrying the missing tools individually"
+
+if ! missing="$(missing_tools)"; then
+  log "ERROR: cannot list missing tools with: $MISE ls --missing"
+  log "Retry the install manually: $MISE install"
   exit 1
 fi
-log "mise install complete"
+if [ -z "$missing" ]; then
+  log "mise install complete in $((SECONDS - started))s (no tool is missing)"
+  exit 0
+fi
+
+failed_tools=""
+recovered_npm=""
+while IFS= read -r tool; do
+  [ -n "$tool" ] || continue
+  log "MISSING: $tool"
+  if recover_tool "$tool"; then
+    if [ "$RECOVER_METHOD" = "npm" ]; then
+      recovered_npm="$recovered_npm$tool"$'\n'
+    fi
+  else
+    failed_tools="$failed_tools$tool"$'\n'
+  fi
+done <<< "$missing"
+
+# Final check: mise still reports a tool recovered by npm, because mise does not
+# track a global npm install. Those verified tools are the only allowed
+# remainder.
+if ! remaining="$(missing_tools)"; then
+  log "ERROR: cannot re-check missing tools with: $MISE ls --missing"
+  log "Retry the install manually: $MISE install"
+  exit 1
+fi
+blocking=""
+while IFS= read -r tool; do
+  [ -n "$tool" ] || continue
+  if [ -n "$recovered_npm" ] && printf '%s' "$recovered_npm" | grep -Fxq -- "$tool"; then
+    log "SATISFIED: $tool is provided by the global npm fallback"
+    continue
+  fi
+  blocking="$blocking$tool"$'\n'
+done <<< "$remaining"
+
+if [ -z "$blocking" ] && [ -z "$failed_tools" ]; then
+  log "mise install complete in $((SECONDS - started))s"
+  exit 0
+fi
+
+log "ERROR: mise install is incomplete after bounded retries:"
+while IFS= read -r tool; do
+  [ -n "$tool" ] || continue
+  if [ -n "$(npm_package "$tool")" ]; then
+    log "  $tool  ->  $MISE install $tool  (or: npm install -g ${tool#npm:})"
+  else
+    log "  $tool  ->  $MISE install $tool"
+  fi
+done <<< "$blocking"
+if [ -z "$blocking" ] && [ -n "$failed_tools" ]; then
+  while IFS= read -r tool; do
+    [ -n "$tool" ] || continue
+    log "  $tool  ->  $MISE install $tool"
+  done <<< "$failed_tools"
+fi
+exit 1

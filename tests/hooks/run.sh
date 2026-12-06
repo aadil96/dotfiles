@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Offline tests for the rendered pre-apply hooks.
+# Offline tests for the rendered hooks.
 #
-# Every case renders .chezmoiscripts/run_before_01-externals.sh.tmpl with
-# `chezmoi execute-template` exactly as chezmoi would, then runs the rendered
-# script against a mktemp fixture HOME and a fixture source directory. Nothing
-# outside the workspace is read or written: the real HOME, the real chezmoi
-# state, and the network are never touched.
+# Every case renders a .chezmoiscripts/*.sh.tmpl file with `chezmoi
+# execute-template` exactly as chezmoi would, then runs the rendered script
+# against a mktemp fixture HOME. Nothing outside the workspace is read or
+# written: the real HOME, the real chezmoi state, and the network are never
+# touched.
 #
-# Two stubs go on PATH for every case:
+# Stubs on PATH:
 #   git     - records every argv and emulates `git clone` (or fails on demand)
 #   chezmoi - records every argv
-# The chezmoi stub exists to assert the hook never invokes chezmoi. A nested
-# `chezmoi state` call from a run_before hook cannot work: the outer apply
-# holds the persistent-state lock, so the nested call dies with "timeout
+#   timeout - records every argv and execs the command (so bounding is asserted
+#             without sleeping)
+#   mise    - records every argv, serves a `ls --missing` fixture, fails the
+#             whole install or named tools on demand
+#   npm     - records every argv and can create the fallback executable
+# The chezmoi stub exists to assert the externals hook never invokes chezmoi. A
+# nested `chezmoi state` call from a run_before hook cannot work: the outer
+# apply holds the persistent-state lock, so the nested call dies with "timeout
 # obtaining persistent state lock" (reproduced against chezmoi v2.72.1). The
 # recovery therefore works through the checkout and needs no chezmoi call at
 # all; any chezmoi argv recorded by a case is a regression.
@@ -20,6 +25,7 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HOOK_TMPL="$REPO/.chezmoiscripts/run_before_01-externals.sh.tmpl"
+HOOK_TMPL_PKGS="$REPO/.chezmoiscripts/run_onchange_after_01-install-packages.sh.tmpl"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-hooks.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
@@ -64,9 +70,30 @@ fi
 chmod +x "$RENDERED"
 
 if bash -n "$RENDERED" 2>"$WORK/render.syntax"; then
-  pass 'rendered hook passes bash -n'
+  pass 'rendered externals hook passes bash -n'
 else
-  fail "rendered hook fails bash -n: $(tail -1 "$WORK/render.syntax" 2>/dev/null)"
+  fail "rendered externals hook fails bash -n: $(tail -1 "$WORK/render.syntax" 2>/dev/null)"
+fi
+
+RENDERED_PKGS="$WORK/rendered/01-install-packages.sh"
+if ! (
+  cd "$REPO" &&
+    HOME="$RENDER_HOME" \
+      XDG_CONFIG_HOME="$RENDER_HOME/.config" \
+      XDG_DATA_HOME="$RENDER_HOME/.local/share" \
+      XDG_STATE_HOME="$RENDER_HOME/.local/state" \
+      XDG_CACHE_HOME="$RENDER_HOME/.cache" \
+      chezmoi execute-template --source "$REPO" <"$HOOK_TMPL_PKGS" >"$RENDERED_PKGS"
+); then
+  printf 'FATAL: cannot render %s\n' "${HOOK_TMPL_PKGS#"$REPO"/}"
+  exit 1
+fi
+chmod +x "$RENDERED_PKGS"
+
+if bash -n "$RENDERED_PKGS" 2>"$WORK/render-pkgs.syntax"; then
+  pass 'rendered packages hook passes bash -n'
+else
+  fail "rendered packages hook fails bash -n: $(tail -1 "$WORK/render-pkgs.syntax" 2>/dev/null)"
 fi
 
 # --- stubs ------------------------------------------------------------------
@@ -94,7 +121,50 @@ printf '%s\n' "$*" >>"${CHEZMOI_STUB_LOG:?CHEZMOI_STUB_LOG unset}"
 exit 0
 STUB
 
-chmod +x "$STUB_BIN/git" "$STUB_BIN/chezmoi"
+cat >"$STUB_BIN/timeout" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${TIMEOUT_STUB_LOG:?TIMEOUT_STUB_LOG unset}"
+shift
+exec "$@"
+STUB
+
+cat >"$STUB_BIN/mise" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${MISE_STUB_LOG:?MISE_STUB_LOG unset}"
+case "${1:-}" in
+  trust) exit 0 ;;
+  ls)
+    cat "${MISE_STUB_MISSING:-/dev/null}" 2>/dev/null || true
+    exit 0
+    ;;
+  install)
+    if [ "$#" -le 1 ]; then
+      [ "${MISE_STUB_WHOLE:-ok}" = "ok" ] && exit 0
+      exit 1
+    fi
+    case ":${MISE_STUB_FAIL_TOOLS:-}:" in
+      *":$2:"*) exit 1 ;;
+    esac
+    exit 0
+    ;;
+esac
+exit 0
+STUB
+
+cat >"$STUB_BIN/npm" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${NPM_STUB_LOG:?NPM_STUB_LOG unset}"
+if [ "${NPM_STUB_MODE:-ok}" = "fail" ]; then
+  exit 1
+fi
+if [ -n "${NPM_STUB_BIN:-}" ] && [ -n "${NPM_STUB_BIN_NAME:-}" ]; then
+  printf '#!/bin/sh\nexit 0\n' >"$NPM_STUB_BIN/$NPM_STUB_BIN_NAME"
+  chmod +x "$NPM_STUB_BIN/$NPM_STUB_BIN_NAME"
+fi
+exit 0
+STUB
+
+chmod +x "$STUB_BIN/git" "$STUB_BIN/chezmoi" "$STUB_BIN/timeout" "$STUB_BIN/mise" "$STUB_BIN/npm"
 
 # --- fixture helpers --------------------------------------------------------
 new_case() { # new_case <name>; sets CASE_DIR CASE_HOME CASE_SRC CASE_LOG
@@ -414,6 +484,180 @@ case_missing_source_dir() {
   [ -z "$(ls -A "$CASE_HOME")" ] || CASE_ERR+="; hook created content under the destination"
 }
 
+# --- package-install hook fixtures (issue #81) ------------------------------
+new_pkg_case() { # new_pkg_case <name>; sets CASE_DIR CASE_HOME CASE_BIN CASE_LOG
+  CASE_DIR="$WORK/cases/$1"
+  rm -rf "$CASE_DIR"
+  CASE_HOME="$CASE_DIR/home"
+  CASE_BIN="$CASE_DIR/bin"
+  CASE_LOG="$CASE_DIR/log"
+  mkdir -p "$CASE_HOME/.local/bin" "$CASE_HOME/.config/mise" "$CASE_BIN" "$CASE_LOG"
+  : >"$CASE_HOME/.config/mise/mise.toml"
+  : >"$CASE_LOG/mise.log"
+  : >"$CASE_LOG/npm.log"
+  : >"$CASE_LOG/timeout.log"
+  : >"$CASE_LOG/missing.txt"
+  ln -s "$STUB_BIN/mise" "$CASE_HOME/.local/bin/mise"
+  CASE_WHOLE=ok
+  CASE_FAIL_TOOLS=""
+  CASE_NPM_MODE=ok
+  CASE_BIN_NAME=""
+  CASE_SKIP=""
+  CASE_HOOK_RC=0
+  CASE_OUT=""
+}
+
+write_pkg_config() { # write_pkg_config <toml line>...
+  printf '%s\n' "$@" >"$CASE_HOME/.config/mise/mise.toml"
+}
+
+set_pkg_missing() { # set_pkg_missing <mise ls --missing line>...
+  printf '%s\n' "$@" >"$CASE_LOG/missing.txt"
+}
+
+run_pkg_hook() {
+  CASE_OUT="$(
+    env -i \
+      HOME="$CASE_HOME" \
+      PATH="$CASE_BIN:$STUB_BIN:/usr/bin:/bin" \
+      DOTFILES_TEST_SKIP_PACKAGES="$CASE_SKIP" \
+      MISE_STUB_LOG="$CASE_LOG/mise.log" \
+      MISE_STUB_MISSING="$CASE_LOG/missing.txt" \
+      MISE_STUB_WHOLE="$CASE_WHOLE" \
+      MISE_STUB_FAIL_TOOLS="$CASE_FAIL_TOOLS" \
+      NPM_STUB_LOG="$CASE_LOG/npm.log" \
+      NPM_STUB_MODE="$CASE_NPM_MODE" \
+      NPM_STUB_BIN="$CASE_BIN" \
+      NPM_STUB_BIN_NAME="$CASE_BIN_NAME" \
+      TIMEOUT_STUB_LOG="$CASE_LOG/timeout.log" \
+      bash "$RENDERED_PKGS" 2>&1
+  )"
+  CASE_HOOK_RC=$?
+}
+
+expect_log() { # expect_log <file> <extended-regex> <description>
+  if grep -Eq -- "$2" "$1"; then return 0; fi
+  CASE_ERR+="; $3 (missing /$2/ in $(basename "$1"))"
+  return 1
+}
+
+count_matching() { # count_matching <file> <extended-regex>
+  local n
+  n="$(grep -Ec -- "$2" "$1" 2>/dev/null || true)"
+  printf '%s\n' "${n:-0}"
+}
+
+# --- case: a clean first pass runs the whole install once -------------------
+case_pkg_clean_first_pass() {
+  new_pkg_case pkg_clean
+  write_pkg_config 'bat = "0.26.1"'
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'mise install complete' 'completion line missing'
+  case "$CASE_OUT" in
+    *STALL/FAILED* | *MISSING:* | *FALLBACK:*)
+      CASE_ERR+="; clean install produced recovery output"
+      ;;
+  esac
+  expect_log "$CASE_LOG/timeout.log" '^1800 .* install$' 'whole install was not timeout-bounded'
+  [ "$(count_matching "$CASE_LOG/mise.log" '^ls --missing$')" -eq 0 ] ||
+    CASE_ERR+="; clean install queried missing tools"
+  [ "$(count_calls "$CASE_LOG/npm.log")" -eq 0 ] || CASE_ERR+="; npm was invoked during a clean install"
+}
+
+# --- case: a non-npm tool that stalls twice is named and retried ------------
+case_pkg_non_npm_stall() {
+  new_pkg_case pkg_non_npm_stall
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing 'bat  0.26.1 (missing)  /h/.config/mise/mise.toml  0.26.1'
+  CASE_WHOLE=fail
+  CASE_FAIL_TOOLS=bat
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'MISSING: bat' 'stuck tool not named'
+  expect_contains "$CASE_OUT" 'STALL/FAILED: bat (attempt 1)' 'first attempt not reported'
+  expect_contains "$CASE_OUT" 'STALL/FAILED: bat (attempt 2)' 'retry attempt not reported'
+  expect_contains "$CASE_OUT" 'install bat' 'manual install command missing'
+  [ "$(count_matching "$CASE_LOG/timeout.log" '^900 .* install bat$')" -eq 2 ] ||
+    CASE_ERR+="; per-tool attempts were not both timeout-bounded"
+  [ "$(count_calls "$CASE_LOG/npm.log")" -eq 0 ] || CASE_ERR+="; npm fallback was used for a non-npm tool"
+}
+
+# --- case: an npm tool stalls, the npm fallback recovers it -----------------
+case_pkg_npm_fallback() {
+  new_pkg_case pkg_npm_fallback
+  write_pkg_config '"npm:openclaw" = "1.2.3"'
+  set_pkg_missing 'npm:openclaw  1.2.3 (missing)  /h/.config/mise/mise.toml  1.2.3'
+  CASE_WHOLE=fail
+  CASE_FAIL_TOOLS='npm:openclaw'
+  CASE_BIN_NAME=openclaw
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'FALLBACK: npm install -g openclaw' 'npm fallback not logged'
+  expect_contains "$CASE_OUT" 'may differ from the mise pin' 'npm pin caveat missing'
+  expect_contains "$CASE_OUT" 'VERIFIED: openclaw' 'executable was not verified'
+  expect_contains "$CASE_OUT" 'SATISFIED: npm:openclaw' 'fallback recovery not reconciled with mise'
+  expect_log "$CASE_LOG/npm.log" '^install -g openclaw@1\.2\.3$' 'npm fallback used the wrong package/version'
+  expect_log "$CASE_LOG/timeout.log" '^900 npm install -g openclaw@1\.2\.3$' 'npm fallback was not timeout-bounded'
+  [ -x "$CASE_BIN/openclaw" ] || CASE_ERR+="; fallback executable was not created"
+}
+
+# --- case: npm fallback installs but the executable is missing --------------
+case_pkg_npm_missing_binary() {
+  new_pkg_case pkg_npm_missing_binary
+  write_pkg_config '"npm:openclaw" = "1.2.3"'
+  set_pkg_missing 'npm:openclaw  1.2.3 (missing)  /h/.config/mise/mise.toml  1.2.3'
+  CASE_WHOLE=fail
+  CASE_FAIL_TOOLS='npm:openclaw'
+  CASE_BIN_NAME=""
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" "installed but its executable 'openclaw' is not on PATH" \
+    'missing executable not named'
+  [ "$(count_matching "$CASE_LOG/npm.log" '^install -g openclaw@1\.2\.3$')" -eq 1 ] ||
+    CASE_ERR+="; npm fallback did not run"
+}
+
+# --- case: the test escape hatch skips everything ---------------------------
+case_pkg_skip() {
+  new_pkg_case pkg_skip
+  write_pkg_config 'bat = "0.26.1"'
+  CASE_SKIP=1
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'SKIP: mise install skipped' 'skip line missing'
+  [ "$(count_calls "$CASE_LOG/mise.log")" -eq 0 ] || CASE_ERR+="; mise was invoked despite the escape hatch"
+  [ "$(count_calls "$CASE_LOG/npm.log")" -eq 0 ] || CASE_ERR+="; npm was invoked despite the escape hatch"
+  [ "$(count_calls "$CASE_LOG/timeout.log")" -eq 0 ] || CASE_ERR+="; timeout was invoked despite the escape hatch"
+}
+
+# --- case: tools still missing after the loop are listed --------------------
+case_pkg_leftover_missing() {
+  new_pkg_case pkg_leftover_missing
+  write_pkg_config 'bat = "0.26.1"' 'fd = "10.5.2"'
+  set_pkg_missing \
+    'bat  0.26.1 (missing)  /h/.config/mise/mise.toml  0.26.1' \
+    'fd   10.5.2 (missing)  /h/.config/mise/mise.toml  10.5.2'
+  CASE_WHOLE=fail
+  CASE_FAIL_TOOLS='bat:fd'
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'MISSING: bat' 'bat not named'
+  expect_contains "$CASE_OUT" 'MISSING: fd' 'fd not named'
+  expect_contains "$CASE_OUT" 'install bat' 'bat manual command missing'
+  expect_contains "$CASE_OUT" 'install fd' 'fd manual command missing'
+  [ "$(count_matching "$CASE_LOG/timeout.log" '^900 .* install bat$')" -eq 2 ] ||
+    CASE_ERR+="; bat was not retried twice"
+  [ "$(count_matching "$CASE_LOG/timeout.log" '^900 .* install fd$')" -eq 2 ] ||
+    CASE_ERR+="; fd was not retried twice"
+}
+
 # --- runner -----------------------------------------------------------------
 run_case() { # run_case <function> <label>
   CASE_ERR=""
@@ -437,6 +681,12 @@ run_case case_templated_url 'templated url refuses recovery before changing anyt
 run_case case_unsafe_target_path 'a target that escapes the destination is refused'
 run_case case_stable_checkout 'an existing checkout stays identical across runs'
 run_case case_missing_source_dir 'unknown source directory skips quietly'
+run_case case_pkg_clean_first_pass 'a clean install runs once, bounded, with no recovery loop'
+run_case case_pkg_non_npm_stall 'a stalled non-npm tool is named, retried, and fails with a manual command'
+run_case case_pkg_npm_fallback 'a stalled npm tool recovers via npm fallback and executable verification'
+run_case case_pkg_npm_missing_binary 'npm fallback without the executable fails and names it'
+run_case case_pkg_skip 'DOTFILES_TEST_SKIP_PACKAGES skips mise and npm entirely'
+run_case case_pkg_leftover_missing 'tools still missing after the loop are listed with manual commands'
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
