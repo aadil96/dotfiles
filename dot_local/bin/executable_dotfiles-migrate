@@ -3,10 +3,10 @@
 #
 # This build implements `stage` (resumable validated archive extraction),
 # `rebase-links` (rewrite symlinks that point at a previous home directory),
-# `inventory` (required-target and retired-service report), `gpg-restore`, and
-# `verify` (credential health and AgentMemory health). `merge-report` is
-# dispatched as a placeholder so a later change can fill it in without
-# reshaping the CLI.
+# `inventory` (required-target and retired-service report), `merge-report`
+# (identical/new/conflict classification with merge rules and both conflict
+# versions), `gpg-restore`, and `verify` (credential health and AgentMemory
+# health).
 #
 # Rules:
 #   - anything that changes files defaults to a dry run; --apply opts in.
@@ -222,7 +222,32 @@ Commands:
       Exit codes: 0 every target resolves, 3 a target is missing or a retired
       service is referenced.
 
-  merge-report <staged> <live> [--conflicts-dir DIR]           (planned)
+  merge-report <staged> <live> [--conflicts-dir DIR] [--rules FILE] [--new-home PATH] [--protect DIR]...
+      Read-only conflict report for a staged tree against a live root. Every
+      overlapping path (regular files and symlinks) is classified as
+        NEW        absent live; the restore would add it
+        IDENTICAL  same content, or the same symlink target
+        CONFLICT   type mismatch, or differing content or link target
+        LOCAL-STATE machine-local state that must never be proposed for
+                    overwrite; listed separately and never copied
+      Live-only paths are out of scope and reported only as a count.
+      --conflicts-dir DIR  Where both versions of a conflict are kept as
+                    <relpath>.staged and <relpath>.live. Defaults to
+                    <staged>/../conflicts. Must not be inside <live>.
+      --rules FILE  Lines of '<path-or-glob><TAB><rule>' with rule one of
+                    identical, prefer-staged, prefer-live, skip. An exact path
+                    wins over a glob; otherwise the first match wins. A rule
+                    only changes the report and the exit code: nothing is ever
+                    written to the live root.
+      --new-home PATH  The home the staged tree will be restored into
+                    (default: <live>). A staged absolute symlink under this
+                    path equals a live absolute symlink at the same relative
+                    place under <live>.
+      --protect DIR  Also treat <DIR> as machine-local state. Repeatable.
+                    Absolute paths are mapped under <live> or --new-home.
+      Nothing under <live> is created, modified, or deleted.
+      Exit codes: 0 no unresolved conflict, 2 refused (conflicts directory
+      inside the live root), 3 an unresolved conflict remains.
 
 Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
 EOF
@@ -2374,6 +2399,637 @@ cmd_inventory() {
   log "Verdict: every required target resolves (exit 0)"
 }
 
+# --- merge-report ------------------------------------------------------------
+#
+# A restore overlaps the live home. Some overlapping paths are byte-identical,
+# some differ only because an application rewrote its own state, and some are
+# real conflicts. Comparing before writing separates the three and keeps both
+# versions of every conflict, so a merge is a decision instead of a silent
+# overwrite. Nothing under the live root is created, modified, or deleted: the
+# only writes are the conflict copies under --conflicts-dir.
+#
+# Machine-local state (caches, keyrings, agent and browser state) is never
+# proposed for overwrite. Managed configuration files stay reportable; they are
+# not protected by default.
+
+MERGE_STAGED=""
+MERGE_LIVE=""
+MERGE_NEW_HOME=""
+MERGE_CONFLICTS=""
+MERGE_TMP=""
+MERGE_RULES=()
+MERGE_PROTECT_REL=()
+MERGE_PATHS=()
+MERGE_ROWS=()
+MERGE_COPY_ROWS=()
+MERGE_FOLLOWUPS=()
+MERGE_TOTAL=0
+MERGE_IDENTICAL=0
+MERGE_NEW=0
+MERGE_CONFLICT=0
+MERGE_RESOLVED=0
+MERGE_UNRESOLVED=0
+MERGE_LOCAL=0
+MERGE_LIVE_ONLY=""
+MERGE_RULE_VALUE=""
+MERGE_RULE_PATTERN=""
+MERGE_ACTION=""
+MERGE_COPY_STAGED=""
+MERGE_COPY_LIVE=""
+MERGE_COPY_ERR=""
+
+# Relative prefixes that are machine-local state. A path equal to, or under, one
+# of these is reported LOCAL-STATE and never copied or proposed for overwrite.
+# Format: "<relative-prefix>|<reason>". Managed configuration is deliberately
+# absent: a file such as .config/mise/mise.toml must stay reportable.
+MERGE_LOCAL_STATE_RULES=(
+  ".cache|tool caches and build output"
+  ".local/share|application data and installed tools"
+  ".local/state|application runtime state"
+  ".config/opencode|OpenCode runtime state"
+  ".agentmemory|AgentMemory state, including the memory store"
+  ".gnupg|GnuPG keyring and trust database"
+  ".ssh|SSH private keys and known_hosts"
+  ".mozilla/firefox|Firefox profile directory"
+  ".mozilla/thunderbird|Thunderbird profile directory"
+  ".config/google-chrome|Chrome profile directory"
+  ".config/chromium|Chromium profile directory"
+  ".config/microsoft-edge|Edge profile directory"
+  ".config/BraveSoftware|Brave profile directory"
+  ".config/brave|Brave profile directory"
+  ".config/vivaldi|Vivaldi profile directory"
+  ".config/opera|Opera profile directory"
+)
+
+# True when relative path $1 is $2 or sits under it.
+merge_rel_under() {
+  local rel="$1" base="$2"
+  [[ -n "${base}" ]] || return 1
+  [[ "${rel}" == "${base%/}" || "${rel}" == "${base%/}/"* ]]
+}
+
+merge_entry_kind() {
+  local path="$1"
+  if [[ -L "${path}" ]]; then
+    printf 'symlink\n'
+  elif [[ -f "${path}" ]]; then
+    printf 'file\n'
+  elif [[ -d "${path}" ]]; then
+    printf 'directory\n'
+  elif [[ -e "${path}" ]]; then
+    printf 'special\n'
+  else
+    printf 'absent\n'
+  fi
+}
+
+file_size() {
+  stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1" 2>/dev/null || printf '?'
+}
+
+# Absolute path with every existing ancestor resolved, without creating
+# anything. Used to validate --conflicts-dir before the directory exists.
+merge_realish() {
+  local path="$1" suffix="" base
+  [[ -n "${path}" ]] || return 1
+  while [[ ! -e "${path}" && ! -L "${path}" ]]; do
+    [[ "${path}" != "/" && "${path}" != "." ]] || break
+    suffix="/$(basename "${path}")${suffix}"
+    path="$(dirname "${path}")"
+  done
+  if [[ -d "${path}" ]]; then
+    base="$(cd "${path}" && pwd -P)" || return 1
+  else
+    base="$(cd "$(dirname "${path}")" && pwd -P)" || return 1
+    suffix="/$(basename "${path}")${suffix}"
+  fi
+  printf '%s\n' "${base%/}${suffix}"
+}
+
+# Why a staged relative path is protected, or failure when it is not.
+merge_protection_reason() {
+  local rel="$1" rule pattern reason
+  for rule in "${MERGE_LOCAL_STATE_RULES[@]}"; do
+    IFS='|' read -r pattern reason <<< "${rule}"
+    if merge_rel_under "${rel}" "${pattern}"; then
+      printf '%s\n' "${reason}"
+      return 0
+    fi
+  done
+  for pattern in ${MERGE_PROTECT_REL[@]+"${MERGE_PROTECT_REL[@]}"}; do
+    if merge_rel_under "${rel}" "${pattern}"; then
+      printf 'requested with --protect (%s)\n' "${pattern}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Map one --protect argument onto a path relative to the staged tree.
+merge_normalize_protect() {
+  local dir="$1" abs rel=""
+  if [[ "${dir}" == /* ]]; then
+    abs="$(norm_abs "${dir}")" || die 1 "cannot normalize --protect path: ${dir}"
+    if path_is_under "${abs}" "${MERGE_LIVE}"; then
+      rel="$(path_suffix "${abs}" "${MERGE_LIVE}")"
+    elif path_is_under "${abs}" "${MERGE_NEW_HOME}"; then
+      rel="$(path_suffix "${abs}" "${MERGE_NEW_HOME}")"
+    else
+      if [[ "${MERGE_NEW_HOME}" == "${MERGE_LIVE}" ]]; then
+        warn "--protect ${dir}: not under ${MERGE_LIVE}; ignored"
+      else
+        warn "--protect ${dir}: not under ${MERGE_LIVE} or ${MERGE_NEW_HOME}; ignored"
+      fi
+      return 0
+    fi
+  else
+    rel="${dir}"
+    while [[ "${rel}" == ./* ]]; do
+      rel="${rel#./}"
+    done
+    rel="${rel%/}"
+  fi
+  case "/${rel}/" in
+    *"/../"*)
+      warn "--protect ${dir}: contains '..'; ignored"
+      return 0
+      ;;
+  esac
+  [[ -n "${rel}" ]] || return 0
+  MERGE_PROTECT_REL+=("${rel}")
+}
+
+# Load the optional rules file. Format: '<path-or-glob><TAB><rule>'. Blank
+# lines and lines starting with '#' are ignored.
+merge_load_rules() {
+  local file="$1" line pattern rule lineno=0
+  [[ -n "${file}" ]] || return 0
+  [[ -f "${file}" ]] || die 1 "rules file not found: ${file}"
+  [[ -r "${file}" ]] || die 1 "rules file not readable: ${file}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"
+    case "${line}" in
+      '#'* | '') continue ;;
+    esac
+    if [[ "${line}" != *$'\t'* ]]; then
+      die 1 "rules file line ${lineno}: expected '<path-or-glob><TAB><rule>': ${line}"
+    fi
+    IFS=$'\t' read -r pattern rule <<< "${line}"
+    rule="${rule#"${rule%%[![:space:]]*}"}"
+    rule="${rule%"${rule##*[![:space:]]}"}"
+    case "${rule}" in
+      identical | prefer-staged | prefer-live | skip) ;;
+      *)
+        die 1 "rules file line ${lineno}: unknown rule '${rule}' (identical|prefer-staged|prefer-live|skip)"
+        ;;
+    esac
+    [[ -n "${pattern}" ]] || die 1 "rules file line ${lineno}: empty path"
+    MERGE_RULES+=("${pattern}"$'\t'"${rule}")
+  done < "${file}"
+}
+
+# Find the rule for a staged relative path. An exact path wins over any glob;
+# otherwise the first matching row wins. Sets MERGE_RULE_PATTERN and
+# MERGE_RULE_VALUE.
+merge_rule_for() {
+  local rel="$1" entry pattern rule
+  MERGE_RULE_PATTERN=""
+  MERGE_RULE_VALUE=""
+  for entry in ${MERGE_RULES[@]+"${MERGE_RULES[@]}"}; do
+    IFS=$'\t' read -r pattern rule <<< "${entry}"
+    [[ "${pattern}" == "${rel}" ]] || continue
+    MERGE_RULE_PATTERN="${pattern}"
+    MERGE_RULE_VALUE="${rule}"
+    return 0
+  done
+  for entry in ${MERGE_RULES[@]+"${MERGE_RULES[@]}"}; do
+    IFS=$'\t' read -r pattern rule <<< "${entry}"
+    # shellcheck disable=SC2254
+    case "${rel}" in
+      ${pattern})
+        MERGE_RULE_PATTERN="${pattern}"
+        MERGE_RULE_VALUE="${rule}"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Compare two symlink target texts. Identical text always matches. When the
+# staged tree is restored into a home other than the live root (--new-home),
+# the same relative location under the two homes matches too.
+merge_same_target() {
+  local staged_target="$1" live_target="$2"
+  [[ "${staged_target}" == "${live_target}" ]] && return 0
+  if [[ -n "${MERGE_NEW_HOME}" ]] \
+    && path_is_under "${staged_target}" "${MERGE_NEW_HOME}" \
+    && path_is_under "${live_target}" "${MERGE_LIVE}"; then
+    [[ "$(path_suffix "${staged_target}" "${MERGE_NEW_HOME}")" \
+      == "$(path_suffix "${live_target}" "${MERGE_LIVE}")" ]] && return 0
+  fi
+  return 1
+}
+
+# Print the destination for one conflict copy, creating its directory.
+merge_conflict_path() {
+  local rel="$1" suffix="$2" dest
+  dest="${MERGE_CONFLICTS}/${rel}${suffix}"
+  mkdir -p -- "$(dirname "${dest}")" || die 1 "could not create $(dirname "${dest}")"
+  printf '%s\n' "${dest}"
+}
+
+# Reproduce one entry at <dest> without following symlinks. A symlink stays a
+# symlink; a file keeps its mode. On failure MERGE_COPY_ERR says why.
+merge_copy_entry() {
+  local src="$1" dest="$2" target
+  MERGE_COPY_ERR=""
+  rm -f -- "${dest}" 2>/dev/null || true
+  if [[ -L "${src}" ]]; then
+    target="$(readlink -- "${src}" 2>/dev/null)" || {
+      MERGE_COPY_ERR="unreadable symlink"
+      return 1
+    }
+    ln -s -- "${target}" "${dest}" || {
+      MERGE_COPY_ERR="could not create a symlink"
+      return 1
+    }
+  elif [[ -f "${src}" ]]; then
+    cp -p -- "${src}" "${dest}" || {
+      MERGE_COPY_ERR="could not copy the file"
+      return 1
+    }
+  else
+    MERGE_COPY_ERR="not a regular file or symlink"
+    return 1
+  fi
+  return 0
+}
+
+# Keep both versions of one conflict. Sets MERGE_COPY_STAGED and
+# MERGE_COPY_LIVE (empty when the live entry cannot be reproduced).
+merge_write_copies() {
+  local rel="$1" staged_path="$2" live_path="$3" lk="$4"
+  MERGE_COPY_STAGED="$(merge_conflict_path "${rel}" ".staged")" || return 1
+  if ! merge_copy_entry "${staged_path}" "${MERGE_COPY_STAGED}"; then
+    warn "could not copy the staged version of ${rel}: ${MERGE_COPY_ERR}"
+    MERGE_COPY_STAGED=""
+  fi
+  MERGE_COPY_LIVE=""
+  case "${lk}" in
+    file | symlink)
+      MERGE_COPY_LIVE="$(merge_conflict_path "${rel}" ".live")" || return 1
+      if ! merge_copy_entry "${live_path}" "${MERGE_COPY_LIVE}"; then
+        warn "could not copy the live version of ${rel}: ${MERGE_COPY_ERR}"
+        MERGE_COPY_LIVE=""
+      fi
+      ;;
+    directory)
+      warn "${rel}: the live path is a directory; only the staged version was copied"
+      ;;
+  esac
+  MERGE_COPY_ROWS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+}
+
+# Append one table row. '|' is folded out of every field so the table parses.
+merge_record() {
+  local path="$1" class="$2" rule="$3" action="$4" detail="$5"
+  path="${path//|//}"
+  rule="${rule//|//}"
+  action="${action//|//}"
+  detail="${detail//|//}"
+  detail="${detail//$'\n'/ }"
+  MERGE_ROWS+=("${path}|${class}|${rule}|${action}|${detail}")
+  MERGE_TOTAL=$((MERGE_TOTAL + 1))
+}
+
+# Classify one staged path against its live counterpart.
+merge_classify() {
+  local rel="$1" staged_path="$2" live_path="$3"
+  local sk lk reason staged_target live_target size_s size_l identical=0 resolved=0
+  local rule_col="-"
+
+  MERGE_RULE_VALUE=""
+  MERGE_RULE_PATTERN=""
+
+  if reason="$(merge_protection_reason "${rel}")"; then
+    MERGE_LOCAL=$((MERGE_LOCAL + 1))
+    merge_record "${rel}" "LOCAL-STATE" "-" "protect" "never proposed: ${reason}"
+    return 0
+  fi
+
+  sk="$(merge_entry_kind "${staged_path}")"
+  lk="$(merge_entry_kind "${live_path}")"
+
+  if [[ "${lk}" == absent ]]; then
+    MERGE_NEW=$((MERGE_NEW + 1))
+    merge_record "${rel}" "NEW" "-" "would be added" "absent live (staged ${sk})"
+    return 0
+  fi
+
+  if [[ "${sk}" == symlink && "${lk}" == symlink ]]; then
+    staged_target="$(readlink -- "${staged_path}" 2>/dev/null)" || staged_target=""
+    live_target="$(readlink -- "${live_path}" 2>/dev/null)" || live_target=""
+    if merge_same_target "${staged_target}" "${live_target}"; then
+      identical=1
+      reason="same symlink target"
+    else
+      reason="symlink target differs"
+    fi
+  elif [[ "${sk}" == file && "${lk}" == file ]]; then
+    size_s="$(file_size "${staged_path}")"
+    size_l="$(file_size "${live_path}")"
+    if cmp -s -- "${staged_path}" "${live_path}"; then
+      identical=1
+      reason="same content (${size_s} bytes)"
+    elif [[ "${size_s}" == "${size_l}" ]]; then
+      reason="same size, different content (${size_s} bytes)"
+    else
+      reason="different content (${size_s} vs ${size_l} bytes)"
+    fi
+  else
+    reason="type mismatch: staged ${sk}, live ${lk}"
+  fi
+
+  if (( identical )); then
+    MERGE_IDENTICAL=$((MERGE_IDENTICAL + 1))
+    merge_record "${rel}" "IDENTICAL" "-" "none" "${reason}"
+    return 0
+  fi
+
+  MERGE_CONFLICT=$((MERGE_CONFLICT + 1))
+  merge_write_copies "${rel}" "${staged_path}" "${live_path}" "${lk}"
+
+  # The default for a conflict is to preserve live and hand the decision back.
+  MERGE_ACTION="preserve live"
+  if merge_rule_for "${rel}"; then
+    rule_col="${MERGE_RULE_VALUE}"
+    case "${MERGE_RULE_VALUE}" in
+      identical)
+        MERGE_ACTION="treat as identical"
+        resolved=1
+        ;;
+      prefer-staged)
+        MERGE_ACTION="keep staged"
+        resolved=1
+        ;;
+      prefer-live)
+        MERGE_ACTION="keep live"
+        resolved=1
+        ;;
+      skip)
+        MERGE_ACTION="leave unresolved"
+        ;;
+    esac
+  fi
+
+  if (( resolved )); then
+    MERGE_RESOLVED=$((MERGE_RESOLVED + 1))
+    reason="${reason}; resolved by rule"
+    if [[ "${MERGE_RULE_PATTERN}" != "${rel}" ]]; then
+      reason="${reason} (glob ${MERGE_RULE_PATTERN})"
+    fi
+  else
+    MERGE_UNRESOLVED=$((MERGE_UNRESOLVED + 1))
+    MERGE_FOLLOWUPS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+  fi
+
+  merge_record "${rel}" "CONFLICT" "${rule_col}" "${MERGE_ACTION}" "${reason}"
+}
+
+# Count live-only paths. They are out of scope for the merge, but the count
+# tells the user how much of the live root the staged tree does not carry.
+merge_count_live_only() {
+  local staged_list="${MERGE_TMP}/staged-nondirs.txt"
+  local live_list="${MERGE_TMP}/live-nondirs.txt"
+  if [[ "${#MERGE_PATHS[@]}" -gt 0 ]]; then
+    printf '%s\n' "${MERGE_PATHS[@]}" > "${staged_list}"
+  else
+    : > "${staged_list}"
+  fi
+  if ! ( cd "${MERGE_LIVE}" && find . -mindepth 1 ! -type d -print ) 2>/dev/null \
+    | sed 's#^\./##' | LC_ALL=C sort > "${live_list}"; then
+    MERGE_LIVE_ONLY="unknown"
+    return 0
+  fi
+  MERGE_LIVE_ONLY="$(LC_ALL=C comm -13 "${staged_list}" "${live_list}" | wc -l | tr -d ' ')"
+}
+
+print_merge_table() {
+  local row path class rule action detail
+  log ""
+  printf '%-46s | %-11s | %-13s | %-21s | %s\n' "PATH" "CLASS" "RULE" "ACTION" "DETAIL"
+  printf '%s\n' "-----------------------------------------------+-------------+---------------+-----------------------+-------"
+  for row in ${MERGE_ROWS[@]+"${MERGE_ROWS[@]}"}; do
+    IFS='|' read -r path class rule action detail <<< "${row}"
+    printf '%-46s | %-11s | %-13s | %-21s | %s\n' "${path}" "${class}" "${rule}" "${action}" "${detail}"
+  done
+}
+
+print_merge_copies() {
+  local row rel staged_copy live_copy live_path printed=0
+  for row in ${MERGE_COPY_ROWS[@]+"${MERGE_COPY_ROWS[@]}"}; do
+    IFS='|' read -r rel staged_copy live_copy live_path <<< "${row}"
+    if (( printed == 0 )); then
+      log ""
+      log "Conflict copies (diff these; nothing was written to the live root):"
+      printed=1
+    fi
+    log "  ${rel}"
+    if [[ -n "${staged_copy}" ]]; then
+      log "    staged: ${staged_copy}"
+    else
+      log "    staged: not copied"
+    fi
+    if [[ -n "${live_copy}" ]]; then
+      log "    live:   ${live_copy}"
+    else
+      log "    live:   not copied (live path is a directory or unreadable: ${live_path})"
+    fi
+  done
+}
+
+print_merge_followups() {
+  local row rel staged_copy live_copy live_path
+  log ""
+  if [[ "${#MERGE_FOLLOWUPS[@]}" -eq 0 ]]; then
+    log "Manual follow-up: none"
+    return
+  fi
+  log "Manual follow-up:"
+  for row in "${MERGE_FOLLOWUPS[@]}"; do
+    IFS='|' read -r rel staged_copy live_copy live_path <<< "${row}"
+    log "  ${rel}"
+    if [[ -n "${staged_copy}" && -n "${live_copy}" ]]; then
+      log "    compare: diff -u ${staged_copy} ${live_copy}"
+    elif [[ -n "${staged_copy}" ]]; then
+      log "    staged copy: ${staged_copy}; live path: ${live_path} (not copied)"
+    else
+      log "    live path: ${live_path} (no staged copy either; inspect by hand)"
+    fi
+  done
+}
+
+cmd_merge_report() {
+  local staged="" live="" conflicts="" rules="" new_home="" protection=""
+  local rel staged_path live_path conflicts_real entry_file
+  local -a protect_raw=()
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --conflicts-dir)
+        [[ "$#" -ge 2 ]] || die 1 "--conflicts-dir requires a directory argument"
+        conflicts="$2"
+        shift
+        ;;
+      --conflicts-dir=*) conflicts="${1#*=}" ;;
+      --rules)
+        [[ "$#" -ge 2 ]] || die 1 "--rules requires a file argument"
+        rules="$2"
+        shift
+        ;;
+      --rules=*) rules="${1#*=}" ;;
+      --new-home)
+        [[ "$#" -ge 2 ]] || die 1 "--new-home requires a path argument"
+        new_home="$2"
+        shift
+        ;;
+      --new-home=*) new_home="${1#*=}" ;;
+      --protect)
+        [[ "$#" -ge 2 ]] || die 1 "--protect requires a directory argument"
+        protect_raw+=("$2")
+        shift
+        ;;
+      --protect=*) protect_raw+=("${1#*=}") ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          if [[ -z "${staged}" ]]; then
+            staged="$1"
+          elif [[ -z "${live}" ]]; then
+            live="$1"
+          else
+            die 1 "unexpected argument: $1"
+          fi
+          shift
+        done
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *)
+        if [[ -z "${staged}" ]]; then
+          staged="$1"
+        elif [[ -z "${live}" ]]; then
+          live="$1"
+        else
+          die 1 "unexpected argument: $1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${staged}" && -n "${live}" ]] \
+    || die 1 "usage: ${PROG} merge-report <staged> <live> [--conflicts-dir DIR] [--rules FILE] [--new-home PATH] [--protect DIR]..."
+  [[ -d "${staged}" ]] || die 1 "staged tree not found: ${staged}"
+  [[ -d "${live}" ]] || die 1 "live root not found: ${live}"
+
+  MERGE_STAGED="$(cd "${staged}" && pwd -P)" || die 1 "cannot resolve ${staged}"
+  MERGE_LIVE="$(cd "${live}" && pwd -P)" || die 1 "cannot resolve ${live}"
+  if [[ "${MERGE_STAGED}" == "${MERGE_LIVE}" ]]; then
+    die 2 "refusing to compare ${MERGE_STAGED} with itself"
+  fi
+
+  if [[ -n "${new_home}" ]]; then
+    [[ "${new_home}" == /* ]] || die 1 "--new-home must be an absolute path"
+    MERGE_NEW_HOME="$(norm_abs "${new_home}")" || die 1 "cannot normalize --new-home: ${new_home}"
+    [[ "${MERGE_NEW_HOME}" != / ]] || die 1 "--new-home cannot be the filesystem root"
+  else
+    MERGE_NEW_HOME="${MERGE_LIVE}"
+  fi
+
+  if [[ -z "${conflicts}" ]]; then
+    conflicts="$(dirname "${MERGE_STAGED}")/conflicts"
+  fi
+  [[ "${conflicts}" == /* ]] || conflicts="${PWD}/${conflicts}"
+  conflicts_real="$(merge_realish "${conflicts}")" \
+    || die 1 "cannot resolve --conflicts-dir: ${conflicts}"
+  if path_is_under "${conflicts_real}" "${MERGE_LIVE}"; then
+    die 2 "refusing to write conflict copies inside the live root (${conflicts_real}); pass --conflicts-dir with a path outside ${MERGE_LIVE}"
+  fi
+  MERGE_CONFLICTS="${conflicts_real}"
+
+  # --protect arguments arrive as raw text; the protections are resolved once
+  # the live root and the new home are known.
+  for protection in ${protect_raw[@]+"${protect_raw[@]}"}; do
+    merge_normalize_protect "${protection}"
+  done
+
+  merge_load_rules "${rules}"
+
+  require_cmd find
+  require_cmd cmp
+  require_cmd sort
+  require_cmd comm
+
+  MERGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-merge.XXXXXX")" \
+    || die 1 "could not create a temporary directory"
+  CLEANUP_PATHS+=("${MERGE_TMP}")
+
+  log "Staged tree: ${MERGE_STAGED}"
+  log "Live root:   ${MERGE_LIVE}"
+  if [[ "${MERGE_NEW_HOME}" != "${MERGE_LIVE}" ]]; then
+    log "New home:    ${MERGE_NEW_HOME}"
+  fi
+  log "Conflicts:   ${MERGE_CONFLICTS}"
+
+  # Snapshot the entries before writing anything: the conflicts directory may
+  # sit inside the staged tree, and a live directory walk must not see the
+  # copies it is producing.
+  entry_file="${MERGE_TMP}/tree-entries.txt"
+  find "${MERGE_STAGED}" -mindepth 1 \( -type f -o -type l \) -print \
+    | LC_ALL=C sort > "${entry_file}" \
+    || die 1 "could not enumerate ${MERGE_STAGED}"
+
+  MERGE_PATHS=()
+  while IFS= read -r staged_path; do
+    [[ -n "${staged_path}" ]] || continue
+    if path_is_under "${staged_path}" "${MERGE_CONFLICTS}"; then
+      continue
+    fi
+    rel="${staged_path#"${MERGE_STAGED%/}/"}"
+    [[ -n "${rel}" && "${rel}" != "${staged_path}" ]] || continue
+    MERGE_PATHS+=("${rel}")
+    live_path="${MERGE_LIVE%/}/${rel}"
+    merge_classify "${rel}" "${staged_path}" "${live_path}"
+  done < "${entry_file}"
+
+  merge_count_live_only
+
+  print_merge_table
+  print_merge_copies
+
+  log ""
+  printf 'Summary: %d path(s): %d identical, %d new, %d conflict (%d resolved by rule, %d unresolved), %d local-state\n' \
+    "${MERGE_TOTAL}" "${MERGE_IDENTICAL}" "${MERGE_NEW}" "${MERGE_CONFLICT}" \
+    "${MERGE_RESOLVED}" "${MERGE_UNRESOLVED}" "${MERGE_LOCAL}"
+  printf 'Live-only paths (out of scope): %s\n' "${MERGE_LIVE_ONLY:-unknown}"
+
+  print_merge_followups
+
+  log ""
+  if (( MERGE_UNRESOLVED > 0 )); then
+    log "Verdict: partial — ${MERGE_UNRESOLVED} unresolved conflict(s) need a decision (exit 3)"
+    exit 3
+  fi
+  log "Verdict: no unresolved conflict; nothing was written to the live root (exit 0)"
+}
+
 main() {
   [[ "$#" -gt 0 ]] || {
     usage >&2
@@ -2389,10 +3045,7 @@ main() {
     stage) cmd_stage "$@" ;;
     rebase-links) cmd_rebase_links "$@" ;;
     inventory) cmd_inventory "$@" ;;
-    merge-report)
-      warn "merge-report: not implemented in this build"
-      exit 3
-      ;;
+    merge-report) cmd_merge_report "$@" ;;
     -h | --help | help) usage ;;
     *)
       usage >&2

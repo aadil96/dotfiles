@@ -28,6 +28,7 @@ Rules that apply to every section:
 - [Staging the archive safely](#staging-the-archive-safely)
 - [Dependency and retired-service inventory](#dependency-and-retired-service-inventory)
 - [Symlink and path rebase](#symlink-and-path-rebase)
+- [Conflict report and merge rules](#conflict-report-and-merge-rules)
 - [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
 - [Credential health after restore](#credential-health-after-restore)
 - [AgentMemory health after restore](#agentmemory-health-after-restore)
@@ -929,3 +930,188 @@ tree into the live home.
 - `1` — usage error, or the tree does not exist.
 - `2` — refused: the tree is `$HOME` or a parent of it.
 - `3` — partial: at least one link was skipped or left undecided.
+
+## Conflict report and merge rules
+
+A restore overlaps the live home, and not every overlap is a conflict. Some paths are
+byte-identical, some differ only because an application rewrote its own state, and some
+are real conflicts that need a decision. `dotfiles-migrate merge-report` classifies every
+overlap before anything is written, keeps both versions of each real conflict, and never
+creates, modifies, or deletes anything under the live root.
+
+Run it after [staging](#staging-the-archive-safely) and
+[rebase-links](#symlink-and-path-rebase), before copying anything into the live home:
+
+```sh
+dotfiles-migrate merge-report "$HOME/migration/staging/tree" "$HOME" \
+  --conflicts-dir "${TMPDIR:-/tmp}/dotfiles-conflicts"
+```
+
+The second argument is the root you compare against. That is normally `$HOME`, but it can
+also be a snapshot of the live home taken before the restore. Either way the command only
+reads it.
+
+### Choose a conflicts directory outside the live root
+
+The only writes go to `--conflicts-dir`, which defaults to `<staged-tree>/../conflicts`.
+That directory must not be inside `<live-root>`, and the command refuses with exit 2 when
+it is. This matters when the live root is `$HOME`: the default lands inside it, so name a
+directory outside the home, as above. A refused run creates nothing, so a wrong path leaves
+no trace.
+
+### Reading the merge table
+
+Every overlapping path is one row of `PATH | CLASS | RULE | ACTION | DETAIL`:
+
+```text
+PATH                                           | CLASS       | RULE          | ACTION                | DETAIL
+-----------------------------------------------+-------------+---------------+-----------------------+-------
+.cache/app/state                               | LOCAL-STATE | -             | protect               | never proposed: tool caches and build output
+.config/mise/mise.toml                         | IDENTICAL   | -             | none                  | same content (1284 bytes)
+.config/nvim/init.lua                          | CONFLICT    | -             | preserve live         | different content (812 vs 899 bytes)
+.local/bin/editor                              | NEW         | -             | would be added        | absent live (staged symlink)
+```
+
+| CLASS         | Meaning                                                             | Written? |
+| ------------- | ------------------------------------------------------------------- | -------- |
+| `NEW`         | The path is absent live; the restore would add it. Not a conflict.  | No       |
+| `IDENTICAL`   | Same bytes, or the same symlink target. Nothing to decide.          | No       |
+| `CONFLICT`    | Type mismatch, or differing bytes or link target. Needs a decision. | No       |
+| `LOCAL-STATE` | Machine-local state that must never be proposed for overwrite.      | No       |
+
+Files are compared with `cmp`, so identical content is proven, not assumed. Symlinks are
+compared by target text and are never followed. Live-only paths are out of scope; the
+summary reports how many exist so the coverage is not overstated.
+
+`RULE` is the merge rule that matched the path, or `-`. `ACTION` is what the report
+decided: `none`, `would be added`, `protect`, `preserve live` for an unresolved conflict, or
+`keep staged` / `keep live` / `treat as identical` for one a rule resolved. `DETAIL`
+explains the classification with sizes, and never prints file contents.
+
+### Where both versions live
+
+For every conflict the report copies the staged version to
+`<conflicts-dir>/<relpath>.staged` and the live version to
+`<conflicts-dir>/<relpath>.live`, and prints both paths. Files keep their permission bits;
+symlinks are reproduced as symlinks, never followed. Compare them directly:
+
+```sh
+diff -u "$CONFLICTS/.config/nvim/init.lua.live" "$CONFLICTS/.config/nvim/init.lua.staged"
+```
+
+Both copies are written even when a rule resolves the conflict, so a decision recorded in
+a rules file can still be re-checked later.
+
+### Deciding with a rules file
+
+A rules file records a deliberate decision per path. Each line is a path or glob, one tab
+character, and one rule. Write it with `printf` so the separator is unambiguous:
+
+```sh
+RULES="$HOME/migration/merge-rules.tsv"
+printf '%s\t%s\n' '.config/nvim/init.lua' prefer-staged >> "$RULES"
+printf '%s\t%s\n' '.config/app/settings.json' prefer-live >> "$RULES"
+printf '%s\t%s\n' '.config/app/cache/*' skip >> "$RULES"
+```
+
+That file then holds `<path-or-glob>`, a tab, and the rule, one per line. A line without a
+tab is rejected rather than guessed.
+
+| Rule            | Effect on a conflict                                        |
+| --------------- | ----------------------------------------------------------- |
+| `identical`     | Treat it as identical; it is resolved and not followed up.  |
+| `prefer-staged` | Keep the staged version; resolved. Nothing is written live. |
+| `prefer-live`   | Keep the live version; resolved. Nothing is written live.   |
+| `skip`          | Leave it unresolved and keep it in the follow-up list.      |
+
+An exact path always wins over a glob, and otherwise the first matching line wins. A rule
+only changes the report and the exit code; it never writes to the live tree, so applying
+the decision is still a separate, deliberate step:
+
+```sh
+dotfiles-migrate merge-report "$HOME/migration/staging/tree" "$HOME" \
+  --conflicts-dir "${TMPDIR:-/tmp}/dotfiles-conflicts" \
+  --rules "$HOME/migration/merge-rules.tsv"
+```
+
+Blank lines and lines starting with `#` are ignored. An unknown rule name or a line
+without a tab is a usage error (exit 1) with the line number, rather than a silent no-op.
+
+### Bookmark-style path-rebased merges
+
+Some files live at a path that only exists on one machine. A browser profile directory
+carries a random suffix, so the same bookmarks file sits under a different directory on
+each machine; an application may do the same with its own profile directory. Comparing
+those paths by name is meaningless, and copying the old directory wholesale would carry
+old state over.
+
+Handle them in two steps:
+
+1. **Keep them out of the automatic path.** Browser profile directories are
+   machine-local state by default (see below), so a bookmarks database is reported
+   `LOCAL-STATE` and never proposed for overwrite. Import bookmarks in the browser from an
+   exported HTML file instead of copying a database across versions.
+2. **Record the decision for anything else.** For a non-protected profile-style path, use a
+   glob that matches the shape and not the old directory name:
+
+   ```sh
+   printf '%s\t%s\n' '.config/app/profiles/*/state.db' skip >> "$RULES"
+   ```
+
+   `skip` keeps it visible in the follow-up list; `prefer-live` or `prefer-staged` records
+   the direction once you have compared the two files from the conflicts directory.
+
+Absolute symlinks whose home moved are handled before this step by
+[rebase-links](#symlink-and-path-rebase). When the staged tree was extracted for a
+different home than the live root, pass `--new-home PATH` so a staged absolute link under
+that home is compared with the live link at the same relative place instead of by its
+old text.
+
+### What LOCAL-STATE protects
+
+Machine-local state is never proposed for overwrite, never copied, and never listed as a
+follow-up. By default that covers:
+
+- `.cache/` — tool caches and build output.
+- `.local/share/` and `.local/state/` — application data, installed tools, runtime state.
+- `.config/opencode/` — OpenCode runtime state.
+- `.agentmemory/` — the AgentMemory store and engine.
+- `.gnupg/` — the GnuPG keyring (restore it with
+  [gpg-restore](#gpg-keyring-restore-and-git-signing) instead).
+- `.ssh/` — SSH private keys and `known_hosts`.
+- Browser profile directories: `.mozilla/firefox`, `.mozilla/thunderbird`,
+  `.config/google-chrome`, `.config/chromium`, `.config/microsoft-edge`,
+  `.config/BraveSoftware`, `.config/brave`, `.config/vivaldi`, `.config/opera`.
+
+Managed configuration files are deliberately not protected: `~/.config/mise/mise.toml`,
+`~/.gitconfig`, shell rc files, and similar paths stay reportable, so a real change is
+reported instead of hidden. Protection wins over a rules file: a rule cannot make a
+machine-local path writable through this command.
+
+Add your own protected directory with `--protect DIR`, which is repeatable. An absolute
+path is mapped under the live root or `--new-home`; a relative path is used as written:
+
+```sh
+dotfiles-migrate merge-report "$HOME/migration/staging/tree" "$HOME" \
+  --conflicts-dir "${TMPDIR:-/tmp}/dotfiles-conflicts" \
+  --protect "$HOME/.config/some-app/runtime" \
+  --protect ".config/other-app/cache"
+```
+
+A path outside both roots is ignored with a warning, since it can never be reached by the
+comparison.
+
+### Manual follow-up and exit codes
+
+After the summary, `Manual follow-up` lists each unresolved conflict with the two files to
+compare. Resolved conflicts are absent from it, which makes the list the remaining work:
+
+- `0` — every conflict is resolved; nothing is unresolved. Nothing was written live.
+- `1` — usage error: missing arguments, an unreadable rules file, a malformed rule line.
+- `2` — refused: the conflicts directory would be inside the live root, or the staged tree
+  and the live root are the same path.
+- `3` — partial: at least one conflict is unresolved.
+
+A conflict is not a failure. It is the point of the report: the live file was preserved,
+both versions are available under the conflicts directory, and the decision is either a
+rules-file line or a deliberate manual copy.

@@ -35,6 +35,25 @@ expect_eq() {
 expect_contains() {
   [[ "$1" == *"$2"* ]] || CASE_ERR+="; $3 (missing '$2')"
 }
+# Assert the report contains a row for $2 whose CLASS column is $3. Fields are
+# split on '|' and trimmed, so no pattern depends on the table's padding.
+expect_row() {
+  local out="$1" path="$2" class="$3" line first rest seen=0
+  while IFS= read -r line; do
+    [[ "${line}" == *"|"* ]] || continue
+    first="${line%%|*}"
+    rest="${line#*|}"
+    first="${first#"${first%%[![:space:]]*}"}"
+    first="${first%"${first##*[![:space:]]}"}"
+    rest="${rest%%|*}"
+    rest="${rest#"${rest%%[![:space:]]*}"}"
+    rest="${rest%"${rest##*[![:space:]]}"}"
+    if [[ "${first}" == "${path}" && "${rest}" == "${class}" ]]; then
+      seen=1
+    fi
+  done <<< "${out}"
+  (( seen )) || CASE_ERR+="; $4 (no '${path}' row classified ${class})"
+}
 finish_case() {
   if [[ -z "${CASE_ERR}" ]]; then
     pass "$1"
@@ -250,6 +269,35 @@ new_rebase_fixture() {
   local base="$1"
   mkdir -p "${base}/tree/.config" "${base}/new-home"
   printf 'x\n' > "${base}/tree/.config/x"
+}
+
+# --- merge-report fixtures ---------------------------------------------------
+#
+# <base>/staged is the staged tree (its root holds the new home's contents) and
+# <base>/live is the live root. Both start with one identical file so every case
+# proves the comparison runs before the files it adds. The default conflicts
+# directory is <staged>/../conflicts, outside both roots.
+
+new_merge_fixture() {
+  local base="$1"
+  mkdir -p "${base}/staged/.config" "${base}/live/.config"
+  printf 'same\n' > "${base}/staged/.config/same"
+  printf 'same\n' > "${base}/live/.config/same"
+}
+
+# Fingerprint a tree without following symlinks, so a case can prove the live
+# root was not modified.
+merge_snapshot() {
+  (
+    cd "$1" || exit 1
+    find . -mindepth 1 -print | LC_ALL=C sort | while IFS= read -r path; do
+      if [[ -f "${path}" && ! -L "${path}" ]]; then
+        printf '%s <%s>\n' "${path}" "$(cat "${path}")"
+      else
+        printf '%s\n' "${path}"
+      fi
+    done
+  )
 }
 
 # --- cases -------------------------------------------------------------------
@@ -1053,6 +1101,224 @@ case_inventory_all_resolved() {
   finish_case "${name}"
 }
 
+# --- merge-report cases ------------------------------------------------------
+
+case_merge_identical() {
+  local name="merge-report reports identical files as IDENTICAL with no conflict copies"
+  local base="${WORK}/merge-identical" out rc copies
+  new_merge_fixture "${base}"
+  mkdir -p "${base}/staged/.local/bin" "${base}/live/.local/bin"
+  ln -s ../share/tool "${base}/staged/.local/bin/same-link"
+  ln -s ../share/tool "${base}/live/.local/bin/same-link"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_row "${out}" ".config/same" "IDENTICAL" "identical file classified"
+  expect_row "${out}" ".local/bin/same-link" "IDENTICAL" "identical symlink classified"
+  if [[ "${out}" == *"| CONFLICT"* ]]; then
+    CASE_ERR+="; an identical path was reported as a conflict"
+  fi
+  copies="$(find "${base}/conflicts" -name '*.staged' -o -name '*.live' 2>/dev/null | wc -l | tr -d ' ')"
+  expect_eq "${copies}" 0 "no conflict copies"
+  finish_case "${name}"
+}
+
+case_merge_conflict_copies() {
+  local name="merge-report keeps both versions of a real conflict and leaves the live root untouched"
+  local base="${WORK}/merge-conflict" out rc before after
+  new_merge_fixture "${base}"
+  printf 'staged-version\n' > "${base}/staged/.config/differ"
+  printf 'live-version\n' > "${base}/live/.config/differ"
+  chmod 640 "${base}/staged/.config/differ"
+  before="$(merge_snapshot "${base}/live")"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_row "${out}" ".config/differ" "CONFLICT" "differing file classified"
+  expect_eq "$(cat "${base}/conflicts/.config/differ.staged")" "staged-version" \
+    "staged copy content"
+  expect_eq "$(cat "${base}/conflicts/.config/differ.live")" "live-version" \
+    "live copy content"
+  expect_eq "$(perm "${base}/conflicts/.config/differ.staged")" \
+    "$(perm "${base}/staged/.config/differ")" "staged copy keeps the file mode"
+  expect_contains "${out}" "${base}/conflicts/.config/differ.staged" "prints the staged copy path"
+  expect_contains "${out}" "${base}/conflicts/.config/differ.live" "prints the live copy path"
+
+  local follow="${out#*Manual follow-up:}"
+  expect_contains "${follow}" ".config/differ" "follow-up names the unresolved conflict"
+  expect_contains "${follow}" "diff -u" "follow-up names the two files to compare"
+
+  after="$(merge_snapshot "${base}/live")"
+  expect_eq "${after}" "${before}" "the live root is unchanged"
+  finish_case "${name}"
+}
+
+case_merge_symlinks() {
+  local name="merge-report compares symlink targets and flags a file-versus-link mismatch"
+  local base="${WORK}/merge-links" out rc
+  new_merge_fixture "${base}"
+  mkdir -p "${base}/staged/.local/bin" "${base}/live/.local/bin"
+  ln -s ../share/one "${base}/staged/.local/bin/diff-link"
+  ln -s ../share/two "${base}/live/.local/bin/diff-link"
+  printf 'file\n' > "${base}/staged/.local/bin/mismatch"
+  ln -s ../share/file "${base}/live/.local/bin/mismatch"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_row "${out}" ".local/bin/diff-link" "CONFLICT" "differing symlink classified"
+  expect_contains "${out}" "symlink target differs" "names the differing target"
+  expect_row "${out}" ".local/bin/mismatch" "CONFLICT" "type mismatch classified"
+  expect_contains "${out}" "type mismatch: staged file, live symlink" "names both types"
+  if [[ ! -L "${base}/conflicts/.local/bin/diff-link.live" ]]; then
+    CASE_ERR+="; the live symlink was not reproduced as a symlink"
+  else
+    expect_eq "$(readlink "${base}/conflicts/.local/bin/diff-link.live")" "../share/two" \
+      "live copy keeps the target text"
+  fi
+  finish_case "${name}"
+}
+
+case_merge_new_and_live_only() {
+  local name="merge-report reports a staged-only path as NEW and counts live-only paths"
+  local base="${WORK}/merge-new" out rc
+  new_merge_fixture "${base}"
+  printf 'new\n' > "${base}/staged/.config/added"
+  printf 'live-only\n' > "${base}/live/.config/only-live"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_row "${out}" ".config/added" "NEW" "staged-only path classified"
+  expect_contains "${out}" "would be added" "states the action"
+  expect_contains "${out}" "Live-only paths (out of scope): 1" "counts the live-only path"
+  if [[ "${out}" == *"| CONFLICT"* ]]; then
+    CASE_ERR+="; an added path was reported as a conflict"
+  fi
+  finish_case "${name}"
+}
+
+case_merge_local_state() {
+  local name="merge-report protects machine-local state and keeps managed config reportable"
+  local base="${WORK}/merge-local" out rc rel
+  new_merge_fixture "${base}"
+  mkdir -p \
+    "${base}/staged/.cache/app" "${base}/live/.cache/app" \
+    "${base}/staged/.gnupg" "${base}/live/.gnupg" \
+    "${base}/staged/.config/opencode" "${base}/live/.config/opencode" \
+    "${base}/staged/.ssh" "${base}/live/.ssh" \
+    "${base}/staged/.config/mise" "${base}/live/.config/mise" \
+    "${base}/staged/custom" "${base}/live/custom"
+  printf 'cache-staged\n' > "${base}/staged/.cache/app/state"
+  printf 'cache-live\n' > "${base}/live/.cache/app/state"
+  printf 'key-staged\n' > "${base}/staged/.gnupg/trustdb.gpg"
+  printf 'key-live\n' > "${base}/live/.gnupg/trustdb.gpg"
+  printf 'runtime-staged\n' > "${base}/staged/.config/opencode/state.json"
+  printf 'runtime-live\n' > "${base}/live/.config/opencode/state.json"
+  printf 'ssh-staged\n' > "${base}/staged/.ssh/known_hosts"
+  printf 'ssh-live\n' > "${base}/live/.ssh/known_hosts"
+  printf 'mise-staged\n' > "${base}/staged/.config/mise/mise.toml"
+  printf 'mise-live\n' > "${base}/live/.config/mise/mise.toml"
+  printf 'protected-staged\n' > "${base}/staged/custom/file"
+  printf 'protected-live\n' > "${base}/live/custom/file"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --protect "${base}/live/custom" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status (the managed config file is a real conflict)"
+  for rel in .cache/app/state .gnupg/trustdb.gpg .config/opencode/state.json \
+    .ssh/known_hosts custom/file; do
+    expect_row "${out}" "${rel}" "LOCAL-STATE" "${rel} classified"
+    if [[ -e "${base}/conflicts/${rel}.staged" || -e "${base}/conflicts/${rel}.live" ]]; then
+      CASE_ERR+="; ${rel} produced a conflict copy"
+    fi
+  done
+  expect_row "${out}" ".config/mise/mise.toml" "CONFLICT" "managed config stays reportable"
+  finish_case "${name}"
+}
+
+case_merge_rules() {
+  local name="merge-report applies rules: prefer-staged resolves, skip does not, exact beats glob"
+  local base="${WORK}/merge-rules" out rc follow
+  new_merge_fixture "${base}"
+  printf 'a-staged\n' > "${base}/staged/a.conf"
+  printf 'a-live\n' > "${base}/live/a.conf"
+  printf 'b-staged\n' > "${base}/staged/b.conf"
+  printf 'b-live\n' > "${base}/live/b.conf"
+  printf 'c-staged\n' > "${base}/staged/c.conf"
+  printf 'c-live\n' > "${base}/live/c.conf"
+  cat > "${base}/rules.tsv" <<'RULES'
+# exact path wins over a glob; otherwise the first match wins
+*.conf	prefer-live
+a.conf	prefer-staged
+b.conf	skip
+RULES
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --rules "${base}/rules.tsv" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status (one skipped conflict remains)"
+  expect_row "${out}" "a.conf" "CONFLICT" "rule-resolved conflict classified"
+  expect_contains "${out}" "keep staged" "prefer-staged direction is printed"
+  expect_contains "${out}" "keep live" "prefer-live direction is printed"
+  expect_contains "${out}" "leave unresolved" "skip leaves the conflict unresolved"
+  if ! printf '%s\n' "${out}" | grep -F 'a.conf' | grep -Fq 'prefer-staged'; then
+    CASE_ERR+="; the exact path rule did not beat the glob"
+  fi
+  follow="${out#*Manual follow-up:}"
+  expect_contains "${follow}" "b.conf" "follow-up names the skipped conflict"
+  if [[ "${follow}" == *"c.conf"* ]]; then
+    CASE_ERR+="; a rule-resolved conflict was still listed as follow-up"
+  fi
+  finish_case "${name}"
+}
+
+case_merge_refuses_live_conflicts_dir() {
+  local name="merge-report refuses a conflicts directory inside the live root"
+  local base="${WORK}/merge-refuse" out rc
+  new_merge_fixture "${base}"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/live/conflicts" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "inside the live root" "explains the refusal"
+  if [[ -e "${base}/live/conflicts" ]]; then
+    CASE_ERR+="; the refused run created the conflicts directory"
+  fi
+  finish_case "${name}"
+}
+
+case_merge_new_home_rebase() {
+  local name="merge-report compares symlinks rebased onto --new-home"
+  local base="${WORK}/merge-newhome" out rc
+  new_merge_fixture "${base}"
+  mkdir -p "${base}/staged/.config" "${base}/live/.config"
+  ln -s "${base}/future-home/.config/tool" "${base}/staged/.config/tool-link"
+  ln -s "${base}/live/.config/tool" "${base}/live/.config/tool-link"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status without --new-home"
+  expect_row "${out}" ".config/tool-link" "CONFLICT" "differing text is a conflict by default"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --new-home "${base}/future-home" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status with --new-home"
+  expect_row "${out}" ".config/tool-link" "IDENTICAL" "rebased target is identical"
+  finish_case "${name}"
+}
+
 # --- main --------------------------------------------------------------------
 
 if ! command -v gpg >/dev/null 2>&1; then
@@ -1126,6 +1392,15 @@ case_inventory_replacement
 case_inventory_retired
 case_inventory_map
 case_inventory_all_resolved
+
+case_merge_identical
+case_merge_conflict_copies
+case_merge_symlinks
+case_merge_new_and_live_only
+case_merge_local_state
+case_merge_rules
+case_merge_refuses_live_conflicts_dir
+case_merge_new_home_rebase
 
 printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
 [[ "${FAIL}" -eq 0 ]]

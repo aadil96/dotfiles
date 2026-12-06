@@ -321,3 +321,34 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   ```
 
   Read `Manual follow-up`: a missing target means copy it from the old machine, install the package, or add `--map OLD=NEW`. A `retired` row marked `DO NOT ENABLE` means the entry must be removed or relinked, never enabled. Current OpenClaw and AgentMemory install layouts are recognised automatically. Full rules are in [Dependency and retired-service inventory](operations/migration.md#dependency-and-retired-service-inventory).
+
+### Restore found overlapping paths
+
+- **Symptom**: after a restore the live home still holds the old version of paths the
+  backup also carried, and you cannot tell which overlaps were identical, which were app
+  state, and which were real disagreements.
+- **Cause**: a restore never overwrites a live file blindly, so every overlap looks the
+  same from the outside. Classifying them needs a byte comparison before anything is
+  written, plus somewhere to keep both versions of a genuine difference.
+- **Fix**: run the read-only report before copying anything live:
+
+  ```sh
+  dotfiles-migrate merge-report "$HOME/migration/staging/tree" "$HOME" \
+    --conflicts-dir "${TMPDIR:-/tmp}/dotfiles-conflicts"
+  ```
+
+- Read `CLASS`: `IDENTICAL` overlaps need no decision, `NEW` paths are simply added,
+  `LOCAL-STATE` paths are machine state that must never be overwritten, and `CONFLICT` is
+  the only class that needs work. Each conflict keeps both versions as
+  `<conflicts-dir>/<relpath>.staged` and `<conflicts-dir>/<relpath>.live`; diff those two
+  files, then record the decision in a rules file (`identical`, `prefer-staged`,
+  `prefer-live`, `skip`) instead of editing the live tree by hand.
+- A conflicts directory inside the live root is refused with exit 2, and nothing is
+  created. With the default staging layout that means `--conflicts-dir` is required
+  whenever the live root is `$HOME`.
+- Exit 3 means at least one conflict is still unresolved; the `Manual follow-up` list names
+  each one and the two files to compare. Exit 0 means every conflict is resolved and
+  nothing was written to the live root.
+- Do not "fix" an unresolved conflict by deleting the live file or by copying the staged
+  tree over the home directory. Both discard the version the report just preserved. See
+  [Conflict report and merge rules](operations/migration.md#conflict-report-and-merge-rules).
