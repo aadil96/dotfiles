@@ -120,7 +120,12 @@ cat >"${STUB_BIN}/cp" <<'STUB'
 printf '%s\n' "$*" >>"${CP_STUB_LOG:-/dev/null}"
 if [ -n "${CP_STUB_FAIL_DEST:-}" ] && [ -e "${CP_STUB_ARM:-/nonexistent}" ]; then
   for last in "$@"; do :; done
-  [ "$last" = "${CP_STUB_FAIL_DEST}" ] && exit 1
+  if [ "$last" = "${CP_STUB_FAIL_DEST}" ]; then
+    # Model a copy that fails after writing part of the destination.
+    [ -z "${CP_STUB_PARTIAL:-}" ] || printf 'partial\n' >"${last}"
+    [ -z "${CP_STUB_FAIL_ONCE:-}" ] || rm -f -- "${CP_STUB_ARM}"
+    exit 1
+  fi
 fi
 exec "${REAL_CP:?REAL_CP unset}" "$@"
 STUB
@@ -190,8 +195,11 @@ new_case() { # new_case <name>
   CASE_NVIM_FAIL_PASS=""
   CASE_NVIM_DRIFT=""
   CASE_NVIM_ARM_CP=""
+  CASE_NVIM_ARM_PASS=""
   CASE_CP_ARM=""
   CASE_CP_FAIL_DEST=""
+  CASE_CP_FAIL_ONCE=""
+  CASE_CP_PARTIAL=""
   CASE_XDG="${CASE_HOME}/.config"
   CASE_NVIM_APPNAME=""
   CASE_OUT=""
@@ -252,6 +260,8 @@ run_lock() {
       CP_STUB_LOG="${CASE_LOG}/cp.log" \
       CP_STUB_ARM="${CASE_CP_ARM}" \
       CP_STUB_FAIL_DEST="${CASE_CP_FAIL_DEST}" \
+      CP_STUB_FAIL_ONCE="${CASE_CP_FAIL_ONCE}" \
+      CP_STUB_PARTIAL="${CASE_CP_PARTIAL}" \
       REAL_CP="${REAL_CP}" \
       bash "${SCRIPT}" "$@" 2>&1
   )"
@@ -518,6 +528,53 @@ case_restore_keeps_live_lock_on_failure() {
     CASE_ERR+='; a failed restore discarded the live lockfile'
 }
 
+case_sync_rejects_malformed_live() {
+  new_case sync_malformed_live
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  # A short, unparseable live file: it is not drift, and copying it would
+  # replace a valid managed lock with garbage.
+  printf 'xxxxxxxxxxxxxxxx' >"${LIVE}"
+  local src_before
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'cannot parse' 'parse error missing'
+  [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] ||
+    CASE_ERR+='; sync overwrote the managed lockfile with a malformed live file'
+}
+
+case_restore_copy_failure_rolls_back() {
+  new_case restore_copy_failure
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  write_lock "${LIVE}" "gamma.nvim:${SHA_D}"
+  local live_before
+  live_before="$(cksum <"${LIVE}")"
+  # nvim's install pass arms the cp stub; the managed-to-live copy that follows
+  # fails once after partly writing the destination. The rollback must restore
+  # the pre-run snapshot, and it must still be there to do so.
+  CASE_NVIM_ARM_PASS=1
+  CASE_NVIM_ARM_CP="${CASE_DIR}/arm-cp"
+  CASE_CP_ARM="${CASE_DIR}/arm-cp"
+  CASE_CP_FAIL_DEST="${LIVE}"
+  CASE_CP_FAIL_ONCE=1
+  CASE_CP_PARTIAL=1
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'could not install the managed lockfile' \
+    'fixed copy-failure message missing'
+  [ "$(cksum <"${LIVE}")" = "${live_before}" ] ||
+    CASE_ERR+='; a failed managed-lock copy did not restore the pre-run snapshot'
+  if grep -Fq 'Lazy! restore' "${CASE_LOG}/nvim.log"; then
+    CASE_ERR+='; restore ran its second nvim pass after the copy failed'
+  fi
+  [ "$(ls -A "$(dirname "${LIVE}")")" = "lazy-lock.json" ] ||
+    CASE_ERR+='; a recovery file was left in the live config directory'
+}
+
 
 case_restore_final_drift_restores_snapshot() {
   new_case restore_final_drift
@@ -693,6 +750,8 @@ run_case case_status_rejects_malformed_json 'a malformed lockfile is rejected, n
 run_case case_status_rejects_zero_commits 'a lockfile with zero commit fields is rejected'
 run_case case_restore_uses_managed_config 'restore pins the managed config despite a hostile environment'
 run_case case_restore_keeps_live_lock_on_failure 'a failed restore keeps the pre-run live lockfile'
+run_case case_sync_rejects_malformed_live 'sync refuses a malformed live lockfile and copies nothing'
+run_case case_restore_copy_failure_rolls_back 'a failed managed-lock copy restores the pre-run snapshot'
 run_case case_restore_handles_missing_plugin 'restore converges when the live file lacks plugins'
 run_case case_restore_reports_nvim_failure 'a failing nvim run is reported as an error'
 run_case case_restore_without_nvim 'restore without nvim is refused'

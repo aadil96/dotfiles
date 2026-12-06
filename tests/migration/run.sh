@@ -2150,17 +2150,17 @@ case_stage_force_does_not_chmod_symlinked_tree() {
 }
 
 case_stage_state_file_symlink_not_followed() {
-  local name="stage replaces symlinked error and digest entries without truncating their targets"
-  local base dest fixture_error fixture_archive
+  local name="stage replaces a symlinked error entry without truncating its target"
+  local base dest fixture_error
   local archive digest out rc
 
   base="${WORK}/stage-state-file-link"
   dest="${base}/dest"
   fixture_error="${base}/error-fixture"
-  fixture_archive="${base}/archive-fixture"
   mkdir -p "${base}" "${dest}/.dotfiles-migrate"
   # status is a regular entry here: reading a symlinked status is refused by a
-  # separate case, so this one exercises the writes for error.txt and the digest.
+  # separate case, so this one exercises the write for error.txt. A symlinked
+  # archive.sha256 is refused by its own case and is not used here.
   printf 'status-sentinel\n' >"${dest}/.dotfiles-migrate/status"
   printf 'error-sentinel\n' >"${fixture_error}"
   ln -s "${fixture_error}" "${dest}/.dotfiles-migrate/error.txt"
@@ -2168,20 +2168,15 @@ case_stage_state_file_symlink_not_followed() {
   archive="${base}/corrupt.tar.gz"
   head -c 100 "${STAGE}/archive.tar.gz" >"${archive}"
   digest="$(file_sha256 "${archive}")"
-  printf '%s\n' "${digest}" >"${fixture_archive}"
-  ln -s "${fixture_archive}" "${dest}/.dotfiles-migrate/archive.sha256"
+  printf '%s\n' "${digest}" >"${dest}/.dotfiles-migrate/archive.sha256"
 
   out="$("${SCRIPT}" stage "${archive}" "${dest}" 2>&1)"
   rc=$?
 
   expect_eq "${rc}" 1 "exit status"
   expect_eq "$(cat "${fixture_error}")" "error-sentinel" "error.txt symlink target unchanged"
-  expect_eq "$(cat "${fixture_archive}")" "${digest}" "archive.sha256 symlink target unchanged"
   if [[ -L "${dest}/.dotfiles-migrate/error.txt" ]]; then
     CASE_ERR+="; the error.txt entry is still a symlink"
-  fi
-  if [[ -L "${dest}/.dotfiles-migrate/archive.sha256" ]]; then
-    CASE_ERR+="; the archive.sha256 entry is still a symlink"
   fi
   expect_eq "$(stage_status "${dest}")" failed "state entry holds the new status"
   expect_contains "$(cat "${dest}/.dotfiles-migrate/error.txt" 2>/dev/null)" \
@@ -2318,6 +2313,89 @@ case_stage_names_sharing_first_word() {
     "agenda content"
   expect_eq "$(cat "${dest}/tree/meeting notes.txt" 2>/dev/null)" "notes" \
     "notes content"
+  finish_case "${name}"
+}
+
+case_stage_resume_rejects_tampered_recovery() {
+  local name="stage --resume refuses tampered progress paths and a symlinked recovery directory"
+  local base="${WORK}/stage-recovery-escape"
+  local dest="${base}/dest" outside="${base}/outside" out rc tree_before
+  local progress="${dest}/.dotfiles-migrate/progress.tsv"
+  local work="${dest}/.dotfiles-migrate/extract.tmp" bad
+  mkdir -p "${base}" "${outside}"
+  printf 'keep\n' >"${outside}/keep"
+
+  # Interrupt after one entry: this leaves a real per-entry workspace and a
+  # progress file, exactly the state a --resume would replay.
+  out="$(DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=1 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "interrupted exit status"
+  if [[ ! -d "${work}" ]]; then
+    CASE_ERR+="; the interrupted run left no recovery directory"
+    finish_case "${name}"
+    return
+  fi
+  tree_before="$(stage_files "${dest}")"
+  # Source that a '../escaped' progress row would copy through, outside the tree.
+  printf 'escape\n' >"${dest}/.dotfiles-migrate/escaped"
+
+  # A parent-directory path and an absolute path must each be refused before any
+  # copy. The tree and everything outside it must be unchanged.
+  for bad in "../escaped" "${outside}/escaped"; do
+    printf '# mode\tper-entry\n1\t%s\n' "${bad}" >"${progress}"
+    out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+    rc=$?
+    expect_eq "${rc}" 2 "exit status for progress path '${bad}'"
+    expect_contains "${out}" "refusing recovery path" "fixed refusal for '${bad}'"
+    if [[ -e "${dest}/escaped" || -e "${outside}/escaped" ]]; then
+      CASE_ERR+="; a copy escaped through progress path '${bad}'"
+    fi
+    expect_eq "$(stage_files "${dest}")" "${tree_before}" "tree unchanged for '${bad}'"
+  done
+  expect_eq "$(cat "${outside}/keep")" "keep" "outside content unchanged"
+
+  # A symlinked extract.tmp is refused even with a well-formed progress file.
+  printf '# mode\tper-entry\n1\ta\n' >"${progress}"
+  rm -rf "${work}"
+  ln -s "${outside}" "${work}"
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "symlinked recovery directory exit status"
+  expect_contains "${out}" "refusing recovery directory" \
+    "names the symlinked recovery directory"
+  if [[ -e "${outside}/a" || -e "${dest}/a" ]]; then
+    CASE_ERR+="; a copy escaped through the symlinked recovery directory"
+  fi
+  expect_eq "$(stage_files "${dest}")" "${tree_before}" "tree unchanged after the symlink refusal"
+  finish_case "${name}"
+}
+
+case_stage_digest_symlink_refused() {
+  local name="stage refuses a symlinked archive digest and never prints its contents"
+  local base="${WORK}/stage-digest-link" dest fixture out rc
+  dest="${base}/dest"
+  fixture="${base}/digest-fixture"
+  mkdir -p "${base}"
+  "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 \
+    || { fail "${name} (could not stage the fixture archive)"; return; }
+  printf 'LEAK-DIGEST-MARKER-do-not-print\n' >"${fixture}"
+  rm -f "${dest}/.dotfiles-migrate/archive.sha256"
+  ln -s "${fixture}" "${dest}/.dotfiles-migrate/archive.sha256"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "refusing staging state entry 'archive.sha256'" \
+    "fixed refusal message"
+  if [[ "${out}" == *"LEAK"* ]]; then
+    CASE_ERR+="; the symlinked digest contents were printed"
+  fi
+  expect_eq "$(cat "${fixture}")" "LEAK-DIGEST-MARKER-do-not-print" "fixture unchanged"
+  if [[ ! -L "${dest}/.dotfiles-migrate/archive.sha256" ]]; then
+    CASE_ERR+="; the digest entry was replaced instead of refused"
+  fi
   finish_case "${name}"
 }
 
@@ -3196,6 +3274,8 @@ case_stage_state_entries_atomic
 case_stage_status_symlink_not_read
 case_stage_rejects_dash_member
 case_stage_names_sharing_first_word
+case_stage_resume_rejects_tampered_recovery
+case_stage_digest_symlink_refused
 
 case_rebase_account_rename
 case_rebase_link_to_directory_replaced_in_place

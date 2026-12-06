@@ -1623,7 +1623,7 @@ stage_tree_owned() {
   local marker digest tree_id in_tree_id
   [[ -d "${STAGE_TREE}" && ! -L "${STAGE_TREE}" ]] || return 1
   [[ -f "${STAGE_STATE}/tree-owned" ]] || return 1
-  [[ -f "${STAGE_STATE}/archive.sha256" ]] || return 1
+  [[ -f "${STAGE_STATE}/archive.sha256" && ! -L "${STAGE_STATE}/archive.sha256" ]] || return 1
   [[ -f "${STAGE_STATE}/tree-id" ]] || return 1
   marker="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-owned" 2>/dev/null)" || return 1
   digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256" 2>/dev/null)" || return 1
@@ -1716,6 +1716,33 @@ stage_sha256() {
   else
     die 1 "no SHA-256 tool found (sha256sum or shasum)"
   fi
+}
+
+# Read the recorded archive digest from a staging state directory. The entry
+# must be a regular file (never a symlink) holding exactly one 64-hex SHA-256
+# with optional surrounding whitespace. A symlink or a malformed entry is
+# refused with a fixed message that never includes the entry's content: the
+# value is echoed in later diagnostics, and following a link here would read and
+# print unrelated data. Returns 1 when the entry is absent.
+stage_read_recorded_digest() { # <dir>
+  local dir="$1" path content
+  path="${dir}/archive.sha256"
+  if [[ ! -e "${path}" && ! -L "${path}" ]]; then
+    return 1
+  fi
+  if [[ -L "${path}" || ! -f "${path}" ]]; then
+    die 2 "refusing staging state entry 'archive.sha256': it is not a regular file"
+  fi
+  content="$(cat -- "${path}" 2>/dev/null)" \
+    || die 2 "refusing staging state entry 'archive.sha256': it is unreadable"
+  # Strip leading and trailing whitespace only; an embedded newline or other
+  # content keeps the value from matching the strict digest pattern.
+  content="${content#"${content%%[![:space:]]*}"}"
+  content="${content%"${content##*[![:space:]]}"}"
+  if [[ ! "${content}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    die 2 "refusing staging state entry 'archive.sha256': it does not hold exactly one SHA-256 digest"
+  fi
+  printf '%s\n' "${content}"
 }
 
 stage_archive_kind() {
@@ -2092,18 +2119,76 @@ stage_progress_mode() {
 # Copy entries that a per-entry run completed before it stopped. Entries in
 # progress.tsv were written only after a successful extraction, so a partially
 # written file from a killed run is never promoted into the tree.
+#
+# A recovery path is only trusted after it has been validated against the member
+# list rebuilt from this archive, and the recovery directory must be a real
+# directory inside <dest>. Both checks run before anything is created or copied,
+# so a tampered progress file or a symlinked workspace cannot direct a write
+# outside the staged tree or leave a half-applied tree behind.
+stage_require_recovery_dir() { # <dir>
+  local dir="$1" real
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing recovery directory ${dir}: it is a symlink"
+  fi
+  [[ -e "${dir}" ]] || return 0
+  if [[ ! -d "${dir}" ]]; then
+    die 2 "refusing recovery directory ${dir}: it is not a directory"
+  fi
+  real="$(cd "${dir}" 2>/dev/null && pwd -P)" || real=""
+  if [[ -z "${real}" ]] || ! path_is_under "${real}" "${STAGE_DEST}"; then
+    die 2 "refusing recovery directory ${dir}: it resolves outside the staging destination"
+  fi
+}
+
+# True only when members.tsv lists the given normalized path. The value goes
+# through the environment so a path containing a backslash is compared
+# literally instead of being unescaped by awk -v.
+stage_member_known() { # <name>
+  STAGE_MEMBER_NAME="$1" awk -F'\t' '
+    $1 == ENVIRON["STAGE_MEMBER_NAME"] { found = 1; exit }
+    END { exit(found ? 0 : 1) }
+  ' "${STAGE_STATE}/members.tsv"
+}
+
+# Validate one path recorded in an interrupted run's progress file. The path
+# must be a member this run validated: no absolute path, no parent segment, no
+# leading dash, and no normalization change. Refuse exit 2 on any mismatch,
+# before anything is created or copied.
+stage_validate_recovery_name() { # <name>
+  local name="$1" reason
+  if reason="$(stage_unsafe_reason "${name}")"; then
+    die 2 "refusing recovery path '${name}': ${reason}"
+  fi
+  if [[ "$(stage_normalize_name "${name}")" != "${name}" ]]; then
+    die 2 "refusing recovery path '${name}': it is not a normalized member name"
+  fi
+  if ! stage_member_known "${name}"; then
+    die 2 "refusing recovery path '${name}': it is not in the validated member list"
+  fi
+}
+
 stage_replay_partial() {
   local idx name
+  local -a replay=()
+  if [[ -L "${STAGE_STATE}/progress.tsv" || ! -f "${STAGE_STATE}/progress.tsv" ]]; then
+    die 2 "refusing recovery: progress.tsv is not a regular file"
+  fi
+  # Validate every recorded path before copying any, so a single bad row cannot
+  # leave a half-applied tree.
   while IFS=$'\t' read -r idx name; do
     [[ "${idx}" == "# mode" ]] && continue
     [[ -n "${name}" ]] || continue
+    stage_validate_recovery_name "${name}"
+    replay+=("${name}")
+  done < "${STAGE_STATE}/progress.tsv"
+  for name in ${replay[@]+"${replay[@]}"}; do
     if [[ -d "${STAGE_WORK}/${name}" && ! -L "${STAGE_WORK}/${name}" ]]; then
       mkdir -p "${STAGE_TREE}/${name}"
     elif [[ -e "${STAGE_WORK}/${name}" || -L "${STAGE_WORK}/${name}" ]]; then
       mkdir -p "$(dirname "${STAGE_TREE}/${name}")"
       cp -a "${STAGE_WORK}/${name}" "${STAGE_TREE}/${name}"
     fi
-  done < "${STAGE_STATE}/progress.tsv"
+  done
 }
 
 stage_extract() {
@@ -2111,7 +2196,8 @@ stage_extract() {
   make_private_dir "${STAGE_TREE}"
   make_private_dir "${STAGE_STATE}/tmp"
 
-  if [[ -d "${STAGE_WORK}" ]]; then
+  if [[ -e "${STAGE_WORK}" || -L "${STAGE_WORK}" ]]; then
+    stage_require_recovery_dir "${STAGE_WORK}"
     if [[ -f "${STAGE_STATE}/work.complete" ]]; then
       printf 'stage: recovering the last extraction batch\n' >&2
       cp -a "${STAGE_WORK}/." "${STAGE_TREE}/" || {
@@ -2430,6 +2516,7 @@ cmd_stage() {
   local archive="" dest="" resume=0 force=0
   local status existing_digest digest reset=0 home_real dest_prefix dest_real
   local owned=0 tree_present=0 marker_digest="" canonical_state="" validate_state=""
+  local digest_rc=0
 
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -2516,8 +2603,14 @@ cmd_stage() {
 
   status="$(stage_status)"
   existing_digest=""
-  if [[ -d "${STAGE_STATE}" && -f "${STAGE_STATE}/archive.sha256" ]]; then
-    existing_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256")"
+  digest_rc=0
+  if [[ -d "${STAGE_STATE}" ]]; then
+    existing_digest="$(stage_read_recorded_digest "${STAGE_STATE}")" || digest_rc=$?
+    if (( digest_rc == 1 )); then
+      existing_digest=""
+    elif (( digest_rc != 0 )); then
+      exit "${digest_rc}"
+    fi
   fi
   marker_digest=""
   if [[ -f "${STAGE_STATE}/tree-owned" ]]; then
@@ -2558,7 +2651,7 @@ cmd_stage() {
     # Any existing entry without the ownership marker is foreign, whatever the
     # status file says. It is never deleted: --force moves it aside first.
     if [[ -n "${existing_digest}" && "${existing_digest}" != "${digest}" ]]; then
-      (( force )) || die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
+      (( force )) || die 2 "destination was staged from a different archive (expected ${digest}, recorded ${existing_digest}); pass --force to replace it"
     else
       (( force )) || die 2 "refusing to replace ${STAGE_TREE}: it already exists and is not a tree this tool owns for this archive (no ownership marker); move it aside or pass --force"
     fi
@@ -2567,7 +2660,7 @@ cmd_stage() {
     if [[ -z "${existing_digest}" ]]; then
       (( force )) || die 2 "destination has staging state without an archive digest; pass --force to reset"
     elif [[ "${existing_digest}" != "${digest}" ]]; then
-      (( force )) || die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
+      (( force )) || die 2 "destination was staged from a different archive (expected ${digest}, recorded ${existing_digest}); pass --force to replace it"
     else
       # Matching digest but no marker and no tree: an earlier run was interrupted
       # after moving the old tree aside. There is nothing to resume; start fresh.

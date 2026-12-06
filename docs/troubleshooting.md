@@ -329,6 +329,50 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   it to `<dest>/tree.replaced-<UTC-time>` without deleting it, or restore the tree
   that belongs to this state. Nothing is repaired in place.
 
+### Staging resume refuses a recovery path or recovery directory
+
+- **Symptom**: `dotfiles-migrate stage <archive> <dest> --resume` exits 2 with
+  `refusing recovery path ...` or `refusing recovery directory ...: it is a symlink`.
+- **Cause**: a per-entry resume replays paths recorded in
+  `.dotfiles-migrate/progress.tsv`, and copies from the
+  `.dotfiles-migrate/extract.tmp` workspace. A path that is absolute, contains
+  `..`, begins with `-`, is not normalized, or is absent from the freshly rebuilt
+  member list could direct a create or copy outside `<dest>/tree`; a symlinked
+  workspace could redirect the same copy. Both are tampering, not ordinary
+  interruption.
+- **Fix**: inspect `.dotfiles-migrate/progress.tsv` and `extract.tmp`, then restart
+  with `--force` (which moves any existing tree aside without deleting it). The
+  tool validates every recorded path before copying anything, so a refused run
+  writes nothing outside the staging destination and leaves the tree unchanged.
+
+### Staging refuses a symlinked or malformed archive digest
+
+- **Symptom**: staging exits 2 with
+  `refusing staging state entry 'archive.sha256': it is not a regular file` or
+  `... it does not hold exactly one SHA-256 digest`.
+- **Cause**: `.dotfiles-migrate/archive.sha256` must be a regular file holding one
+  64-hex SHA-256 with optional surrounding whitespace. The value is echoed in
+  digest-mismatch diagnostics, so a symlink or malformed entry could leak
+  unrelated file content. The tool refuses it without printing the entry.
+- **Fix**: restore the recorded digest as a regular file, or reset the stage with
+  `--force`. Diagnose with `stage_status`/`stage_files` in the test harness rather
+  than reading the entry directly.
+
+### Neovim lock sync or restore refuses a malformed lockfile
+
+- **Symptom**: `dotfiles-nvim-lock sync` exits 1 with `cannot parse <path>: ...` and
+  does not copy; or `dotfiles-nvim-lock restore` exits 1 with
+  `could not install the managed lockfile before restoring plugins`.
+- **Cause**: `sync` parses both the live and managed lockfiles before deciding,
+  because an unparseable live file is not drift and would overwrite a valid
+  managed lock. `restore` copies the managed lockfile between its two nvim passes;
+  if that copy fails, it rolls the pre-run live lockfile back from the snapshot
+  instead of leaving a partial file.
+- **Fix**: repair the malformed lockfile (or run `dotfiles-nvim-lock status` to see
+  which file is unparseable), then re-run. A failed restore reports whether the
+  pre-run lockfile was restored; if it could not be, the kept snapshot path is
+  printed and must be moved back manually.
+
 ### Merge-report conflict copies failed
 
 - **Symptom**: `merge-report` prints `could not copy the staged/live version of

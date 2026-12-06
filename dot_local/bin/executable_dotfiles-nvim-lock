@@ -160,8 +160,12 @@ lock_pairs() {
 }
 
 build_pairs() { # build_pairs <lockfile> <outfile>
-  local file="$1" out="$2" pairs
-  pairs="$(lock_pairs "${file}")"
+  local file="$1" out="$2" pairs rc=0
+  pairs="$(lock_pairs "${file}")" || rc=$?
+  # A parse failure prints its own error from lock_pairs and must reach the
+  # caller: continuing with an empty pair list would turn an unparseable file
+  # into "drift" and let sync overwrite a valid lockfile.
+  (( rc == 0 )) || return "${rc}"
   printf '%s\n' "${pairs}" | sed '/^$/d' >"${out}"
 }
 
@@ -379,7 +383,9 @@ cmd_restore() {
     rollback_failed 1 'nvim failed while installing plugins'
   fi
 
-  cp -- "${src}" "${LIVE_LOCK}"
+  if ! cp -- "${src}" "${LIVE_LOCK}"; then
+    rollback_failed 1 'could not install the managed lockfile before restoring plugins'
+  fi
   printf '%s: restoring plugins to the managed commits\n' "${PROG}"
   if ! run_managed_nvim --headless "+Lazy! restore" +qa; then
     rollback_failed 1 'nvim failed while restoring plugin commits'
@@ -401,6 +407,13 @@ cmd_sync() {
   if [[ ! -f "${LIVE_LOCK}" ]]; then
     die 2 "the live lockfile is missing: ${LIVE_LOCK}"
   fi
+
+  # Parse both lockfiles before deciding anything. A malformed live file is not
+  # drift: copying it would replace a valid managed lock with unparseable text,
+  # and a malformed managed file must not be overwritten either. Either parse
+  # failure stops here with the parser's own error and nothing is copied.
+  build_pairs "${src}" "${WORK_DIR}/source-check.pairs" || exit 1
+  build_pairs "${LIVE_LOCK}" "${WORK_DIR}/live-check.pairs" || exit 1
 
   report "${src}" || report_rc=$?
   if ((report_rc == 0)); then
