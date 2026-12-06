@@ -401,6 +401,10 @@ or unsafe archive fails before any existing tree is moved or deleted.
 Status and failure reports are written only through a real `.dotfiles-migrate`
 directory. A symlink at that path is refused (exit 2) before anything is read or
 written, so a redirect cannot move status or diagnostics outside `<dest>`.
+Individual state entries (`status`, `error.txt`, `archive.sha256`, `tree-id`,
+`tree-owned`) are replaced through a private temporary file and a rename, never
+opened for writing in place, so a symlink planted at one of those names cannot
+truncate its target.
 
 Everything a stage writes is private: the script sets `umask 077`, creates the
 state and tree directories `0700`, and keeps staged files at `0600`. These are
@@ -446,8 +450,10 @@ Before the first file lands in `tree/`, the command:
    A corrupt archive fails here and produces no tree.
 3. Detects ZIP encryption (traditional or AES) and refuses with exit 2, pointing
    back at [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock).
-4. Rejects unsafe entries: absolute paths, any `..` segment, and device, FIFO,
-   or socket entries. The unsafe path is printed and nothing is extracted.
+4. Rejects unsafe entries: absolute paths, any `..` segment, a name whose
+   normalized path begins with `-` (it could be read as a tar option through
+   `-T`), and device, FIFO, or socket entries. The unsafe path is printed and
+   nothing is extracted.
 5. Rejects a symlink member that is a parent of another member, because extracting
    the descendant would write through the link, outside the tree. Both entries are
    named and nothing is extracted.
@@ -1011,9 +1017,12 @@ what it points at, and target contents are never read or executed.
 
 `--apply` replaces only the links classified `rewrite`. For each one it creates
 the new link under a temporary name in the same directory and renames that over
-the old name, so a failure cannot leave a half-written link. Nothing outside the
-staged tree is touched, and the command refuses (exit 2) when the tree is
-`$HOME` or a parent of it.
+the old name, so a failure cannot leave a half-written link. Where `mv` has no
+`-T` (it would follow a link to a directory instead of replacing the entry), it
+uses `ln -n` (GNU) or `ln -h` (BSD) to replace the link itself and restores the
+original target if that fails; a host with neither option is refused before
+anything is changed. Nothing outside the staged tree is touched, and the command
+refuses (exit 2) when the tree is `$HOME` or a parent of it.
 
 ### Chains
 

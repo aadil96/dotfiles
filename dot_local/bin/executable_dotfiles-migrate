@@ -113,6 +113,22 @@ make_private_dir() {
   mkdir -m 700 -- "${dir}" || die 1 "could not create ${dir}"
 }
 
+# GNU mv -T renames a source over a symlink itself instead of following a link
+# to a directory. Probe once and cache the answer; the test seam forces the
+# portable fallback so both paths are exercised.
+MV_HAS_T=0
+MV_HAS_T_PROBED=0
+mv_supports_target_dir() {
+  if (( MV_HAS_T_PROBED == 0 )); then
+    MV_HAS_T_PROBED=1
+    if [[ "${DOTFILES_MIGRATE_TEST_NO_MV_T:-}" != 1 ]] \
+      && mv --help 2>&1 | grep -q -- ' -T'; then
+      MV_HAS_T=1
+    fi
+  fi
+  (( MV_HAS_T ))
+}
+
 # True when directory $1 exists and holds at least one entry.
 dir_has_entries() {
   local dir="$1"
@@ -1461,8 +1477,43 @@ stage_status() {
   fi
 }
 
+# Replace one state file without ever opening the existing entry for writing.
+# A symlink at <dir>/<name> must not be followed: opening it in place would
+# truncate its target. The content goes to a fresh 0600 file in the same real
+# directory and is then renamed over the entry, so the link target is untouched
+# and the entry becomes a regular file. A failed rename stops the command and
+# leaves the old entry in place.
+stage_write_state_file() {
+  local dir="$1" name="$2" tmp
+  tmp="$(mktemp "${dir}/.${name}.tmp.XXXXXX" 2>/dev/null)" || {
+    die 1 "could not create a temporary state file in ${dir}"
+  }
+  chmod 600 -- "${tmp}" 2>/dev/null || true
+  if ! cat > "${tmp}"; then
+    rm -f -- "${tmp}"
+    die 1 "could not write state file ${dir}/${name}"
+  fi
+  if mv_supports_target_dir; then
+    if ! mv -fT -- "${tmp}" "${dir}/${name}" 2>/dev/null; then
+      rm -f -- "${tmp}"
+      die 1 "could not replace state file ${dir}/${name}; the previous entry was left in place"
+    fi
+    return 0
+  fi
+  # A plain rename over a symlink to a directory would move the temporary file
+  # inside that directory. Refuse instead of writing through the entry.
+  if [[ -L "${dir}/${name}" && -d "${dir}/${name}" ]]; then
+    rm -f -- "${tmp}"
+    die 1 "refusing to replace ${dir}/${name}: it is a symlink to a directory"
+  fi
+  if ! mv -f -- "${tmp}" "${dir}/${name}" 2>/dev/null; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace state file ${dir}/${name}; the previous entry was left in place"
+  fi
+}
+
 stage_write_status() {
-  printf '%s\n' "$1" > "${STAGE_STATE}/status"
+  printf '%s\n' "$1" | stage_write_state_file "${STAGE_STATE}" status
 }
 
 # The ownership marker is written at the moment this tool creates the tree. A
@@ -1537,10 +1588,10 @@ stage_write_failure() {
     for line in "$@"; do
       printf '%s\n' "${line}"
     done
-  } > "${dir}/error.txt" 2>/dev/null || true
-  printf 'failed\n' > "${dir}/status" 2>/dev/null || true
+  } | stage_write_state_file "${dir}" error.txt
+  printf 'failed\n' | stage_write_state_file "${dir}" status
   if [[ -n "${STAGE_DIGEST}" ]]; then
-    printf '%s\n' "${STAGE_DIGEST}" > "${dir}/archive.sha256" 2>/dev/null || true
+    printf '%s\n' "${STAGE_DIGEST}" | stage_write_state_file "${dir}" archive.sha256
   fi
 }
 
@@ -1610,6 +1661,8 @@ stage_unsafe_reason() {
     printf 'absolute Windows path'
   elif [[ "${path}" == ".." || "/${path}/" == *"/../"* ]]; then
     printf 'parent-directory segment'
+  elif [[ "${path}" == -* ]]; then
+    printf "name begins with '-' (tar option injection)"
   else
     return 1
   fi
@@ -1764,6 +1817,13 @@ stage_detect_tar_options() {
         STAGE_TAR_OPTS=(--no-recursion)
         STAGE_INCLUDE_DIRS=1
       fi
+      # A list passed with -T can be read as tar options. Rejecting names that
+      # begin with "-" is the primary defence; this flag makes GNU tar treat
+      # such names literally as a second layer. Probed once and ignored on tar
+      # builds that do not accept it.
+      if tar --verbatim-files-from --help >/dev/null 2>&1; then
+        STAGE_TAR_OPTS+=(--verbatim-files-from)
+      fi
       ;;
   esac
 }
@@ -1897,8 +1957,11 @@ stage_build_manifest() {
   fi
 
   LC_ALL=C sort -u "${manifest_tmp}" -o "${STAGE_STATE}/manifest.txt"
-  # One mapping per normalized path; first occurrence wins.
-  LC_ALL=C sort -u -k1,1 "${members_tmp}" -o "${STAGE_STATE}/members.tsv"
+  # One mapping per normalized path; first occurrence wins. The mapping is
+  # tab-separated, so the key must be split on TAB: the default blank split
+  # would use only the first word of a path and collapse distinct names such
+  # as "meeting agenda.txt" and "meeting notes.txt".
+  LC_ALL=C sort -t $'\t' -u -k1,1 "${members_tmp}" -o "${STAGE_STATE}/members.tsv"
   rm -f "${manifest_tmp}" "${members_tmp}" "${unsafe_file}"
 
   # Test-only seam: DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD disables the
@@ -2464,7 +2527,7 @@ cmd_stage() {
       tar_zst) STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.tar" ;;
       *) STAGE_PAYLOAD="${STAGE_ARCHIVE}" ;;
     esac
-    printf '%s\n' "${digest}" > "${STAGE_STATE}/archive.sha256"
+    printf '%s\n' "${digest}" | stage_write_state_file "${STAGE_STATE}" archive.sha256
     stage_write_status started
   fi
 
@@ -2490,10 +2553,10 @@ cmd_stage() {
       stage_fail "could not create a tree identity token"
       exit 1
     }
-    printf '%s\n' "${tree_id}" > "${STAGE_STATE}/tree-id"
+    printf '%s\n' "${tree_id}" | stage_write_state_file "${STAGE_STATE}" tree-id
     printf '%s\n' "${tree_id}" > "${STAGE_TREE}/${STAGE_TREE_ID_NAME}"
     chmod 600 -- "${STAGE_STATE}/tree-id" "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" 2>/dev/null || true
-    printf '%s\n' "${digest}" > "${STAGE_STATE}/tree-owned"
+    printf '%s\n' "${digest}" | stage_write_state_file "${STAGE_STATE}" tree-owned
   fi
 
   stage_extract
@@ -2707,29 +2770,73 @@ rebase_record_members() {
   done
 }
 
-# Replace a link without following it: create the new link beside it under a
-# temporary name, then rename that over the old name. `mv` alone treats a
-# symlink that points at a directory as a destination directory and would move
-# the temporary link *inside* the old target. GNU mv -T renames over the link
-# itself; without -T the link is removed and recreated, with the temporary name
-# never used.
+# Probe which ln flag replaces the link itself (GNU -n, BSD -h). The probe
+# writes only a temporary name in the same directory and removes it; a build
+# that accepts neither flag returns non-zero so the caller can refuse before
+# touching the original link.
+rebase_ln_flag() {
+  local dir="$1" probe flag
+  probe="${dir}/.dotfiles-migrate-lnprobe.$$"
+  while [[ -e "${probe}" || -L "${probe}" ]]; do
+    probe="${probe}.x"
+  done
+  for flag in n h; do
+    if ln -sf"${flag}" -- "probe-target" "${probe}" 2>/dev/null; then
+      rm -f -- "${probe}" 2>/dev/null || true
+      printf '%s' "${flag}"
+      return 0
+    fi
+    rm -f -- "${probe}" 2>/dev/null || true
+  done
+  return 1
+}
+
+# Replace a link without following it. The replacement is created beside the
+# original first, so an interruption or a failed replacement never leaves the
+# original name missing: nothing removes it before a verified replacement
+# exists. GNU mv -T renames the temporary link over the entry itself. Where mv
+# lacks -T, ln -n / ln -h replaces the link entry (never its target); a build
+# that accepts neither flag is refused before anything is changed.
+#
+# Test-only seams (inert unless set):
+#   DOTFILES_MIGRATE_TEST_NO_MV_T=1  Force the non-mv -T replacement path.
+#   DOTFILES_MIGRATE_TEST_LN_FAIL=1  Make the ln replacement fail, proving the
+#                                    original link and target survive.
 rebase_write_link() {
-  local link_abs="$1" new_target="$2" dir tmp
+  local link_abs="$1" new_target="$2" dir tmp old_target flag
   dir="$(dirname "${link_abs}")"
-  if mv --help 2>&1 | grep -q -- ' -T'; then
-    tmp="${dir}/.dotfiles-migrate-link.$$"
-    while [[ -e "${tmp}" || -L "${tmp}" ]]; do
-      tmp="${tmp}.x"
-    done
-    ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
+  tmp="${dir}/.dotfiles-migrate-link.$$"
+  while [[ -e "${tmp}" || -L "${tmp}" ]]; do
+    tmp="${tmp}.x"
+  done
+  ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
+  if mv_supports_target_dir; then
     if ! mv -fT -- "${tmp}" "${link_abs}"; then
       rm -f -- "${tmp}"
       die 1 "could not replace ${link_abs}"
     fi
     return 0
   fi
-  rm -f -- "${link_abs}" || die 1 "could not remove ${link_abs}"
-  ln -s -- "${new_target}" "${link_abs}" || die 1 "could not replace ${link_abs}"
+  if ! flag="$(rebase_ln_flag "${dir}")"; then
+    rm -f -- "${tmp}"
+    die 1 "cannot safely replace ${link_abs}: mv lacks -T and ln accepts neither -n nor -h; nothing was changed"
+  fi
+  if [[ "${DOTFILES_MIGRATE_TEST_LN_FAIL:-}" == 1 ]]; then
+    rm -f -- "${tmp}"
+    die 1 "test seam: refused to replace ${link_abs}; the original link is unchanged"
+  fi
+  old_target="$(readlink -- "${link_abs}" 2>/dev/null)" || old_target=""
+  if ! ln -sf"${flag}" -- "${new_target}" "${link_abs}"; then
+    # ln can unlink the entry before it creates the replacement. Restore the
+    # original target text when the name is gone; the verified replacement
+    # (tmp) is still present until this point.
+    if [[ -n "${old_target}" && ! -L "${link_abs}" && ! -e "${link_abs}" ]]; then
+      ln -s -- "${old_target}" "${link_abs}" 2>/dev/null || true
+    fi
+    rm -f -- "${tmp}"
+    die 1 "could not replace ${link_abs}"
+  fi
+  rm -f -- "${tmp}"
 }
 
 print_rebase_table() {

@@ -129,6 +129,15 @@ export_secret() {
 
 perm() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
+# SHA-256 of a fixture file, using whichever tool the host provides.
+file_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  else
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  fi
+}
+
 # A gpg stub that fails only `--list-secret-keys`, delegating everything else to
 # the real binary. A listing that fails must never read as an empty keyring.
 write_broken_listing_gpg() {
@@ -2140,6 +2149,107 @@ case_stage_force_does_not_chmod_symlinked_tree() {
   finish_case "${name}"
 }
 
+case_stage_state_file_symlink_not_followed() {
+  local name="stage replaces a symlinked state entry without truncating its target"
+  local base dest fixture_status fixture_error fixture_archive
+  local archive digest out rc
+
+  base="${WORK}/stage-state-file-link"
+  dest="${base}/dest"
+  fixture_status="${base}/status-fixture"
+  fixture_error="${base}/error-fixture"
+  fixture_archive="${base}/archive-fixture"
+  mkdir -p "${base}" "${dest}/.dotfiles-migrate"
+  printf 'status-sentinel\n' >"${fixture_status}"
+  printf 'error-sentinel\n' >"${fixture_error}"
+  ln -s "${fixture_status}" "${dest}/.dotfiles-migrate/status"
+  ln -s "${fixture_error}" "${dest}/.dotfiles-migrate/error.txt"
+
+  archive="${base}/corrupt.tar.gz"
+  head -c 100 "${STAGE}/archive.tar.gz" >"${archive}"
+  digest="$(file_sha256 "${archive}")"
+  printf '%s\n' "${digest}" >"${fixture_archive}"
+  ln -s "${fixture_archive}" "${dest}/.dotfiles-migrate/archive.sha256"
+
+  out="$("${SCRIPT}" stage "${archive}" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 1 "exit status"
+  expect_eq "$(cat "${fixture_status}")" "status-sentinel" "status symlink target unchanged"
+  expect_eq "$(cat "${fixture_error}")" "error-sentinel" "error.txt symlink target unchanged"
+  expect_eq "$(cat "${fixture_archive}")" "${digest}" "archive.sha256 symlink target unchanged"
+  if [[ -L "${dest}/.dotfiles-migrate/status" ]]; then
+    CASE_ERR+="; the status entry is still a symlink"
+  fi
+  if [[ -L "${dest}/.dotfiles-migrate/error.txt" ]]; then
+    CASE_ERR+="; the error.txt entry is still a symlink"
+  fi
+  if [[ -L "${dest}/.dotfiles-migrate/archive.sha256" ]]; then
+    CASE_ERR+="; the archive.sha256 entry is still a symlink"
+  fi
+  expect_eq "$(stage_status "${dest}")" failed "state entry holds the new status"
+  expect_contains "$(cat "${dest}/.dotfiles-migrate/error.txt" 2>/dev/null)" \
+    "integrity check failed" "error.txt entry holds the new failure detail"
+  expect_eq "$(tr -d '[:space:]' <"${dest}/.dotfiles-migrate/archive.sha256")" \
+    "${digest}" "archive.sha256 entry holds the digest"
+  finish_case "${name}"
+}
+
+case_stage_rejects_dash_member() {
+  local name="stage rejects a member whose normalized name begins with '-' (exit 2)"
+  local base="${WORK}/stage-dash" dest out rc
+  dest="${base}/dest"
+  mkdir -p "${base}/src"
+  printf 'payload\n' >"${base}/src/safe"
+  if ! tar -cf "${base}/dash.tar" --transform='s|^safe$|-x|' \
+      -C "${base}/src" safe >/dev/null 2>&1; then
+    skip "${name} (tar --transform not available)"
+    return
+  fi
+  if ! tar -tf "${base}/dash.tar" 2>/dev/null | grep -qx -- '-x'; then
+    skip "${name} (could not create a dash-prefixed member)"
+    return
+  fi
+
+  out="$("${SCRIPT}" stage "${base}/dash.tar" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "begins with '-'" "names the unsafe member rule"
+  expect_contains "${out}" "-x" "names the member"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; a dash-prefixed member produced a tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_names_sharing_first_word() {
+  local name="stage keeps distinct paths whose names share a first word"
+  local base="${WORK}/stage-spaces" dest out rc files
+  dest="${base}/dest"
+  mkdir -p "${base}/src"
+  printf 'agenda\n' >"${base}/src/meeting agenda.txt"
+  printf 'notes\n' >"${base}/src/meeting notes.txt"
+  tar -cf "${base}/spaces.tar" -C "${base}/src" \
+    "meeting agenda.txt" "meeting notes.txt" >/dev/null 2>&1 || {
+    skip "${name} (could not build a tar with spaced names)"
+    return
+  }
+
+  out="$("${SCRIPT}" stage "${base}/spaces.tar" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(stage_status "${dest}")" validated "status"
+  files="$(stage_files "${dest}")"
+  expect_eq "${files}" $'meeting agenda.txt\nmeeting notes.txt' "both paths staged"
+  expect_eq "$(cat "${dest}/tree/meeting agenda.txt" 2>/dev/null)" "agenda" \
+    "agenda content"
+  expect_eq "$(cat "${dest}/tree/meeting notes.txt" 2>/dev/null)" "notes" \
+    "notes content"
+  finish_case "${name}"
+}
+
 # --- rebase-links cases ------------------------------------------------------
 case_rebase_account_rename() {
   local name="rebase-links rewrites an old-home link only on --apply"
@@ -2302,6 +2412,41 @@ case_rebase_needs_old_home() {
   expect_contains "${out}" "pass --old-home" "asks for the decision"
   expect_eq "$(readlink "${root}/.config/link")" "/previous/home/.config/x" \
     "link was not rewritten"
+  finish_case "${name}"
+}
+
+case_rebase_fallback_preserves_link() {
+  local name="rebase-links fallback retargets the entry and keeps the original on failure"
+  local base="${WORK}/rebase-fallback" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  mkdir -p "${old}/.config"
+  printf 'old\n' >"${old}/.config/x"
+  ln -s "${old}/.config/x" "${root}/.config/link"
+
+  # (a) Without GNU mv -T the replacement must still retarget the link itself.
+  out="$(DOTFILES_MIGRATE_TEST_NO_MV_T=1 \
+    "${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "fallback exit status"
+  expect_eq "$(readlink "${root}/.config/link")" "${new}/.config/x" \
+    "fallback retargeted the link"
+  expect_eq "$(cat "${old}/.config/x" 2>/dev/null)" "old" "old target intact after success"
+
+  # (b) A failed ln replacement must leave the original link and its target.
+  ln -sfn -- "${old}/.config/x" "${root}/.config/link"
+  out="$(DOTFILES_MIGRATE_TEST_NO_MV_T=1 DOTFILES_MIGRATE_TEST_LN_FAIL=1 \
+    "${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  if (( rc == 0 )); then
+    CASE_ERR+="; a forced ln failure exited 0"
+  fi
+  expect_eq "$(readlink "${root}/.config/link")" "${old}/.config/x" \
+    "original link survives a failed replacement"
+  expect_eq "$(cat "${old}/.config/x" 2>/dev/null)" "old" \
+    "original target survives a failed replacement"
   finish_case "${name}"
 }
 
@@ -2956,6 +3101,9 @@ case_stage_tightens_loose_state
 case_stage_resume_requires_tree_identity
 case_stage_refuses_symlinked_state
 case_stage_force_does_not_chmod_symlinked_tree
+case_stage_state_file_symlink_not_followed
+case_stage_rejects_dash_member
+case_stage_names_sharing_first_word
 
 case_rebase_account_rename
 case_rebase_link_to_directory_replaced_in_place
@@ -2965,6 +3113,7 @@ case_rebase_escape
 case_rebase_preserved
 case_rebase_cycle
 case_rebase_needs_old_home
+case_rebase_fallback_preserves_link
 
 case_inventory_present
 case_inventory_missing_gstack
