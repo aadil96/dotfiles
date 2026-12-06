@@ -428,11 +428,24 @@ harden_keyring() {
 # and command-local config only; the user's repos and global config are
 # untouched.
 #
-# Runs the disposable repository. The step about to run is written to $3 so a
-# failure is classified without ever printing command output, and git's own
-# exit status from the failing step is returned.
+# Every command runs under an allowlisted environment (env -i), so nothing the
+# caller exported can reach it: GIT_DIR and the other repository pointers,
+# GIT_CONFIG_COUNT/GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_* (which would inject config
+# without a file), and GIT_TRACE* (which would write a trace file). Only PATH,
+# HOME, TMPDIR, GNUPGHOME, the locale, and the explicit global/system config
+# diversion are passed.
+#
+# Nothing is logged: stdout and stderr of every command are discarded. The
+# verdict comes from git's exit status and from GnuPG's status records
+# (`git verify-commit --raw` forwards them), which are read in memory.
+#
+# The step about to run is written to $3 so a failure is classified without ever
+# printing command output. Returns 0 with a GOODSIG record, 2 when the commit was
+# made but no good signature was reported, and any other status when a command
+# failed.
 signing_probe_work() {
-  local repo="$1" fingerprint="$2" step_file="$3"
+  local repo="$1" fingerprint="$2" step_file="$3" gnupg_home="$4"
+  local probe_home="${repo}/home" probe_tmp="${repo}/tmp" status_stream="" verify_rc=0
   local -a git_safe=(git
     -c core.hooksPath=/dev/null
     -c init.templateDir=
@@ -441,68 +454,76 @@ signing_probe_work() {
     -c user.email=dotfiles-migrate@localhost
     -c user.signingkey="${fingerprint}"
     -c gpg.program=gpg)
+  local -a probe_env=(env -i
+    "PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}"
+    "HOME=${probe_home}"
+    "TMPDIR=${probe_tmp}"
+    "GNUPGHOME=${gnupg_home}"
+    LC_ALL=C
+    LANG=C
+    GIT_CONFIG_GLOBAL=/dev/null
+    GIT_CONFIG_SYSTEM=/dev/null)
 
-  printf 'init\n' > "${step_file}" || return 1
-  cd "${repo}" || return 1
-  "${git_safe[@]}" init -q || return $?
+  mkdir -p "${probe_home}" "${probe_tmp}" || return 1
 
-  printf 'marker\n' > "${step_file}" || return 1
-  printf 'dotfiles-migrate signing verification\n' > marker.txt || return 1
+  printf 'init\n' > "${step_file}" || return 3
+  "${probe_env[@]}" "${git_safe[@]}" -C "${repo}" init -q >/dev/null 2>&1 || return $?
 
-  printf 'add\n' > "${step_file}" || return 1
-  "${git_safe[@]}" add marker.txt || return $?
+  printf 'marker\n' > "${step_file}" || return 3
+  printf 'dotfiles-migrate signing verification\n' > "${repo}/marker.txt" || return 1
 
-  printf 'commit\n' > "${step_file}" || return 1
-  "${git_safe[@]}" commit -S -q -m "dotfiles-migrate: verify signing key" || return $?
+  printf 'add\n' > "${step_file}" || return 3
+  "${probe_env[@]}" "${git_safe[@]}" -C "${repo}" add marker.txt >/dev/null 2>&1 || return $?
 
-  printf 'log\n' > "${step_file}" || return 1
-  "${git_safe[@]}" log --show-signature -1 || return $?
+  printf 'commit\n' > "${step_file}" || return 3
+  "${probe_env[@]}" "${git_safe[@]}" -C "${repo}" commit -S -q \
+    -m "dotfiles-migrate: verify signing key" >/dev/null 2>&1 || return $?
 
-  printf 'done\n' > "${step_file}" || return 1
-  return 0
+  printf 'verify\n' > "${step_file}" || return 3
+  # stderr carries the GnuPG status records; stdout is discarded. Capturing the
+  # stream in memory keeps git's own exit status, so "unsigned" (git ran, no
+  # GOODSIG) is distinct from "failed" (a command did not run).
+  status_stream="$("${probe_env[@]}" "${git_safe[@]}" -C "${repo}" \
+    verify-commit --raw HEAD 2>&1 >/dev/null)" || verify_rc=$?
+
+  if (( verify_rc == 0 )) && [[ "${status_stream}" == *"[GNUPG:] GOODSIG "* ]]; then
+    printf 'done\n' > "${step_file}" || return 3
+    return 0
+  fi
+  return 2
 }
 
-# Fills SIGN_RESULT (good|unsigned|failed) and SIGN_DETAIL. The probe log is
-# never printed: it may hold key, path, or host detail.
+# Fills SIGN_RESULT (good|unsigned|failed) and SIGN_DETAIL. No probe output is
+# printed or kept: it may hold key, path, or host detail.
 signing_probe() {
-  local fingerprint="$1" repo log_file step_file rc=0 step=""
+  local fingerprint="$1" repo step_file rc=0 step=""
+  local gnupg_home="${GNUPGHOME:-${HOME}/.gnupg}"
   SIGN_RESULT="failed"
   SIGN_DETAIL=""
   repo="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-verify.XXXXXX")" \
     || die 1 "could not create a temporary directory"
   CLEANUP_PATHS+=("${repo}")
-  log_file="${repo}/verify.log"
   step_file="${repo}/probe.step"
 
-  # The probe must never act on a repository named by the environment: with
-  # GIT_DIR (or a related variable) exported, `git init`, `git add`, and
-  # `git commit` would operate on the caller's real repository and could run its
-  # hooks. They are cleared inside this subshell only, so the caller's
-  # environment is untouched. Global and system Git config are diverted as well,
-  # so a global hook or signing setting cannot redirect the probe.
-  (
-    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
-      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
-    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null LC_ALL=C
-    signing_probe_work "${repo}" "${fingerprint}" "${step_file}"
-  ) >"${log_file}" 2>&1 || rc=$?
+  signing_probe_work "${repo}" "${fingerprint}" "${step_file}" "${gnupg_home}" || rc=$?
 
-  if (( rc != 0 )); then
-    step="$(head -n 1 "${step_file}" 2>/dev/null || true)"
-    SIGN_RESULT=failed
-    SIGN_DETAIL="signing probe failed at ${step:-startup} (git exit ${rc})"
-    return 1
-  fi
+  case "${rc}" in
+    0)
+      SIGN_RESULT=good
+      SIGN_DETAIL="good signature from a disposable repository (GnuPG GOODSIG)"
+      return 0
+      ;;
+    2)
+      SIGN_RESULT=unsigned
+      SIGN_DETAIL="commit made but no GnuPG GOODSIG record was reported"
+      return 0
+      ;;
+  esac
 
-  if grep -q 'Good signature' "${log_file}"; then
-    SIGN_RESULT=good
-    SIGN_DETAIL="good signature from a disposable repository"
-    return 0
-  fi
-
-  SIGN_RESULT=unsigned
-  SIGN_DETAIL="commit made but no good signature was reported"
-  return 0
+  step="$(head -n 1 "${step_file}" 2>/dev/null || true)"
+  SIGN_RESULT=failed
+  SIGN_DETAIL="signing probe failed at ${step:-startup} (git exit ${rc})"
+  return 1
 }
 
 # gpg-restore wrapper: a failed or unsigned probe must stop the restore.
@@ -638,11 +659,14 @@ cmd_gpg_restore() {
   mkdir -p "${gnupg_home}"
   chmod 700 "${gnupg_home}"
 
-  # The import status is captured on a dedicated fd so the signing identity is
-  # the key that was actually imported, not whatever the keyring lists first.
+  # The import status is read from a dedicated fd so the signing identity is the
+  # key that was actually imported, not whatever the keyring lists first. The
+  # file holds GnuPG status records only, is created 0600, parsed, and deleted in
+  # this block: nothing from gpg's own output is kept or printed.
   local import_log import_rc=0 import_flags import_fpr
   import_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-import.XXXXXX")" \
     || die 1 "could not create a temporary file"
+  chmod 600 "${import_log}" || die 1 "could not restrict ${import_log}"
   CLEANUP_PATHS+=("${import_log}")
   IMPORT_SECRET_FPRS=()
 
@@ -650,7 +674,7 @@ cmd_gpg_restore() {
     log "Importing ${file}"
     import_rc=0
     gpg --homedir "${gnupg_home}" --batch --status-fd 3 --import "${file}" \
-      >"${import_log}" 2>&1 3>&1 || import_rc=$?
+      >/dev/null 2>/dev/null 3>"${import_log}" || import_rc=$?
     if (( import_rc != 0 )); then
       die 1 "import failed: ${file} (gpg exit ${import_rc})"
     fi
@@ -662,7 +686,7 @@ cmd_gpg_restore() {
       [[ -n "${import_fpr}" ]] || continue
       import_secret_fpr_add "${import_fpr}"
     done < <(awk '$1 == "[GNUPG:]" && $2 == "IMPORT_OK" { print $3 "\t" $4 }' "${import_log}")
-    : > "${import_log}"
+    rm -f -- "${import_log}" || die 1 "could not remove ${import_log}"
   done
 
   harden_keyring "${gnupg_home}"
@@ -727,7 +751,6 @@ GH_RC=0
 SYS_OUT=""
 SYS_RC=0
 HTTP_CODE=""
-HTTP_ERR=""
 HTTP_RC=0
 
 # Append one row to the verification table. A row is "name|status|detail"; '|'
@@ -762,19 +785,17 @@ print_verify_table() {
     "${VERIFY_OK}" "${VERIFY_WARN}" "${VERIFY_FAIL}" "${VERIFY_SKIP}"
 }
 
-# Classify gh/curl failure text. These two failure families must never be
-# confused: a rejected credential needs a reauthentication, an unreachable
-# network needs new connectivity. Only the classification is ever printed; the
-# captured text itself is never shown.
-classify_remote_error() {
+# Classify an API probe result by the evidence it carries, never by advisory
+# text. `rejected` means a server response with HTTP 401 came back.
+# `offline` means the request itself failed before a server answered. Anything
+# else, including a local refusal such as "Bad credentials" with no HTTP status,
+# is `unknown`: only a response proves rejection.
+classify_api_evidence() {
   local text
   text="$(to_lower "$1")"
   case "${text}" in
-    *"http 401"* | *"bad credentials"* | *"is invalid"* | *"invalid token"* | *"requires authentication"*)
-      printf 'invalid\n'
-      ;;
-    *"not logged in"* | *"no oauth token"* | *"gh auth login"* | *"authenticate with"*)
-      printf 'missing\n'
+    *"http 401"* | *"http/1.0 401"* | *"http/1.1 401"* | *"http/2 401"* | *"http/2.0 401"* | *"401 unauthorized"* | *"401 bad credentials"*)
+      printf 'rejected\n'
       ;;
     *"dial tcp"* | *"no such host"* | *"i/o timeout"* | *"timed out"* | *"timeout"* | *"connection refused"* | *"network is unreachable"* | *"tls handshake"* | *"proxyconnect"* | *"resolve host"* | *"name resolution"*)
       printf 'offline\n'
@@ -788,6 +809,15 @@ gh_run() {
   # Pinned to github.com, so a credential stored for another host cannot answer
   # for this one.
   GH_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" env GH_HOST=github.com gh "$@" 2>&1)" || GH_RC=$?
+}
+
+# Token presence is a local fact: the exit status of `gh auth token` answers it,
+# and its output (the token itself) is discarded rather than captured or shown.
+gh_token_present() {
+  local rc=0
+  run_timeout "${GH_PROBE_TIMEOUT}" env GH_HOST=github.com \
+    gh auth token -h github.com >/dev/null 2>&1 || rc=$?
+  (( rc == 0 ))
 }
 
 sys_run() {
@@ -840,7 +870,8 @@ scan_staged_credentials() {
 }
 
 check_gh_credentials() {
-  local staging_dir="$1" hosts mode reachability="" credential=""
+  local staging_dir="$1" hosts mode reachability="" credential="" token_state=unknown api_evidence=""
+  local api_rc=0
 
   hosts="$(gh_hosts_file)"
 
@@ -874,26 +905,46 @@ check_gh_credentials() {
     return
   fi
 
-  # Reachability is decided before any stored-credential text is consulted. An
-  # offline probe means the credential state is unknown, never invalid.
+  # Which credential is meant: environment token or the saved hosts.yml. The
+  # value itself is never printed.
+  if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
+    record_check "gh credential source" OK "GH_TOKEN environment variable"
+  else
+    record_check "gh credential source" OK "saved hosts.yml credential"
+  fi
+
+  # Token presence is decided by an exit status, so an absent token is known
+  # even when the network is down.
+  if gh_token_present; then
+    token_state=present
+  else
+    token_state=absent
+  fi
+
+  # Reachability and credential validity come from one API call, classified by
+  # what the response proves: a returned HTTP 401 is a rejection, a failed
+  # request is offline, and anything else (including local credential text) is
+  # unknown. An offline probe never invalidates a credential.
   if timeout_available; then
     gh_run api rate_limit
-    if [[ "${GH_RC}" -eq 0 ]]; then
+    api_rc="${GH_RC}"
+    if (( api_rc == 0 )); then
       reachability=ok
       record_check "gh api reachability" OK "api.github.com reachable"
     else
-      case "$(classify_remote_error "${GH_OUT}")" in
+      api_evidence="$(classify_api_evidence "${GH_OUT}")"
+      case "${api_evidence}" in
         offline)
           reachability=offline
           record_check "gh api reachability" WARN "api.github.com unreachable (network, DNS, or timeout)"
           ;;
-        invalid | missing)
+        rejected)
           reachability=ok
           record_check "gh api reachability" OK "api.github.com reachable; the request was rejected (HTTP 401)"
           ;;
         *)
           reachability=unknown
-          record_check "gh api reachability" WARN "probe failed (exit ${GH_RC}); network state unknown"
+          record_check "gh api reachability" WARN "probe failed (exit ${api_rc}); network state unknown"
           ;;
       esac
     fi
@@ -903,48 +954,25 @@ check_gh_credentials() {
     record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --credentials"
   fi
 
-  # Which credential is meant: environment token or the saved hosts.yml. The
-  # value itself is never printed.
-  if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
-    record_check "gh credential source" OK "GH_TOKEN environment variable"
-  else
-    record_check "gh credential source" OK "saved hosts.yml credential"
-  fi
-
-  if [[ "${reachability}" == offline ]]; then
+  if [[ "${token_state}" == absent ]]; then
+    record_check "gh credential" FAIL "no credential stored for github.com (gh auth token found none)"
+    record_next "gh auth login -h github.com"
+  elif [[ "${reachability}" == offline ]]; then
     record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
     record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
   elif [[ "${reachability}" == unknown ]]; then
-    record_check "gh credential" WARN "credential state unknown: the network probe did not succeed"
+    record_check "gh credential" WARN "credential state unknown: probe failed (exit ${api_rc}); network state unknown"
     record_next "re-run once a probe can reach api.github.com: dotfiles-migrate verify --credentials"
+  elif (( api_rc == 0 )); then
+    record_check "gh credential" OK "authenticated for github.com (api.github.com accepted the credential)"
+  elif [[ "${api_evidence}" == rejected ]]; then
+    credential=invalid
+    record_check "gh credential" FAIL "saved token rejected by GitHub (HTTP 401 from api.github.com)"
+    VERIFY_HARD=1
+    record_next "gh auth login -h github.com    # needs a browser-capable session; no token is echoed"
   else
-    gh_run auth status -h github.com
-    if [[ "${GH_RC}" -eq 0 ]]; then
-      record_check "gh credential" OK "authenticated for github.com"
-    else
-      case "$(classify_remote_error "${GH_OUT}")" in
-        invalid)
-          # A definitive rejection needs a reachable network. Without one the
-          # text may be stale, so it is not a hard failure.
-          credential=invalid
-          record_check "gh credential" FAIL "saved token rejected by GitHub (HTTP 401 or invalid token)"
-          VERIFY_HARD=1
-          record_next "gh auth login -h github.com    # needs a browser-capable session; no token is echoed"
-          record_next "gh auth status"
-          ;;
-        missing)
-          record_check "gh credential" FAIL "no credential stored for github.com"
-          record_next "gh auth login -h github.com"
-          ;;
-        offline)
-          record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
-          record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
-          ;;
-        *)
-          record_check "gh credential" WARN "credential probe failed (exit ${GH_RC})"
-          ;;
-      esac
-    fi
+    record_check "gh credential" WARN "credential state unknown: the request failed locally (exit ${api_rc}) without an HTTP response"
+    record_next "check the gh installation and its credential store, then re-run: dotfiles-migrate verify --credentials"
   fi
 
   if [[ "${reachability}" == offline && -z "${credential}" ]]; then
@@ -1034,22 +1062,19 @@ check_git_signing() {
 }
 
 http_probe() {
-  local url="$1" err
+  local url="$1"
   HTTP_RC=0
   HTTP_CODE=""
-  HTTP_ERR=""
   if ! timeout_available; then
     HTTP_RC=127
     return 0
   fi
-  err="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-http.XXXXXX")" \
-    || die 1 "could not create a temporary file"
-  CLEANUP_PATHS+=("${err}")
   # --disable first: a ~/.curlrc must not add headers, tracing, or output files.
-  # The captured error text is used for classification only and is never shown.
+  # curl's diagnostics are discarded, never captured: they can name paths and
+  # endpoints, and the exit status already classifies the failure. Nothing about
+  # this probe is written to a file.
   HTTP_CODE="$(curl --disable -fsS --max-time "${HTTP_TIMEOUT}" \
-    --output /dev/null --write-out '%{http_code}' "${url}" 2>"${err}")" || HTTP_RC=$?
-  HTTP_ERR="$(<"${err}")" || HTTP_ERR=""
+    --output /dev/null --write-out '%{http_code}' "${url}" 2>/dev/null)" || HTTP_RC=$?
 }
 
 # True when a host config mentions an agentmemory MCP server. Grep is enough:
@@ -1075,9 +1100,10 @@ MCP_RESULT=""
 MCP_DETAIL=""
 
 # Classify the JSON-RPC response line carrying request id $2: ok when it has a
-# result and no error field, error when it carries an error object, missing when
-# no response line has that id. The two responses are judged separately, so an
-# initialize result can never stand in for the recall call.
+# result that is not an error result, error when it carries an error object or a
+# result with isError true, missing when no response line has that id. The two
+# responses are judged separately, so an initialize result can never stand in
+# for the recall call.
 mcp_response_state() {
   local out="$1" id="$2" line
   line="$(printf '%s\n' "${out}" | awk -v want="${id}" '
@@ -1090,9 +1116,11 @@ mcp_response_state() {
     }')"
   if [[ -z "${line}" ]]; then
     printf 'missing\n'
-  elif printf '%s' "${line}" | grep -q '"error"'; then
+  elif printf '%s' "${line}" | grep -Eq '"error"[[:space:]]*:'; then
     printf 'error\n'
-  elif printf '%s' "${line}" | grep -q '"result"'; then
+  elif printf '%s' "${line}" | grep -Eq '"isError"[[:space:]]*:[[:space:]]*true'; then
+    printf 'error_result\n'
+  elif printf '%s' "${line}" | grep -Eq '"result"[[:space:]]*:'; then
     printf 'ok\n'
   else
     printf 'malformed\n'
@@ -1100,8 +1128,9 @@ mcp_response_state() {
 }
 
 # Send the minimal MCP handshake plus one harmless recall call over stdio and
-# require a JSON-RPC result for each request. No user data is included in the
-# query, and no captured server output is ever printed.
+# require a JSON-RPC result for each request. Only stdout is read: a server that
+# writes its response to stderr has not answered on the protocol stream. No user
+# data is included in the query, and no captured server output is ever printed.
 mcp_recall_probe() {
   local cmd="$1" out="" rc=0 init_state recall_state
   local -a argv=()
@@ -1117,7 +1146,7 @@ mcp_recall_probe() {
       printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"dotfiles-migrate","version":"1"}}}'
       printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
       printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recall","arguments":{"query":"dotfiles-migrate health probe"}}}'
-    } | run_timeout 20 "${argv[@]}" 2>&1
+    } | run_timeout 20 "${argv[@]}" 2>/dev/null
   )" || rc=$?
 
   init_state="$(mcp_response_state "${out}" 1)"
@@ -1125,6 +1154,10 @@ mcp_recall_probe() {
     ok) ;;
     error)
       MCP_DETAIL="initialize returned a JSON-RPC error"
+      return 0
+      ;;
+    error_result)
+      MCP_DETAIL="initialize returned a result with isError true"
       return 0
       ;;
     *)
@@ -1145,6 +1178,9 @@ mcp_recall_probe() {
       ;;
     error)
       MCP_DETAIL="recall returned a JSON-RPC error"
+      ;;
+    error_result)
+      MCP_DETAIL="recall returned a result with isError true"
       ;;
     *)
       if [[ "${rc}" -eq 124 ]]; then
@@ -1208,10 +1244,15 @@ check_agentmemory() {
     elif [[ "${active_rc}" -eq 0 && "${active_out}" == "active" ]]; then
       service_state=active
       # Active and enabled are separate facts: an active unit that is disabled
-      # works now but will not start at boot, which is not OK.
+      # works now but will not start at boot, which is not OK. `enabled-runtime`
+      # is runtime-only: the symlink lives in /run and is gone after a reboot.
       case "${enabled_out}" in
-        enabled | enabled-runtime)
-          record_check "agentmemory service" OK "active (${enabled_out})"
+        enabled)
+          record_check "agentmemory service" OK "active (enabled)"
+          ;;
+        enabled-runtime)
+          record_check "agentmemory service" WARN "active but enabled-runtime only; it will not start at boot"
+          record_next "systemctl --user enable ${AM_UNIT}"
           ;;
         *)
           record_check "agentmemory service" WARN "active but not enabled (state: ${enabled_out}); it will not start at boot"
@@ -1251,13 +1292,13 @@ check_agentmemory() {
           record_next "journalctl --user -u ${AM_UNIT} -n 40    # the endpoint answered, the service is unhealthy"
           ;;
       esac
-    elif [[ "${HTTP_ERR}" == *"onnection refused"* ]]; then
+    elif [[ "${HTTP_RC}" -eq 7 ]]; then
       record_check "agentmemory endpoint" FAIL "connection refused: nothing is listening on localhost:3111"
       record_next "systemctl --user restart ${AM_UNIT}"
-    elif [[ "${HTTP_RC}" -eq 28 || "${HTTP_ERR}" == *"imed out"* ]]; then
+    elif [[ "${HTTP_RC}" -eq 28 ]]; then
       record_check "agentmemory endpoint" FAIL "timeout: localhost:3111 does not answer (port mismatch or firewall)"
       record_next "ss -ltnp    # confirm which port the service actually listens on"
-    elif [[ "${HTTP_ERR}" == *"resolve"* || "${HTTP_ERR}" == *"resolve host"* ]]; then
+    elif [[ "${HTTP_RC}" -eq 6 ]]; then
       record_check "agentmemory endpoint" FAIL "host resolution failed (curl exit ${HTTP_RC})"
       record_next "check the hostname and port, then re-run: dotfiles-migrate verify --agentmemory"
     else

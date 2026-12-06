@@ -179,7 +179,24 @@ write_stubs() {
   cat >"${bin}/gh" <<'STUB'
 #!/usr/bin/env bash
 printf 'gh %s\n' "$*" >>"${FAKE_ARG_LOG:-/dev/null}"
-case "${FAKE_GH_SCENARIO:-healthy}" in
+scenario="${FAKE_GH_SCENARIO:-healthy}"
+# Token presence is a separate question from validity: the token value is
+# printed here so a caller that captures or prints it fails the leak check.
+case "$*" in
+  *"auth token"*)
+    case "${scenario}" in
+      no-token)
+        printf 'no oauth token found for github.com\n' >&2
+        exit 1
+        ;;
+      *)
+        printf 'ghp_FAKEtokenNOTreal123456789\n'
+        exit 0
+        ;;
+    esac
+    ;;
+esac
+case "${scenario}" in
   healthy)
     case "$*" in
       *rate_limit*) printf '{"resources":{}}\n'; exit 0 ;;
@@ -191,6 +208,23 @@ case "${FAKE_GH_SCENARIO:-healthy}" in
     case "$*" in
       *rate_limit*) printf 'gh: Bad credentials (HTTP 401)\n' >&2; exit 1 ;;
       *"auth status"*) printf '  X The token in /home/tester/.config/gh/hosts.yml is invalid.\n' >&2; exit 1 ;;
+    esac
+    exit 1
+    ;;
+  local-reject)
+    # A refusal with no HTTP status: the server was never reached, so this is
+    # not proof that the token was rejected.
+    case "$*" in
+      *rate_limit*) printf 'gh: Bad credentials\n' >&2; exit 1 ;;
+      *"auth status"*) printf '  X The token is invalid.\n' >&2; exit 1 ;;
+    esac
+    exit 1
+    ;;
+  stale-status)
+    # api answers, but old text in the credential store still says invalid.
+    case "$*" in
+      *rate_limit*) printf '{"resources":{}}\n'; exit 0 ;;
+      *"auth status"*) printf '  X The token in hosts.yml is invalid.\n' >&2; exit 1 ;;
     esac
     exit 1
     ;;
@@ -240,6 +274,12 @@ case "${FAKE_AM_SERVICE:-active}" in
     case "$*" in
       *is-active*) printf 'active\n'; exit 0 ;;
       *is-enabled*) printf 'disabled\n'; exit 1 ;;
+    esac
+    ;;
+  active-runtime)
+    case "$*" in
+      *is-active*) printf 'active\n'; exit 0 ;;
+      *is-enabled*) printf 'enabled-runtime\n'; exit 0 ;;
     esac
     ;;
   missing)
@@ -292,6 +332,19 @@ case "${FAKE_MCP_SCENARIO:-healthy}" in
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"stub","version":"1"}}}'
     exit 124
     ;;
+  iserror)
+    # A protocol-level success whose tool result is an error: isError true must
+    # not read as a working recall.
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"stub","version":"1"}}}'
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"recall unavailable"}]}}'
+    exit 0
+    ;;
+  stderr-only)
+    # Both responses on stderr only: the protocol stream (stdout) never answers.
+    printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"stub","version":"1"}}}' >&2
+    printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"content":[{"type":"text","text":"probe ok"}]}}' >&2
+    exit 0
+    ;;
   secret)
     printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"stub","version":"1"}}}'
     printf '%s\n' '{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"FAKE_SECRETCANARY_TOKEN_9f3"}}'
@@ -302,6 +355,38 @@ exit 1
 STUB
 
   chmod +x "${bin}/gh" "${bin}/systemctl" "${bin}/curl" "${bin}/agentmemory-mcp"
+}
+
+# Wrappers that write a canary to stderr before delegating, so a case can prove
+# that probe diagnostics reach neither the output nor a leftover temp file. Each
+# wrapper also records where its stderr pointed (a regular file would mean the
+# diagnostic was captured on disk). The wrapped probes still succeed, so the
+# canary is produced on the normal path.
+write_canary_stubs() {
+  local bin="$1" log="$2" real_gpg real_git
+  mkdir -p "${bin}"
+  real_gpg="$(command -v gpg)"
+  real_git="$(command -v git)"
+  cat >"${bin}/gpg" <<STUB
+#!/usr/bin/env bash
+printf 'gpg stderr=%s\n' "\$(readlink /proc/\$\$/fd/2 2>/dev/null || printf unknown)" >>"${log}"
+printf 'gpg: FAKE_SECRETCANARY_TOKEN_9f3 in stderr\n' >&2
+exec "${real_gpg}" "\$@"
+STUB
+  cat >"${bin}/git" <<STUB
+#!/usr/bin/env bash
+printf 'git stderr=%s\n' "\$(readlink /proc/\$\$/fd/2 2>/dev/null || printf unknown)" >>"${log}"
+printf 'git: FAKE_SECRETCANARY_TOKEN_9f3 in stderr\n' >&2
+exec "${real_git}" "\$@"
+STUB
+  cat >"${bin}/curl" <<STUB
+#!/usr/bin/env bash
+printf 'curl stderr=%s\n' "\$(readlink /proc/\$\$/fd/2 2>/dev/null || printf unknown)" >>"${log}"
+printf 'curl: FAKE_SECRETCANARY_TOKEN_9f3 in stderr\n' >&2
+printf '200'
+exit 0
+STUB
+  chmod +x "${bin}/gpg" "${bin}/git" "${bin}/curl"
 }
 
 # Verify fixture HOME: Git identity, a signing key that works, and an
@@ -523,6 +608,61 @@ HOOK
   finish_case "${name}"
 }
 
+case_signing_probe_hostile_env() {
+  local name="verify isolates the signing probe from hostile GIT_CONFIG_* and GIT_TRACE in the caller's environment"
+  need_gpg "${name}" || return
+  if ! command -v git >/dev/null 2>&1; then
+    skip "${name} (git not available)"
+    return
+  fi
+  local base="${WORK}/sign-hostile"
+  local home="${base}/home" sentinel="${base}/sentinel" trace="${base}/git-trace.log"
+  local out rc head_before head_after cfg_before cfg_after
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${sentinel}"
+  if ! git -C "${sentinel}" init -q >/dev/null 2>&1 \
+    || ! git -C "${sentinel}" -c user.name="Dotfiles Test" \
+      -c user.email="test@example.invalid" commit -q --allow-empty -m sentinel >/dev/null 2>&1; then
+    fail "${name} (could not build the sentinel repository)"
+    return
+  fi
+  mkdir -p "${sentinel}/.git/hooks"
+  cat >"${sentinel}/.git/hooks/pre-commit" <<HOOK
+#!/usr/bin/env bash
+printf 'ran\n' > "${sentinel}/hook-marker"
+HOOK
+  chmod +x "${sentinel}/.git/hooks/pre-commit"
+  head_before="$(git -C "${sentinel}" rev-parse HEAD)"
+  cfg_before="$(git -C "${sentinel}" config --local --list | LC_ALL=C sort)"
+
+  # Would-be injections: a repository pointer, a hook path that would run the
+  # sentinel's hook, a signing setting that would make the probe commit unsigned,
+  # and a trace file that git would create if the variable survived. gpg-restore
+  # only runs git through the signing probe, so this isolates that probe.
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" \
+    GIT_DIR="${sentinel}/.git" GIT_WORK_TREE="${sentinel}" \
+    GIT_CONFIG_COUNT=2 \
+    GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0="${sentinel}/.git/hooks" \
+    GIT_CONFIG_KEY_1=commit.gpgsign GIT_CONFIG_VALUE_1=false \
+    GIT_TRACE="${trace}" \
+    "${SCRIPT}" gpg-restore "${BASE}/backup" --apply --gnupg-home "${base}/gnupg" 2>&1)"
+  rc=$?
+  head_after="$(git -C "${sentinel}" rev-parse HEAD)"
+  cfg_after="$(git -C "${sentinel}" config --local --list | LC_ALL=C sort)"
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "Signing verification: good signature" "the injected commit.gpgsign=false did not reach the probe"
+  expect_eq "${head_after}" "${head_before}" "sentinel HEAD is unchanged"
+  expect_eq "${cfg_after}" "${cfg_before}" "sentinel config is unchanged"
+  if [[ -e "${sentinel}/hook-marker" ]]; then
+    CASE_ERR+="; an injected core.hooksPath ran the sentinel repository's hook"
+  fi
+  if [[ -e "${trace}" ]]; then
+    CASE_ERR+="; an inherited GIT_TRACE created a trace file"
+  fi
+  finish_case "${name}"
+}
+
 case_existing_keyring() {
   local name="gpg-restore refuses a non-empty keyring without --force and accepts --force"
   need_gpg "${name}" || return
@@ -710,6 +850,9 @@ case_credentials_offline() {
   if [[ "${out}" == *"rejected by GitHub"* ]]; then
     CASE_ERR+="; a network failure was reported as an invalid credential"
   fi
+  if [[ "${out}" == *"gh auth login"* ]]; then
+    CASE_ERR+="; an unreachable network with a stored token produced a reauth instruction"
+  fi
   finish_case "${name}"
 }
 
@@ -735,6 +878,70 @@ case_credentials_offline_stale() {
   finish_case "${name}"
 }
 
+case_credentials_token_absent() {
+  local name="verify --credentials reports a missing token as exit 3 with a reauth step, even without a server response"
+  need_gpg "${name}" || return
+  local home="${WORK}/cred-notoken/home" out rc
+  new_verify_home "${home}" >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=no-token \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "no credential stored for github.com" "names the missing token"
+  expect_contains "${out}" "gh auth login -h github.com" "gives the reauth command"
+  if [[ "${out}" == *"rejected by GitHub"* ]]; then
+    CASE_ERR+="; a missing token was reported as a rejected one"
+  fi
+  if [[ "${out}" == *ghp_* ]]; then
+    CASE_ERR+="; a token value reached the output"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_local_reject() {
+  local name="verify --credentials does not treat a local refusal without an HTTP response as a rejected token"
+  need_gpg "${name}" || return
+  local home="${WORK}/cred-local/home" out rc
+  new_verify_home "${home}" >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=local-reject \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "network state unknown" "classifies the local refusal as unknown"
+  expect_contains "${out}" "| WARN" "reports WARN rather than FAIL"
+  if [[ "${out}" == *"rejected by GitHub"* || "${out}" == *"gh auth login"* ]]; then
+    CASE_ERR+="; a local refusal was reported as a server rejection with a reauth step"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_stale_status_api_wins() {
+  local name="verify --credentials accepts the api probe over stale invalid-token text in the credential store"
+  need_gpg "${name}" || return
+  local home="${WORK}/cred-stale/home" args="${WORK}/cred-stale/args.log" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${WORK}/cred-stale"
+  : >"${args}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_ARG_LOG="${args}" FAKE_GH_SCENARIO=stale-status \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "authenticated for github.com" "the reachable api probe decides"
+  if [[ "${out}" == *"gh auth login"* || "${out}" == *"| FAIL"* ]]; then
+    CASE_ERR+="; stale local text produced a reauth instruction or a failure"
+  fi
+  finish_case "${name}"
+}
+
 case_credentials_probes_pinned() {
   local name="verify --credentials pins both probes to github.com and names the credential source"
   need_gpg "${name}" || return
@@ -750,7 +957,7 @@ case_credentials_probes_pinned() {
 
   expect_eq "${rc}" 0 "exit status"
   expect_contains "$(<"${args}")" "api rate_limit" "reachability probe runs"
-  expect_contains "$(<"${args}")" "auth status -h github.com" "credential probe is pinned to github.com"
+  expect_contains "$(<"${args}")" "auth token -h github.com" "token-presence probe is pinned to github.com"
   expect_contains "${out}" "gh credential source" "prints the credential source row"
   if [[ "${out}" != *"GH_TOKEN environment variable"* && "${out}" != *"saved hosts.yml credential"* ]]; then
     CASE_ERR+="; did not name the credential source"
@@ -790,6 +997,64 @@ case_no_secret_diagnostics() {
   fi
   expect_contains "${cred_out}" "probe failed" "credential failure is classified"
   expect_contains "${am_out}" "recall returned a JSON-RPC error" "MCP failure is classified"
+  finish_case "${name}"
+}
+
+case_no_secret_diagnostics_on_disk() {
+  local name="gpg, git, and curl probe diagnostics reach neither the output nor a temp file"
+  need_gpg "${name}" || return
+  if ! command -v git >/dev/null 2>&1; then
+    skip "${name} (git not available)"
+    return
+  fi
+  local base="${WORK}/secret-disk"
+  local home="${base}/home" am="${base}/am" tmp="${base}/tmp" bin="${base}/bin"
+  local out rc am_out am_rc line invocations="${base}/invocations"
+  mkdir -p "${base}" "${tmp}"
+  : >"${invocations}"
+  write_canary_stubs "${bin}" "${invocations}"
+  new_verify_home "${home}" >/dev/null
+  new_agentmemory_home "${am}" with-mcp >/dev/null
+
+  # The wrapped gpg and git print a canary on stderr during a successful
+  # gpg-restore (import plus signing probe); the wrapped curl does the same
+  # during a successful endpoint probe.
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${base}/gen" \
+    PATH="${bin}:${VERIFY_BIN}:${PATH}" TMPDIR="${tmp}" FAKE_ARG_LOG="${invocations}" \
+    "${SCRIPT}" gpg-restore "${BASE}/backup" --apply --gnupg-home "${base}/gnupg" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "gpg-restore exit status"
+  expect_contains "${out}" "Signing verification: good signature" "the wrapped probes still verified signing"
+
+  am_out="$(HOME="${am}" XDG_CONFIG_HOME="${am}/.config" PATH="${bin}:${VERIFY_BIN}:${PATH}" \
+    TMPDIR="${tmp}" FAKE_ARG_LOG="${invocations}" FAKE_AM_SERVICE=active FAKE_AM_HTTP=200 \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  am_rc=$?
+  expect_eq "${am_rc}" 0 "agentmemory verification exit status"
+
+  if [[ "${out}" == *FAKE_SECRETCANARY* || "${am_out}" == *FAKE_SECRETCANARY* ]]; then
+    CASE_ERR+="; probe diagnostics reached stdout or stderr"
+  fi
+  if grep -r -q 'FAKE_SECRETCANARY' "${tmp}" 2>/dev/null; then
+    CASE_ERR+="; a temp file kept probe diagnostics"
+  fi
+  if [[ -n "$(find "${tmp}" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+    CASE_ERR+="; a temporary file was left behind in TMPDIR"
+  fi
+
+  # Every captured probe diagnostic must have gone to /dev/null or to an
+  # in-memory pipe. A regular-file target means the diagnostic was written to
+  # disk, even if a trap later removed it.
+  if [[ ! -s "${invocations}" ]]; then
+    CASE_ERR+="; the wrapped probes were never invoked"
+  fi
+  while IFS= read -r line; do
+    [[ "${line}" == *"stderr="* ]] || continue
+    case "${line}" in
+      *"stderr=/dev/null" | *"stderr=pipe:"* | *"stderr=unknown") ;;
+      *) CASE_ERR+="; a probe captured diagnostics on disk: ${line}" ;;
+    esac
+  done <"${invocations}"
   finish_case "${name}"
 }
 
@@ -1047,6 +1312,26 @@ case_agentmemory_active_disabled() {
   finish_case "${name}"
 }
 
+case_agentmemory_enabled_runtime() {
+  local name="verify --agentmemory reports enabled-runtime as WARN (exit 3), not boot-persistent"
+  local home="${WORK}/am-runtime/home" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_AM_SERVICE=active-runtime FAKE_AM_HTTP=200 \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "enabled-runtime only" "names the runtime-only state"
+  expect_contains "${out}" "will not start at boot" "explains the consequence"
+  expect_contains "${out}" "systemctl --user enable" "gives the enable command"
+  if [[ "${out}" == *"active (enabled)"* ]]; then
+    CASE_ERR+="; a runtime-only unit was reported as enabled"
+  fi
+  finish_case "${name}"
+}
+
 case_agentmemory_inactive() {
   local name="verify --agentmemory treats an installed but inactive service as unreachable (exit 2)"
   local home="${WORK}/am-inactive/home" out rc
@@ -1155,6 +1440,44 @@ case_agentmemory_mcp_timeout() {
   expect_contains "${out}" "recall timed out" "classifies the timeout"
   if printf '%s\n' "${out}" | grep -Eq 'agentmemory mcp *\| *OK'; then
     CASE_ERR+="; a timed-out recall was reported as OK"
+  fi
+  finish_case "${name}"
+}
+
+case_agentmemory_mcp_iserror() {
+  local name="verify --agentmemory treats a recall result with isError true as a failure"
+  local home="${WORK}/am-mcp-iserror/home" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_AM_SERVICE=active FAKE_AM_HTTP=200 FAKE_MCP_SCENARIO=iserror \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "isError true" "names the error result"
+  expect_contains "${out}" "| FAIL" "reports the MCP row as FAIL"
+  if [[ "${out}" == *"recall returned a response"* ]]; then
+    CASE_ERR+="; an isError result was reported as a working recall"
+  fi
+  finish_case "${name}"
+}
+
+case_agentmemory_mcp_stderr_only() {
+  local name="verify --agentmemory does not read a response that arrives on stderr only"
+  local home="${WORK}/am-mcp-stderr/home" out rc
+  new_agentmemory_home "${home}" with-mcp >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" PATH="${VERIFY_BIN}:${PATH}" \
+    FAKE_AM_SERVICE=active FAKE_AM_HTTP=200 FAKE_MCP_SCENARIO=stderr-only \
+    "${SCRIPT}" verify --agentmemory 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "no initialize response" "writes on stderr are not the protocol stream"
+  expect_contains "${out}" "| FAIL" "reports the MCP row as FAIL"
+  if [[ "${out}" == *"recall returned a response"* ]]; then
+    CASE_ERR+="; a stderr response was accepted as a protocol response"
   fi
   finish_case "${name}"
 }
@@ -2220,11 +2543,16 @@ make_no_timeout_path "${NOTIMEOUT_BIN}"
 
 case_credentials_healthy
 case_signing_probe_isolated
+case_signing_probe_hostile_env
 case_credentials_invalid
 case_credentials_offline
 case_credentials_offline_stale
+case_credentials_token_absent
+case_credentials_local_reject
+case_credentials_stale_status_api_wins
 case_credentials_probes_pinned
 case_no_secret_diagnostics
+case_no_secret_diagnostics_on_disk
 case_network_probe_skipped_without_timeout
 case_credentials_gh_absent
 case_credentials_hosts_perms
@@ -2237,11 +2565,14 @@ case_verify_no_keyring_created
 case_verify_empty_keyring_untouched
 case_agentmemory_active
 case_agentmemory_active_disabled
+case_agentmemory_enabled_runtime
 case_agentmemory_inactive
 case_agentmemory_refused
 case_agentmemory_auth_required
 case_agentmemory_no_mcp
 case_agentmemory_mcp_error
+case_agentmemory_mcp_iserror
+case_agentmemory_mcp_stderr_only
 case_agentmemory_mcp_timeout
 
 STAGE="${WORK}/stage-fixtures"
