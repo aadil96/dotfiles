@@ -45,15 +45,33 @@ require_cmd() {
   done
 }
 
-# Run a command under a wall-clock bound when coreutils `timeout` exists.
+# Wall-clock bound for probes. `timeout` is not on every host (macOS without
+# coreutils). A local command may run directly without it, but a network probe
+# must never run unbounded, so those callers report SKIP instead.
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_BIN="$(command -v timeout)"
+fi
+
+timeout_available() {
+  [[ -n "${TIMEOUT_BIN}" ]]
+}
+
+# Run a local command under the bound when one exists, otherwise directly.
 run_timeout() {
   local seconds="$1"
   shift
-  if command -v timeout >/dev/null 2>&1; then
-    timeout "${seconds}" "$@"
+  if [[ -n "${TIMEOUT_BIN}" ]]; then
+    "${TIMEOUT_BIN}" "${seconds}" "$@"
   else
     "$@"
   fi
+}
+
+# Portable lowercase. bash 3.2 (macOS /bin/bash) has no case-modification
+# parameter expansion, so tr does the work.
+to_lower() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
 }
 
 # Strip anything that looks like a credential from text that is about to be
@@ -368,35 +386,72 @@ harden_keyring() {
 }
 
 # Prove that a key can make a normal signed commit. Uses a scratch repository
-# and local config only; the user's repos and global config are untouched.
-# Fills SIGN_RESULT (good|unsigned|failed), SIGN_DETAIL, and SIGN_LOG.
+# and command-local config only; the user's repos and global config are
+# untouched.
+#
+# Runs the disposable repository. The step about to run is written to $3 so a
+# failure is classified without ever printing command output, and git's own
+# exit status from the failing step is returned.
+signing_probe_work() {
+  local repo="$1" fingerprint="$2" step_file="$3"
+  local -a git_safe=(git
+    -c core.hooksPath=/dev/null
+    -c init.templateDir=
+    -c commit.gpgsign=true
+    -c user.name=dotfiles-migrate
+    -c user.email=dotfiles-migrate@localhost
+    -c user.signingkey="${fingerprint}"
+    -c gpg.program=gpg)
+
+  printf 'init\n' > "${step_file}" || return 1
+  cd "${repo}" || return 1
+  "${git_safe[@]}" init -q || return $?
+
+  printf 'marker\n' > "${step_file}" || return 1
+  printf 'dotfiles-migrate signing verification\n' > marker.txt || return 1
+
+  printf 'add\n' > "${step_file}" || return 1
+  "${git_safe[@]}" add marker.txt || return $?
+
+  printf 'commit\n' > "${step_file}" || return 1
+  "${git_safe[@]}" commit -S -q -m "dotfiles-migrate: verify signing key" || return $?
+
+  printf 'log\n' > "${step_file}" || return 1
+  "${git_safe[@]}" log --show-signature -1 || return $?
+
+  printf 'done\n' > "${step_file}" || return 1
+  return 0
+}
+
+# Fills SIGN_RESULT (good|unsigned|failed) and SIGN_DETAIL. The probe log is
+# never printed: it may hold key, path, or host detail.
 signing_probe() {
-  local fingerprint="$1" repo log_file
+  local fingerprint="$1" repo log_file step_file rc=0 step=""
   SIGN_RESULT="failed"
   SIGN_DETAIL=""
-  SIGN_LOG=""
   repo="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-verify.XXXXXX")" \
     || die 1 "could not create a temporary directory"
   CLEANUP_PATHS+=("${repo}")
   log_file="${repo}/verify.log"
-  SIGN_LOG="${log_file}"
+  step_file="${repo}/probe.step"
 
-  if ! (
-    set -e
-    export LC_ALL=C
-    cd "${repo}" || exit 1
-    git init -q
-    git config user.name "dotfiles-migrate"
-    git config user.email "dotfiles-migrate@localhost"
-    git config user.signingkey "${fingerprint}"
-    git config gpg.program gpg
-    printf 'dotfiles-migrate signing verification\n' > marker.txt
-    git add marker.txt
-    git commit -S -q -m "dotfiles-migrate: verify signing key"
-    git log --show-signature -1
-  ) >"${log_file}" 2>&1; then
+  # The probe must never act on a repository named by the environment: with
+  # GIT_DIR (or a related variable) exported, `git init`, `git add`, and
+  # `git commit` would operate on the caller's real repository and could run its
+  # hooks. They are cleared inside this subshell only, so the caller's
+  # environment is untouched. Global and system Git config are diverted as well,
+  # so a global hook or signing setting cannot redirect the probe.
+  (
+    unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+      GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null LC_ALL=C
+    signing_probe_work "${repo}" "${fingerprint}" "${step_file}"
+  ) >"${log_file}" 2>&1 || rc=$?
+
+  if (( rc != 0 )); then
+    step="$(head -n 1 "${step_file}" 2>/dev/null || true)"
     SIGN_RESULT=failed
-    SIGN_DETAIL="signed commit failed: $(first_line "$(<"${log_file}")")"
+    SIGN_DETAIL="signing probe failed at ${step:-startup} (git exit ${rc})"
     return 1
   fi
 
@@ -422,10 +477,7 @@ verify_signing() {
   if [[ "${SIGN_RESULT}" == unsigned ]]; then
     warn "git log --show-signature did not report a good signature"
   else
-    warn "signing verification failed in a disposable repository"
-  fi
-  if [[ -n "${SIGN_LOG}" && -f "${SIGN_LOG}" ]]; then
-    sed -n '1,40p' "${SIGN_LOG}" >&2 || true
+    warn "signing verification failed: ${SIGN_DETAIL}"
   fi
   die 2 "signing verification failed; do not enable commit.gpgsign"
 }
@@ -630,7 +682,6 @@ VERIFY_HARD=0
 
 SIGN_RESULT=""
 SIGN_DETAIL=""
-SIGN_LOG=""
 
 GH_OUT=""
 GH_RC=0
@@ -674,9 +725,11 @@ print_verify_table() {
 
 # Classify gh/curl failure text. These two failure families must never be
 # confused: a rejected credential needs a reauthentication, an unreachable
-# network needs new connectivity.
+# network needs new connectivity. Only the classification is ever printed; the
+# captured text itself is never shown.
 classify_remote_error() {
-  local text="${1,,}"
+  local text
+  text="$(to_lower "$1")"
   case "${text}" in
     *"http 401"* | *"bad credentials"* | *"is invalid"* | *"invalid token"* | *"requires authentication"*)
       printf 'invalid\n'
@@ -693,7 +746,9 @@ classify_remote_error() {
 
 gh_run() {
   GH_RC=0
-  GH_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" gh "$@" 2>&1)" || GH_RC=$?
+  # Pinned to github.com, so a credential stored for another host cannot answer
+  # for this one.
+  GH_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" env GH_HOST=github.com gh "$@" 2>&1)" || GH_RC=$?
 }
 
 sys_run() {
@@ -780,48 +835,77 @@ check_gh_credentials() {
     return
   fi
 
-  gh_run api rate_limit
-  if [[ "${GH_RC}" -eq 0 ]]; then
-    record_check "gh api reachability" OK "api.github.com reachable"
+  # Reachability is decided before any stored-credential text is consulted. An
+  # offline probe means the credential state is unknown, never invalid.
+  if timeout_available; then
+    gh_run api rate_limit
+    if [[ "${GH_RC}" -eq 0 ]]; then
+      reachability=ok
+      record_check "gh api reachability" OK "api.github.com reachable"
+    else
+      case "$(classify_remote_error "${GH_OUT}")" in
+        offline)
+          reachability=offline
+          record_check "gh api reachability" WARN "api.github.com unreachable (network, DNS, or timeout)"
+          ;;
+        invalid | missing)
+          reachability=ok
+          record_check "gh api reachability" OK "api.github.com reachable; the request was rejected (HTTP 401)"
+          ;;
+        *)
+          reachability=unknown
+          record_check "gh api reachability" WARN "probe failed (exit ${GH_RC}); network state unknown"
+          ;;
+      esac
+    fi
   else
-    case "$(classify_remote_error "${GH_OUT}")" in
-      offline)
-        record_check "gh api reachability" WARN "api.github.com unreachable (network, DNS, or timeout)"
-        reachability=offline
-        ;;
-      invalid)
-        record_check "gh api reachability" OK "api.github.com reachable; the request was rejected (HTTP 401)"
-        ;;
-      *)
-        record_check "gh api reachability" WARN "probe failed: $(first_line "${GH_OUT}")"
-        ;;
-    esac
+    reachability=unknown
+    record_check "gh api reachability" SKIP "no timeout command; the network probe was not run"
+    record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --credentials"
   fi
 
-  gh_run auth status
-  if [[ "${GH_RC}" -eq 0 ]]; then
-    record_check "gh credential" OK "authenticated for github.com"
+  # Which credential is meant: environment token or the saved hosts.yml. The
+  # value itself is never printed.
+  if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
+    record_check "gh credential source" OK "GH_TOKEN environment variable"
   else
-    case "$(classify_remote_error "${GH_OUT}")" in
-      invalid)
-        credential=invalid
-        record_check "gh credential" FAIL "saved token rejected by GitHub (HTTP 401 or invalid token)"
-        VERIFY_HARD=1
-        record_next "gh auth login -h github.com    # needs a browser-capable session; no token is echoed"
-        record_next "gh auth status"
-        ;;
-      missing)
-        record_check "gh credential" FAIL "no credential stored for github.com"
-        record_next "gh auth login -h github.com"
-        ;;
-      offline)
-        record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
-        record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
-        ;;
-      *)
-        record_check "gh credential" WARN "gh auth status failed: $(first_line "${GH_OUT}")"
-        ;;
-    esac
+    record_check "gh credential source" OK "saved hosts.yml credential"
+  fi
+
+  if [[ "${reachability}" == offline ]]; then
+    record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
+    record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
+  elif [[ "${reachability}" == unknown ]]; then
+    record_check "gh credential" WARN "credential state unknown: the network probe did not succeed"
+    record_next "re-run once a probe can reach api.github.com: dotfiles-migrate verify --credentials"
+  else
+    gh_run auth status -h github.com
+    if [[ "${GH_RC}" -eq 0 ]]; then
+      record_check "gh credential" OK "authenticated for github.com"
+    else
+      case "$(classify_remote_error "${GH_OUT}")" in
+        invalid)
+          # A definitive rejection needs a reachable network. Without one the
+          # text may be stale, so it is not a hard failure.
+          credential=invalid
+          record_check "gh credential" FAIL "saved token rejected by GitHub (HTTP 401 or invalid token)"
+          VERIFY_HARD=1
+          record_next "gh auth login -h github.com    # needs a browser-capable session; no token is echoed"
+          record_next "gh auth status"
+          ;;
+        missing)
+          record_check "gh credential" FAIL "no credential stored for github.com"
+          record_next "gh auth login -h github.com"
+          ;;
+        offline)
+          record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
+          record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
+          ;;
+        *)
+          record_check "gh credential" WARN "credential probe failed (exit ${GH_RC})"
+          ;;
+      esac
+    fi
   fi
 
   if [[ "${reachability}" == offline && -z "${credential}" ]]; then
@@ -912,13 +996,21 @@ check_git_signing() {
 
 http_probe() {
   local url="$1" err
-  err="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-http.XXXXXX")" \
-    || die 1 "could not create a temporary directory"
-  CLEANUP_PATHS+=("${err}")
   HTTP_RC=0
-  HTTP_CODE="$(curl --silent --show-error --max-time "${HTTP_TIMEOUT}" \
+  HTTP_CODE=""
+  HTTP_ERR=""
+  if ! timeout_available; then
+    HTTP_RC=127
+    return 0
+  fi
+  err="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-http.XXXXXX")" \
+    || die 1 "could not create a temporary file"
+  CLEANUP_PATHS+=("${err}")
+  # --disable first: a ~/.curlrc must not add headers, tracing, or output files.
+  # The captured error text is used for classification only and is never shown.
+  HTTP_CODE="$(curl --disable -fsS --max-time "${HTTP_TIMEOUT}" \
     --output /dev/null --write-out '%{http_code}' "${url}" 2>"${err}")" || HTTP_RC=$?
-  HTTP_ERR="$(<"${err}")"
+  HTTP_ERR="$(<"${err}")" || HTTP_ERR=""
 }
 
 # True when a host config mentions an agentmemory MCP server. Grep is enough:
@@ -943,10 +1035,36 @@ find_agentmemory_mcp_config() {
 MCP_RESULT=""
 MCP_DETAIL=""
 
+# Classify the JSON-RPC response line carrying request id $2: ok when it has a
+# result and no error field, error when it carries an error object, missing when
+# no response line has that id. The two responses are judged separately, so an
+# initialize result can never stand in for the recall call.
+mcp_response_state() {
+  local out="$1" id="$2" line
+  line="$(printf '%s\n' "${out}" | awk -v want="${id}" '
+    {
+      if (match($0, /"id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+        found = substr($0, RSTART, RLENGTH)
+        gsub(/[^0-9]/, "", found)
+        if (found == want) { print; exit }
+      }
+    }')"
+  if [[ -z "${line}" ]]; then
+    printf 'missing\n'
+  elif printf '%s' "${line}" | grep -q '"error"'; then
+    printf 'error\n'
+  elif printf '%s' "${line}" | grep -q '"result"'; then
+    printf 'ok\n'
+  else
+    printf 'malformed\n'
+  fi
+}
+
 # Send the minimal MCP handshake plus one harmless recall call over stdio and
-# require a JSON-RPC result. No user data is included in the query.
+# require a JSON-RPC result for each request. No user data is included in the
+# query, and no captured server output is ever printed.
 mcp_recall_probe() {
-  local cmd="$1" out="" rc=0
+  local cmd="$1" out="" rc=0 init_state recall_state
   local -a argv=()
   read -r -a argv <<< "${cmd}"
   MCP_RESULT=failed
@@ -963,14 +1081,40 @@ mcp_recall_probe() {
     } | run_timeout 20 "${argv[@]}" 2>&1
   )" || rc=$?
 
-  if [[ "${out}" == *'"result"'* ]]; then
-    MCP_RESULT=ok
-    MCP_DETAIL="recall returned a response"
-  elif [[ "${out}" == *'"error"'* ]]; then
-    MCP_DETAIL="recall returned an error: $(first_line "${out}")"
-  else
-    MCP_DETAIL="no recall response (exit ${rc}); the session may predate the connection"
-  fi
+  init_state="$(mcp_response_state "${out}" 1)"
+  case "${init_state}" in
+    ok) ;;
+    error)
+      MCP_DETAIL="initialize returned a JSON-RPC error"
+      return 0
+      ;;
+    *)
+      if [[ "${rc}" -eq 124 ]]; then
+        MCP_DETAIL="initialize timed out (exit ${rc})"
+      else
+        MCP_DETAIL="no initialize response (exit ${rc}); the session may predate the connection"
+      fi
+      return 0
+      ;;
+  esac
+
+  recall_state="$(mcp_response_state "${out}" 2)"
+  case "${recall_state}" in
+    ok)
+      MCP_RESULT=ok
+      MCP_DETAIL="recall returned a response"
+      ;;
+    error)
+      MCP_DETAIL="recall returned a JSON-RPC error"
+      ;;
+    *)
+      if [[ "${rc}" -eq 124 ]]; then
+        MCP_DETAIL="recall timed out (exit ${rc})"
+      else
+        MCP_DETAIL="no recall response (exit ${rc}); the session may predate the connection"
+      fi
+      ;;
+  esac
 }
 
 check_agentmemory_mcp() {
@@ -978,10 +1122,10 @@ check_agentmemory_mcp() {
   cfg="$(find_agentmemory_mcp_config || true)"
 
   if [[ -n "${mcp_cmd}" ]]; then
-    mcp_recall_probe "${mcp_cmd}"
+    :
   elif [[ -n "${cfg}" ]]; then
     if command -v agentmemory-mcp >/dev/null 2>&1; then
-      mcp_recall_probe agentmemory-mcp
+      mcp_cmd=agentmemory-mcp
     else
       record_check "agentmemory mcp" SKIP "registered in ${cfg}; the server binary is not on PATH"
       record_next "mise which agentmemory-mcp    # register that path, then start a new session"
@@ -993,6 +1137,14 @@ check_agentmemory_mcp() {
     return
   fi
 
+  if ! timeout_available; then
+    record_check "agentmemory mcp" SKIP "no timeout command; the MCP probe was not run"
+    record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --agentmemory"
+    return
+  fi
+
+  mcp_recall_probe "${mcp_cmd}"
+
   if [[ "${MCP_RESULT}" == ok ]]; then
     record_check "agentmemory mcp" OK "${MCP_DETAIL}"
   else
@@ -1002,7 +1154,7 @@ check_agentmemory_mcp() {
 }
 
 check_agentmemory() {
-  local mcp_cmd="$1" service_state=unknown endpoint_ok=0
+  local mcp_cmd="$1" service_state=unknown endpoint_ok=0 endpoint_checked=0
 
   if ! command -v systemctl >/dev/null 2>&1; then
     record_check "agentmemory service" SKIP "systemd not available (container or WSL?); check the service on the host"
@@ -1010,13 +1162,23 @@ check_agentmemory() {
     sys_run --user is-active "${AM_UNIT}"
     local active_out="${SYS_OUT}" active_rc="${SYS_RC}"
     sys_run --user is-enabled "${AM_UNIT}"
-    local enabled_out="${SYS_OUT}" enabled_rc="${SYS_RC}"
+    local enabled_out="${SYS_OUT:-unknown}" enabled_rc="${SYS_RC}"
 
     if [[ "${active_out}" == *"Failed to connect to bus"* || "${active_out}" == *"not been booted with systemd"* ]]; then
       record_check "agentmemory service" SKIP "systemd user bus unavailable; check the service on the host"
     elif [[ "${active_rc}" -eq 0 && "${active_out}" == "active" ]]; then
       service_state=active
-      record_check "agentmemory service" OK "active (${enabled_out})"
+      # Active and enabled are separate facts: an active unit that is disabled
+      # works now but will not start at boot, which is not OK.
+      case "${enabled_out}" in
+        enabled | enabled-runtime)
+          record_check "agentmemory service" OK "active (${enabled_out})"
+          ;;
+        *)
+          record_check "agentmemory service" WARN "active but not enabled (state: ${enabled_out}); it will not start at boot"
+          record_next "systemctl --user enable ${AM_UNIT}"
+          ;;
+      esac
     elif [[ "${enabled_rc}" -ne 0 && ( "${enabled_out}" == *"not-found"* || "${enabled_out}" == *"No such file"* || "${active_out}" == *"could not be found"* ) ]]; then
       service_state=missing
       record_check "agentmemory service" SKIP "unit not installed (${active_out})"
@@ -1028,40 +1190,48 @@ check_agentmemory() {
     fi
   fi
 
-  http_probe "${AM_URL}"
-  if [[ "${HTTP_RC}" -eq 0 ]]; then
-    case "${HTTP_CODE}" in
-      2??)
-        endpoint_ok=1
-        record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE} at ${AM_URL}"
-        ;;
-      401 | 403)
-        endpoint_ok=1
-        record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE}: reachable, authentication required (no key sent)"
-        record_next "the running server requires a key; a plain localhost probe without one is expected to be refused"
-        ;;
-      *)
-        record_check "agentmemory endpoint" FAIL "HTTP ${HTTP_CODE} at ${AM_URL}"
-        record_next "journalctl --user -u ${AM_UNIT} -n 40    # the endpoint answered, the service is unhealthy"
-        ;;
-    esac
-  elif [[ "${HTTP_ERR}" == *"onnection refused"* ]]; then
-    record_check "agentmemory endpoint" FAIL "connection refused: nothing is listening on localhost:3111"
-    record_next "systemctl --user restart ${AM_UNIT}"
-  elif [[ "${HTTP_RC}" -eq 28 || "${HTTP_ERR}" == *"imed out"* ]]; then
-    record_check "agentmemory endpoint" FAIL "timeout: localhost:3111 does not answer (port mismatch or firewall)"
-    record_next "ss -ltnp    # confirm which port the service actually listens on"
-  elif [[ "${HTTP_ERR}" == *"resolve"* || "${HTTP_ERR}" == *"resolve host"* ]]; then
-    record_check "agentmemory endpoint" FAIL "host resolution failed: $(first_line "${HTTP_ERR}")"
-    record_next "check the hostname and port, then re-run: dotfiles-migrate verify --agentmemory"
+  if ! timeout_available; then
+    record_check "agentmemory endpoint" SKIP "no timeout command; the network probe was not run"
+    record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --agentmemory"
   else
-    record_check "agentmemory endpoint" FAIL "curl exit ${HTTP_RC}: $(first_line "${HTTP_ERR}")"
+    endpoint_checked=1
+    http_probe "${AM_URL}"
+    if [[ "${HTTP_RC}" -eq 0 ]]; then
+      case "${HTTP_CODE}" in
+        2??)
+          endpoint_ok=1
+          record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE} at ${AM_URL}"
+          ;;
+        401 | 403)
+          endpoint_ok=1
+          record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE}: reachable, authentication required (no key sent)"
+          record_next "the running server requires a key; a plain localhost probe without one is expected to be refused"
+          ;;
+        *)
+          record_check "agentmemory endpoint" FAIL "HTTP ${HTTP_CODE} at ${AM_URL}"
+          record_next "journalctl --user -u ${AM_UNIT} -n 40    # the endpoint answered, the service is unhealthy"
+          ;;
+      esac
+    elif [[ "${HTTP_ERR}" == *"onnection refused"* ]]; then
+      record_check "agentmemory endpoint" FAIL "connection refused: nothing is listening on localhost:3111"
+      record_next "systemctl --user restart ${AM_UNIT}"
+    elif [[ "${HTTP_RC}" -eq 28 || "${HTTP_ERR}" == *"imed out"* ]]; then
+      record_check "agentmemory endpoint" FAIL "timeout: localhost:3111 does not answer (port mismatch or firewall)"
+      record_next "ss -ltnp    # confirm which port the service actually listens on"
+    elif [[ "${HTTP_ERR}" == *"resolve"* || "${HTTP_ERR}" == *"resolve host"* ]]; then
+      record_check "agentmemory endpoint" FAIL "host resolution failed (curl exit ${HTTP_RC})"
+      record_next "check the hostname and port, then re-run: dotfiles-migrate verify --agentmemory"
+    else
+      record_check "agentmemory endpoint" FAIL "request failed (curl exit ${HTTP_RC})"
+      record_next "journalctl --user -u ${AM_UNIT} -n 40    # inspect the server, then re-run"
+    fi
   fi
 
   # An installed service that does not answer is the failure this check exists
-  # to catch, so it is a hard verdict rather than a partial one.
+  # to catch, so it is a hard verdict rather than a partial one. A probe that
+  # could not run is not evidence either way.
   if [[ "${service_state}" == active || "${service_state}" == inactive ]]; then
-    if [[ "${endpoint_ok}" -eq 0 ]]; then
+    if (( endpoint_checked )) && [[ "${endpoint_ok}" -eq 0 ]]; then
       VERIFY_HARD=1
     fi
   fi
@@ -1224,7 +1394,7 @@ stage_sha256() {
 
 stage_archive_kind() {
   local lower
-  lower="${1,,}"
+  lower="$(to_lower "$1")"
   case "${lower}" in
     *.zip.zst | *.zip.zstd) printf 'zst_zip\n' ;;
     *.tar.zst | *.tar.zstd | *.tzst) printf 'tar_zst\n' ;;
