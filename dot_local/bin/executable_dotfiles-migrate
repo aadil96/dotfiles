@@ -157,10 +157,12 @@ Commands:
   gpg-restore <backup-dir> [--apply] [--force] [--gnupg-home DIR]
       Import GPG secret keys (*.asc, *.gpg, *.key) from <backup-dir> into
       $GNUPGHOME (default $HOME/.gnupg), enforce keyring permissions, then
-      prove signing works with a normal commit in a disposable repository.
-      Refuses to touch a keyring that already holds secret keys unless
-      --force is given. Never reads a passphrase from argv or prints key
-      material.
+      prove signing works with a normal commit in a disposable repository
+      using the fingerprint the import reported, never the first one in the
+      keyring. Refuses (exit 2) when the target keyring cannot be inspected,
+      when it already holds secret keys and --force is absent, or when the
+      backup imports no secret key at all. Never reads a passphrase from argv
+      or prints key material.
 
   verify [--credentials] [--agentmemory] [--staging-dir DIR] [--mcp-cmd CMD]
       Post-restore health check. Without a group flag it runs every group.
@@ -170,13 +172,17 @@ Commands:
                      signed commit in a disposable repository.
       --agentmemory  agentmemory.service state, the local /agentmemory/livez
                      endpoint, and an MCP recall when a client is configured.
-      --staging-dir  warn when a credential file sits inside this directory,
-                     which would put it into a shared backup.
+      --staging-dir  scan this directory for credential-bearing paths
+                     (.config/gh/hosts.yml, .ssh/id_* and .ssh/*_key,
+                     .gnupg/private-keys-v1.d/*, .aws/credentials, .netrc,
+                     .docker/config.json). A hit is reported and exits 2:
+                     the credential would be copied into a shared backup.
+                     Only metadata is read; a symlink is reported by target.
       --mcp-cmd      explicit MCP client command for the recall probe.
       Never prints a token, a key, or an auth header.
-      Exit codes: 0 all good, 2 a definitively invalid credential or an
-      installed AgentMemory service that does not answer, 3 partial (warnings
-      or skipped checks).
+      Exit codes: 0 all good, 2 a definitively invalid credential, a
+      credential inside the staging directory, or an installed AgentMemory
+      service that does not answer, 3 partial (warnings or skipped checks).
 
   stage <archive> <dest> [--resume] [--force]
       Validate an archive and extract it into <dest>/tree. This command is
@@ -253,29 +259,97 @@ Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
 EOF
 }
 
-# Print the fingerprints of every secret key in one keyring.
-list_secret_fingerprints() {
-  local home="$1"
-  gpg --homedir "${home}" --batch --with-colons --list-secret-keys 2>/dev/null \
-    | awk -F: '$1 == "fpr" { print $10 }'
+# --- keyring inspection ------------------------------------------------------
+#
+# The listing is run once per decision and its stdout is kept apart from its
+# exit status, so a failed or unparseable listing is never mistaken for an
+# empty keyring. Primary keys (sec) and subkeys (ssb) are tracked separately: a
+# subkey fingerprint is not an identity that can be configured for signing, so
+# it is never used for the "existing keys" decision or the signing identity.
+
+GPG_LIST_OUT=""
+GPG_LIST_RC=0
+GPG_SEC_FPRS=()
+GPG_SSB_FPRS=()
+
+# Run `gpg --list-secret-keys` exactly once. Sets GPG_LIST_OUT and GPG_LIST_RC.
+gpg_list_secret_keys() {
+  local home="$1" out rc=0
+  out="$(gpg --homedir "${home}" --batch --with-colons --list-secret-keys 2>/dev/null)" \
+    || rc=$?
+  GPG_LIST_OUT="${out}"
+  GPG_LIST_RC="${rc}"
 }
 
-# True when the keyring exists and already holds at least one secret key.
-# Avoids starting gpg (and creating keyring files) for an absent/empty home.
-live_keyring_has_keys() {
-  local home="$1" marker found=0 output
-  [[ -d "${home}" ]] || return 1
-  for marker in "${home}/pubring."* "${home}/secring."*; do
-    if [[ -e "${marker}" ]]; then
-      found=1
-    fi
-  done
-  if [[ -d "${home}/private-keys-v1.d" ]]; then
-    found=1
-  fi
-  (( found )) || return 1
-  output="$(list_secret_fingerprints "${home}")" || return 1
-  [[ -n "${output}" ]]
+# Split a colon listing into primary (sec) and subkey (ssb) fingerprints. Sets
+# GPG_SEC_FPRS and GPG_SSB_FPRS. Returns 1 when the listing cannot be parsed: a
+# key record without a fingerprint, or a line that is not a colon record.
+gpg_parse_secret_listing() {
+  local output="$1" parsed kind fpr
+  GPG_SEC_FPRS=()
+  GPG_SSB_FPRS=()
+  [[ -n "${output}" ]] || return 0
+  parsed="$(printf '%s\n' "${output}" | awk -F: '
+    $1 == "sec" || $1 == "sec#" { pending = "sec"; next }
+    $1 == "ssb" || $1 == "ssb#" { pending = "ssb"; next }
+    $1 == "fpr" {
+      if (pending == "" || $10 == "") { bad = 1; next }
+      print pending "\t" $10
+      pending = ""
+      next
+    }
+    { if (NF < 2) bad = 1 }
+    END { if (pending != "") bad = 1; if (bad) exit 3 }
+  ')" || return 1
+  while IFS=$'\t' read -r kind fpr; do
+    [[ -n "${kind}" && -n "${fpr}" ]] || continue
+    case "${kind}" in
+      sec) GPG_SEC_FPRS+=("${fpr}") ;;
+      ssb) GPG_SSB_FPRS+=("${fpr}") ;;
+    esac
+  done <<< "${parsed}"
+  return 0
+}
+
+# True when the keyring directory holds keyring files at all. Metadata only: gpg
+# is not started, so a read-only report never initializes a keyring.
+keyring_looks_initialized() {
+  local home="$1"
+  [[ -d "${home}" && -r "${home}" && -x "${home}" ]] || return 1
+  compgen -G "${home}/private-keys-v1.d/*" >/dev/null 2>&1 && return 0
+  compgen -G "${home}/pubring.*" >/dev/null 2>&1 && return 0
+  compgen -G "${home}/secring.*" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# True when the keyring directory holds secret-key files. Metadata only, for the
+# same reason: verify must not create common.conf or trustdb.gpg on a host that
+# has never held a key.
+keyring_has_secret_files() {
+  local home="$1"
+  [[ -d "${home}" && -r "${home}" && -x "${home}" ]] || return 1
+  compgen -G "${home}/private-keys-v1.d/*.key" >/dev/null 2>&1 && return 0
+  compgen -G "${home}/secring.*" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Inspect one keyring without creating it. Fills GPG_SEC_FPRS/GPG_SSB_FPRS and
+# returns 1 when the keyring exists but cannot be inspected (gpg failed, or the
+# listing could not be parsed), so callers refuse instead of failing open.
+gpg_inspect_secret_keyring() {
+  local home="$1"
+  GPG_LIST_OUT=""
+  GPG_LIST_RC=0
+  GPG_SEC_FPRS=()
+  GPG_SSB_FPRS=()
+  # An absent keyring is definitively empty. One that exists but cannot be read
+  # is an inspection failure, not an empty keyring.
+  [[ -e "${home}" ]] || return 0
+  [[ -d "${home}" && -r "${home}" && -x "${home}" ]] || return 1
+  keyring_looks_initialized "${home}" || return 0
+  gpg_list_secret_keys "${home}"
+  (( GPG_LIST_RC == 0 )) || return 1
+  gpg_parse_secret_listing "${GPG_LIST_OUT}"
 }
 
 # Restrict the keyring to the permissions GPG expects for private material.
@@ -356,6 +430,18 @@ verify_signing() {
   die 2 "signing verification failed; do not enable commit.gpgsign"
 }
 
+# Fingerprints from IMPORT_OK status records that carried secret-key material,
+# in import order and de-duplicated.
+IMPORT_SECRET_FPRS=()
+
+import_secret_fpr_add() {
+  local needle="$1" item
+  for item in ${IMPORT_SECRET_FPRS[@]+"${IMPORT_SECRET_FPRS[@]}"}; do
+    [[ "${item}" == "${needle}" ]] && return 0
+  done
+  IMPORT_SECRET_FPRS+=("${needle}")
+}
+
 cmd_gpg_restore() {
   local backup_dir="" apply=0 force=0 gnupg_home="${GNUPGHOME:-}" file
 
@@ -422,12 +508,14 @@ cmd_gpg_restore() {
 
   require_cmd gpg
 
-  local -a existing=()
-  if live_keyring_has_keys "${gnupg_home}"; then
-    while IFS= read -r file; do
-      [[ -n "${file}" ]] && existing+=("${file}")
-    done < <(list_secret_fingerprints "${gnupg_home}")
+  # One listing decides whether the target keyring already holds secret keys. A
+  # failed or unparseable listing must refuse: treating it as empty would import
+  # over key material this command could not see. Only primary (sec) keys count.
+  if ! gpg_inspect_secret_keyring "${gnupg_home}"; then
+    die 2 "cannot inspect the target keyring; refusing to import (${gnupg_home})"
   fi
+
+  local -a existing=(${GPG_SEC_FPRS[@]+"${GPG_SEC_FPRS[@]}"})
 
   if [[ "${#existing[@]}" -gt 0 ]]; then
     warn "target keyring already contains secret keys (${gnupg_home}):"
@@ -459,21 +547,55 @@ cmd_gpg_restore() {
   mkdir -p "${gnupg_home}"
   chmod 700 "${gnupg_home}"
 
+  # The import status is captured on a dedicated fd so the signing identity is
+  # the key that was actually imported, not whatever the keyring lists first.
+  local import_log import_rc=0 import_flags import_fpr
+  import_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-import.XXXXXX")" \
+    || die 1 "could not create a temporary file"
+  CLEANUP_PATHS+=("${import_log}")
+  IMPORT_SECRET_FPRS=()
+
   for file in "${key_files[@]}"; do
     log "Importing ${file}"
-    gpg --homedir "${gnupg_home}" --batch --import "${file}" \
-      || die 1 "import failed: ${file}"
+    import_rc=0
+    gpg --homedir "${gnupg_home}" --batch --status-fd 3 --import "${file}" \
+      >"${import_log}" 2>&1 3>&1 || import_rc=$?
+    if (( import_rc != 0 )); then
+      die 1 "import failed: ${file} (gpg exit ${import_rc})"
+    fi
+    # Only IMPORT_OK records carrying secret-key material count; a public key
+    # import reports IMPORT_OK too and must not be treated as a secret key.
+    while IFS=$'\t' read -r import_flags import_fpr; do
+      [[ "${import_flags}" =~ ^[0-9]+$ ]] || continue
+      (( import_flags & 16 )) || continue
+      [[ -n "${import_fpr}" ]] || continue
+      import_secret_fpr_add "${import_fpr}"
+    done < <(awk '$1 == "[GNUPG:]" && $2 == "IMPORT_OK" { print $3 "\t" $4 }' "${import_log}")
+    : > "${import_log}"
   done
 
   harden_keyring "${gnupg_home}"
 
-  local -a restored=()
-  while IFS= read -r file; do
-    [[ -n "${file}" ]] && restored+=("${file}")
-  done < <(list_secret_fingerprints "${gnupg_home}")
+  if ! gpg_inspect_secret_keyring "${gnupg_home}"; then
+    die 2 "cannot inspect ${gnupg_home} after the import; refusing to claim success"
+  fi
+  local -a restored=(${GPG_SEC_FPRS[@]+"${GPG_SEC_FPRS[@]}"})
 
-  if [[ "${#restored[@]}" -eq 0 ]]; then
-    die 1 "import finished but the keyring lists no secret keys"
+  # The verification identity is the imported secret primary key: a matching
+  # fingerprint in the ring, chosen from the import status rather than from the
+  # listing order. A public-only backup imports successfully but cannot sign.
+  local verify_fpr="" imported candidate
+  for imported in ${IMPORT_SECRET_FPRS[@]+"${IMPORT_SECRET_FPRS[@]}"}; do
+    for candidate in ${restored[@]+"${restored[@]}"}; do
+      if [[ "${candidate}" == "${imported}" ]]; then
+        verify_fpr="${candidate}"
+        break
+      fi
+    done
+    [[ -n "${verify_fpr}" ]] && break
+  done
+  if [[ -z "${verify_fpr}" ]]; then
+    die 2 "no secret key imported from ${backup_dir}; a public-only import cannot sign and was not verified"
   fi
 
   log "Secret key(s) in ${gnupg_home}:"
@@ -481,12 +603,13 @@ cmd_gpg_restore() {
     log "  ${file}"
   done
 
+  log "Signing key: ${verify_fpr}"
   export GNUPGHOME="${gnupg_home}"
-  verify_signing "${restored[0]}"
+  verify_signing "${verify_fpr}"
 
   log ""
   log "Enable signing only after checking the fingerprint above:"
-  log "  git config --global user.signingkey ${restored[0]}"
+  log "  git config --global user.signingkey ${verify_fpr}"
   log "  git config --global commit.gpgsign true"
 }
 
@@ -584,10 +707,52 @@ gh_hosts_file() {
   printf '%s/hosts.yml\n' "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/gh}"
 }
 
+# Paths that carry a credential when they appear in a staged tree. A staging
+# directory is meant to become a shared backup, so a copy of any of these there
+# is a leak. Only metadata is used: no file is opened, and a symlink is read as
+# text (its target path) without ever reading the target.
+STAGED_CREDENTIAL_PATTERNS=(
+  '*/.config/gh/hosts.yml'
+  '*/.ssh/id_*'
+  '*/.ssh/*_key'
+  '*/.gnupg/private-keys-v1.d/*'
+  '*/.aws/credentials'
+  '*/.netrc'
+  '*/.docker/config.json'
+)
+
+scan_staged_credentials() {
+  local staging_dir="$1" hit target pattern
+  local -a find_args=()
+  [[ -n "${staging_dir}" ]] || return 0
+
+  for pattern in "${STAGED_CREDENTIAL_PATTERNS[@]}"; do
+    [[ "${#find_args[@]}" -gt 0 ]] && find_args+=(-o)
+    find_args+=(-path "${pattern}")
+  done
+
+  while IFS= read -r hit; do
+    [[ -n "${hit}" ]] || continue
+    if [[ -L "${hit}" ]]; then
+      target="$(readlink -- "${hit}" 2>/dev/null)" || target="unreadable"
+      record_check "staged credential" FAIL "FOUND ${hit} -> ${target} (symlink; the target was not read)"
+    else
+      record_check "staged credential" FAIL "FOUND ${hit} (a credential inside the staging directory)"
+    fi
+    VERIFY_HARD=1
+    record_next "remove ${hit} from ${staging_dir}, then rotate the credential before sharing the backup"
+  done < <(find "${staging_dir}" -mindepth 1 \( "${find_args[@]}" \) -print 2>/dev/null |
+    LC_ALL=C sort)
+}
+
 check_gh_credentials() {
   local staging_dir="$1" hosts mode reachability="" credential=""
 
   hosts="$(gh_hosts_file)"
+
+  # A credential copied into the staging directory leaks through the backup
+  # whether or not the live file also exists there.
+  scan_staged_credentials "${staging_dir}"
 
   if [[ -f "${hosts}" ]]; then
     mode="$(file_mode "${hosts}")"
@@ -697,19 +862,37 @@ check_git_signing() {
     return
   fi
 
+  gnupg_home="${GNUPGHOME:-${HOME}/.gnupg}"
   key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+
+  # This report is read-only: gpg creates common.conf and trustdb.gpg in any
+  # directory it is asked to use, so a keyring without secret-key files is
+  # reported instead of probed. No gpg process runs for it.
+  if ! keyring_has_secret_files "${gnupg_home}"; then
+    record_check "git signing" SKIP "no secret keyring at ${gnupg_home}; gpg was not run"
+    record_next "dotfiles-migrate gpg-restore <backup-dir> --apply    # then re-verify signing"
+    return
+  fi
+
   if [[ -z "${key}" ]]; then
-    gnupg_home="${GNUPGHOME:-${HOME}/.gnupg}"
-    key="$(list_secret_fingerprints "${gnupg_home}")"
-    key_count="$(printf '%s\n' "${key}" | grep -c . || true)"
+    # A failed listing is a real result: report it instead of letting set -e
+    # abort the table, and never read it as "no keys".
+    if ! gpg_inspect_secret_keyring "${gnupg_home}"; then
+      record_check "git signing" FAIL "cannot inspect the keyring at ${gnupg_home}; the listing failed or could not be parsed"
+      record_next "gpg --list-secret-keys    # check the keyring permissions by hand"
+      return
+    fi
+    # Primary keys only: a subkey fingerprint is not a signing identity.
+    key_count="${#GPG_SEC_FPRS[@]}"
     if [[ "${key_count}" -eq 0 ]]; then
-      record_check "git signing" SKIP "no secret key in ${gnupg_home}; run dotfiles-migrate gpg-restore first"
+      record_check "git signing" SKIP "no secret primary key in ${gnupg_home}; run dotfiles-migrate gpg-restore first"
       return
     fi
     if [[ "${key_count}" -gt 1 ]]; then
       record_check "git signing" SKIP "${key_count} secret keys in ${gnupg_home}; set user.signingkey to test one"
       return
     fi
+    key="${GPG_SEC_FPRS[0]}"
   fi
 
   signing_probe "${key}" || true
@@ -958,7 +1141,7 @@ cmd_verify() {
 
   log ""
   if ((VERIFY_HARD)); then
-    log "Verdict: a credential is definitively invalid, or an installed service does not answer (exit 2)"
+    log "Verdict: a hard failure was found — a credential is definitively invalid, a credential would leak into a shared backup, or an installed service does not answer (exit 2)"
     exit 2
   fi
   if ((VERIFY_FAIL || VERIFY_WARN || VERIFY_SKIP)); then

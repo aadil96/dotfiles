@@ -93,6 +93,25 @@ export_secret() {
 
 perm() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
+# A gpg stub that fails only `--list-secret-keys`, delegating everything else to
+# the real binary. A listing that fails must never read as an empty keyring.
+write_broken_listing_gpg() {
+  local bin="$1"
+  mkdir -p "${bin}"
+  cat >"${bin}/gpg" <<'STUB'
+#!/usr/bin/env bash
+printf 'gpg %s\n' "$*" >>"${FAKE_ARG_LOG:-/dev/null}"
+case "$*" in
+  *--list-secret-keys*)
+    printf 'gpg: keyblock resource: No such file or directory\n' >&2
+    exit 2
+    ;;
+esac
+exec "${REAL_GPG:?real gpg path missing}" "$@"
+STUB
+  chmod +x "${bin}/gpg"
+}
+
 # --- verify fixtures ---------------------------------------------------------
 
 # Curated PATH with only the commands the CLI legitimately uses, so "tool
@@ -393,6 +412,84 @@ case_existing_keyring() {
   finish_case "${name}"
 }
 
+case_keyring_guard_fails_closed() {
+  local name="gpg-restore refuses when the keyring listing fails, before any import"
+  local home="${WORK}/guard/gnupg" bin="${WORK}/guard/bin" log="${WORK}/guard/args.log"
+  local out rc real_gpg
+  new_gnupg_home "${home}"
+  mkdir -p "${home}/private-keys-v1.d"
+  : > "${home}/private-keys-v1.d/unknown.key"
+  write_broken_listing_gpg "${bin}"
+  real_gpg="$(command -v gpg)"
+  : >"${log}"
+
+  out="$(PATH="${bin}:${PATH}" REAL_GPG="${real_gpg}" FAKE_ARG_LOG="${log}" \
+    "${SCRIPT}" gpg-restore "${BASE}/backup" --apply --gnupg-home "${home}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "cannot inspect the target keyring" "refusal message"
+  expect_contains "${out}" "refusing to import" "refusal states nothing is imported"
+  if [[ "$(<"${log}")" == *"--import"* ]]; then
+    CASE_ERR+="; an import was attempted after the listing failed"
+  fi
+  finish_case "${name}"
+}
+
+case_import_identity() {
+  local name="gpg-restore --force verifies the imported secret key, not the first fingerprint in the keyring"
+  local home="${WORK}/identity/gnupg" backup="${WORK}/identity/backup" out rc
+  new_gnupg_home "${home}"
+  mkdir -p "${backup}"
+  # The target keyring already holds a different identity, so its listing starts
+  # with a fingerprint that is not the one being restored.
+  if ! GNUPGHOME="${home}" gpg --batch --import "${OTHER_SECRET}" >/dev/null 2>&1; then
+    fail "${name} (could not seed the keyring)"
+    return
+  fi
+  cp "${BASE}/backup/test-secret.asc" "${backup}/restore-secret.asc"
+  if ! GNUPGHOME="${BASE}/other" gpg --batch --armor --export "${OTHER_FPR}" \
+      >"${backup}/other-public.asc" 2>/dev/null; then
+    fail "${name} (could not export the other public key)"
+    return
+  fi
+
+  out="$(HOME="${WORK}/identity" "${SCRIPT}" gpg-restore "${backup}" --apply --force \
+    --gnupg-home "${home}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "Signing key: ${FPR}" "reports the imported key as the signing identity"
+  if [[ "${out}" == *"Signing key: ${OTHER_FPR}"* ]]; then
+    CASE_ERR+="; verified the first fingerprint in the keyring instead of the imported key"
+  fi
+  if [[ "${out}" == *"no secret key imported"* ]]; then
+    CASE_ERR+="; a secret key import was reported as having no secret key"
+  fi
+  finish_case "${name}"
+}
+
+case_public_only_refused() {
+  local name="gpg-restore refuses a public-only export instead of claiming success"
+  local home="${WORK}/public-only/gnupg" backup="${WORK}/public-only/backup" out rc
+  mkdir -p "${backup}"
+  if ! GNUPGHOME="${BASE}/gen" gpg --batch --armor --export "${FPR}" \
+      >"${backup}/public.asc" 2>/dev/null; then
+    fail "${name} (could not export the public key)"
+    return
+  fi
+
+  out="$("${SCRIPT}" gpg-restore "${backup}" --apply --gnupg-home "${home}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "no secret key imported" "names the missing secret key"
+  if [[ "${out}" == *"Signing verification: good signature"* ]]; then
+    CASE_ERR+="; a public-only import claimed a working signing key"
+  fi
+  finish_case "${name}"
+}
+
 case_no_key_files() {
   local name="gpg-restore fails with a clear message when the backup has no key files"
   local dir="${WORK}/nokeys" out rc
@@ -510,6 +607,145 @@ case_credentials_hosts_perms() {
   if [[ "${out}" == *"want 600"* ]]; then
     CASE_ERR+="; warned on an owner-only file"
   fi
+  finish_case "${name}"
+}
+
+case_credentials_staged_copy() {
+  local name="verify --credentials fails on a hosts.yml copied into the staging directory (exit 2)"
+  local home="${WORK}/cred-staged/home" stage="${WORK}/cred-staged/stage" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${stage}/tree/.config/gh"
+  cp "${home}/.config/gh/hosts.yml" "${stage}/tree/.config/gh/hosts.yml"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials --staging-dir "${stage}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "FOUND ${stage}/tree/.config/gh/hosts.yml" "names the staged copy"
+  expect_contains "${out}" "| FAIL" "reports FAIL for the copy"
+  if [[ "${out}" == *ghp_* ]]; then
+    CASE_ERR+="; a credential value reached the output"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_staged_copy_no_live() {
+  local name="verify --credentials fails on a staged credential even when the live file is absent"
+  local home="${WORK}/cred-staged-absent/home" stage="${WORK}/cred-staged-absent/stage" out rc
+  mkdir -p "${home}" "${stage}/tree/.ssh"
+  printf 'host github.com\n  user git\n' > "${stage}/tree/.ssh/config"
+  printf 'PRIVATE-KEY-PLACEHOLDER\n' > "${stage}/tree/.ssh/id_ed25519"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials --staging-dir "${stage}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "FOUND ${stage}/tree/.ssh/id_ed25519" "names the staged key"
+  expect_contains "${out}" "no saved credential file" "the live credential check still runs"
+  finish_case "${name}"
+}
+
+case_credentials_staged_symlink() {
+  local name="verify --credentials reports a symlinked staged credential by target and never reads it"
+  local home="${WORK}/cred-staged-link/home" stage="${WORK}/cred-staged-link/stage" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${stage}/tree/.config/gh"
+  ln -s "${home}/.config/gh/hosts.yml" "${stage}/tree/.config/gh/hosts.yml"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials --staging-dir "${stage}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "FOUND ${stage}/tree/.config/gh/hosts.yml -> ${home}/.config/gh/hosts.yml" \
+    "reports the symlink and its target text"
+  if [[ "${out}" == *ghp_* ]]; then
+    CASE_ERR+="; the symlink target was read instead of just its path"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_staging_clean() {
+  local name="verify --credentials reports a clean staging directory with no credential finding"
+  local home="${WORK}/cred-staged-clean/home" stage="${WORK}/cred-staged-clean/stage" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${stage}/tree/.config/mise" "${stage}/tree/.ssh"
+  printf 'tool\n' > "${stage}/tree/.config/mise/mise.toml"
+  printf 'github.com ssh-ed25519 AAAA\n' > "${stage}/tree/.ssh/known_hosts"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials --staging-dir "${stage}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  if [[ "${out}" == *"FOUND"* ]]; then
+    CASE_ERR+="; a clean staging directory produced a credential finding"
+  fi
+  expect_contains "${out}" "is outside ${stage}" "keeps the live-path staging check"
+  finish_case "${name}"
+}
+
+case_credentials_staging_live_overlap() {
+  local name="verify --credentials still warns when the live credential file is inside the staging directory"
+  local home="${WORK}/cred-staged-overlap/home" out rc
+  new_verify_home "${home}" >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials --staging-dir "${home}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "would be copied into a shared backup" "keeps the live-path warning"
+  expect_contains "${out}" "FOUND ${home}/.config/gh/hosts.yml" "flags the overlapping copy"
+  finish_case "${name}"
+}
+
+case_verify_no_keyring_created() {
+  local name="verify --credentials leaves a fresh home without a keyring and still prints every row"
+  local home="${WORK}/cred-fresh/home" out rc
+  mkdir -p "${home}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${home}/.gnupg" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status (identity rows fail on an empty home)"
+  if [[ -e "${home}/.gnupg" ]]; then
+    CASE_ERR+="; the read-only report created ${home}/.gnupg"
+  fi
+  expect_contains "${out}" "no secret keyring" "explains the skipped signing row"
+  expect_contains "${out}" "gh hosts.yml perms" "prints the credential rows"
+  expect_contains "${out}" "gh credential" "prints the credential result"
+  expect_contains "${out}" "git user.name" "prints the identity rows"
+  expect_contains "${out}" "git user.email" "prints the identity rows"
+  expect_contains "${out}" "git signing" "prints the signing row"
+  finish_case "${name}"
+}
+
+case_verify_empty_keyring_untouched() {
+  local name="verify --credentials leaves an existing empty keyring directory untouched"
+  local home="${WORK}/cred-empty-ring/home" out rc before after
+  mkdir -p "${home}/.gnupg"
+  chmod 700 "${home}/.gnupg"
+  before="$(find "${home}/.gnupg" -mindepth 1 | LC_ALL=C sort)"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${home}/.gnupg" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+  after="$(find "${home}/.gnupg" -mindepth 1 | LC_ALL=C sort)"
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_eq "${after}" "${before}" "gpg never initialized the empty keyring"
+  expect_contains "${out}" "gpg was not run" "states that no keyring probe ran"
   finish_case "${name}"
 }
 
@@ -1340,10 +1576,27 @@ if ! export_secret "${BASE}/gen" "${FPR}" "${BASE}/backup/test-secret.asc"; then
   exit 1
 fi
 
+# A second identity: proves the restore verifies the key it imported instead of
+# whatever the target keyring lists first.
+new_gnupg_home "${BASE}/other"
+OTHER_FPR="$(generate_key "${BASE}/other" 'Other Identity <other@example.invalid>')"
+if [[ -z "${OTHER_FPR}" ]]; then
+  printf 'FATAL: could not generate the second test key\n' >&2
+  exit 1
+fi
+OTHER_SECRET="${BASE}/other/test-secret.asc"
+if ! export_secret "${BASE}/other" "${OTHER_FPR}" "${OTHER_SECRET}"; then
+  printf 'FATAL: could not export the second test key\n' >&2
+  exit 1
+fi
+
 case_dry_run
 case_apply_perms
 case_signing_verification
 case_existing_keyring
+case_keyring_guard_fails_closed
+case_import_identity
+case_public_only_refused
 case_no_key_files
 
 VERIFY_BIN="${WORK}/bin"
@@ -1356,6 +1609,13 @@ case_credentials_invalid
 case_credentials_offline
 case_credentials_gh_absent
 case_credentials_hosts_perms
+case_credentials_staged_copy
+case_credentials_staged_copy_no_live
+case_credentials_staged_symlink
+case_credentials_staging_clean
+case_credentials_staging_live_overlap
+case_verify_no_keyring_created
+case_verify_empty_keyring_untouched
 case_agentmemory_active
 case_agentmemory_inactive
 case_agentmemory_refused
