@@ -30,7 +30,23 @@ require("lazy").setup({
     version = false, -- always use the latest git commit
     -- version = "*", -- try installing the latest stable version for plugins that support semver
   },
-  install = { colorscheme = { "tokyonight", "habamax" } },
+  -- Plugin lockfile ownership.
+  --
+  -- This repository owns lazy-lock.json: chezmoi installs it as
+  -- ~/.config/nvim/lazy-lock.json. Ordinary startup must never write that
+  -- file, or the next `chezmoi apply` would discard whatever startup recorded
+  -- and the two owners would fight. `missing = false` stops lazy.nvim from
+  -- installing missing plugins (and rewriting the lockfile) on its own.
+  --
+  -- First machine or newly added plugins: `dotfiles-nvim-lock restore`.
+  -- Deliberate plugin updates: `:Lazy update`, then `dotfiles-nvim-lock sync`
+  -- and commit the result (see docs/operations/nvim-plugins.md).
+  install = {
+    missing = false,
+    colorscheme = { "tokyonight", "habamax" },
+  },
+  -- Check-only: git fetch and report. It never installs, updates, or writes
+  -- the lockfile, so it cannot drift the managed file.
   checker = {
     enabled = true, -- check for plugin updates periodically
     notify = false, -- notify on update

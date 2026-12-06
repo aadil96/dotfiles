@@ -21,6 +21,32 @@
 - **Recovery**: move or back up the conflicting file(s) listed in the message (or merge your changes into the managed version), then re-run the install one-liner. Nothing is ever deleted or moved automatically; the guard only reports.
 - Externals (mise, devpod, fonts, opencode config, zsh-autosuggestions) are excluded from the conflict scan — they are expected to refresh.
 
+### chezmoi apply stops at the OpenCode checkout
+
+- **Symptom:** `chezmoi apply` (or the install one-liner) prints `.config/opencode has changed since chezmoi last wrote it?` and then `chezmoi: .config/opencode: could not open a new TTY: open /dev/tty: no such device or address`, so an unattended run stops. On a terminal it waits for an answer instead.
+- **Cause:** the OpenCode checkout (`~/.config/opencode`) is gone, but chezmoi still records that it wrote that target. A missing directory whose last-written state says it was a directory counts as a dirty target, so apply asks for confirmation instead of cloning it again.
+- **Fix:** re-run the install one-liner (or `chezmoi apply`). The `run_before_01-externals` hook prepares the missing checkout before apply runs, so no prompt appears:
+  - a missing target is created as an empty directory, and chezmoi's own `git clone` lands in it;
+  - a leftover empty directory (an interrupted clone) is cloned by the hook, and apply's `git pull --ff-only` then succeeds;
+  - a real checkout is left completely alone, so **local changes inside a real checkout are never touched**, and apply's own pull decides what to do with them.
+- If the path holds content that is not a git checkout, the hook stops before apply, names the path, keeps the content, and prints two recovery options: move it aside (`mv <path> <path>.backup-<timestamp>`) or keep a copy elsewhere and remove it, then re-run. Nothing is ever deleted or moved automatically.
+- The hook cannot clear chezmoi's recorded state from inside apply: the outer apply holds the persistent-state lock, so a nested `chezmoi state delete` fails with `timeout obtaining persistent state lock`. That is why recovery works through the checkout. The targeted reset is still available when no apply is running, and is equivalent:
+
+  ```sh
+  chezmoi state delete --bucket=entryState --key="$HOME/.config/opencode"
+  chezmoi state delete --bucket=gitRepoExternalState --key="$HOME/.config/opencode"
+  ```
+
+- The same recovery applies to the other git-repo external, `~/.zsh/zsh-autosuggestions`; the hook reads every git-repo external from `.chezmoiexternal.toml` and `.chezmoiexternals/*`. File and archive externals (mise, devpod, fonts) are not touched.
+- Recovery never writes through a symlink: if the target path passes through an existing symlink component (the target itself included), the hook refuses before creating or cloning anything, names the symlink, and exits 1. A real checkout is still preserved without a write.
+
+### Empty external directory left after apply
+
+- **Symptom:** `~/.config/opencode` or `~/.zsh/zsh-autosuggestions` exists, has no entries and no `.git`, and re-running the install recreates it instead of populating it.
+- **Cause:** the pre-apply recovery hook creates an empty directory so chezmoi's own `git clone` can land without the dirty-target prompt. When the external is not due for a refresh yet (`refreshPeriod`), chezmoi skips the clone and the directory stays empty until the next due run.
+- **Fix:** the `run_after_99-externals-cleanup` hook runs after every apply and removes a git-repo external directory that is still empty (no `.git`, no entries). The removal is logged as `CLEANUP: removed empty external directory <path>`. The next apply that is due creates the directory again and clones into it, so the state heals itself.
+- Non-empty directories, real checkouts and symlinks are never removed; the hook is idempotent and exits 0 even when there is nothing to clean. To populate the external now, run `chezmoi apply --refresh-externals`.
+
 ### Re-running a one-shot hook (run_once)
 
 - One-shot hooks (`run_once_*`) run exactly once and skip on later applies. To force a hook to run again, reset chezmoi's script state:
@@ -88,10 +114,41 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - Retry a failed installation per tool with `mise install <tool>` (or run `mise install` again); the mise binary lives at `~/.local/bin/mise`
 - If apply stops while downloading `~/.local/bin/mise` with a checksum error, the pin in `.chezmoiexternals/mise.toml.tmpl` and the release `SHASUMS256.txt` disagree. Copy the raw-binary checksums for `linux-x64`, `linux-arm64`, `macos-x64`, and `macos-arm64` from that file, and keep `$version` equal to `MISE_VERSION` in `.github/workflows/ci.yml`.
 - If the install is skipped entirely, check whether `DOTFILES_TEST_SKIP_PACKAGES=1` is set (test-only escape hatch, not for normal installs).
+- If apply appears hung on one package, see [mise install stalls on a package](#mise-install-stalls-on-a-package).
+
+### mise install stalls on a package
+
+- **Symptom:** `chezmoi apply` (or the install one-liner) appears hung after most tools installed, usually while fetching one npm package. The install log stops growing, and retrying later with npm or a plain `mise install` completes it.
+- **Cause:** a single package download had no per-tool time bound, so one stalled connection held the whole `mise install`. Other release downloads slowing down are ordinary network variance; only the stall blocks progress.
+- **What the hook does now:** `run_onchange_after_01-install-packages` bounds the whole install (1,800 seconds) and, on failure, lists the tools `mise ls --missing` still reports. Each missing tool is retried individually twice under a 900-second bound, logging `STALL/FAILED: <tool> (attempt N)`. npm-backed tools then fall back to `npm install -g`. GNU `timeout` provides the bounds when installed; every other host, including macOS without it, uses a portable runner that polls the attempt, sends TERM to its process group, watches both the leader and the group through the grace period, then KILLs the group so no command or helper survives unbounded. Override the limits with `DOTFILES_MISE_INSTALL_TIMEOUT` and `DOTFILES_MISE_TOOL_TIMEOUT`.
+- **Recovery:** re-run the install one-liner. Completed tools are skipped, so only the missing tool is retried; use `mise install <tool>` to retry one tool directly.
+- **npm fallback caveat:** the fallback is only used for `npm:` tools, runs `npm install -g <package>`, and then verifies the executable at `$(npm prefix -g)/bin/<binary>` (`openclaw`, `opencode`, `agentmemory-mcp`, `agentmemory`, `gemini`, `wrangler`, `aicommits`, `caveman-code`). An executable earlier on `PATH` does not count. A missing executable still fails the tool, and the global npm copy may differ from the mise pin and is not tracked by mise. Re-running `mise install` remains the source of truth.
+- **Still failing:** follow [mise install fails](#mise-install-fails), check [Tool excluded during install](#tool-excluded-during-install), and for CI or sandbox lanes see [Full sandbox lane fails after mise install](#full-sandbox-lane-fails-after-mise-install). A downgrade after re-running apply is covered by [chezmoi apply downgrades agentmemory, cloudflared, or OpenClaw](#chezmoi-apply-downgrades-agentmemory-cloudflared-or-openclaw).
+
+### mise install result is always reported honestly
+
+- The install hook never exits 0 after a failed install. When `mise install` fails it keeps the exit status and stderr of `mise ls --missing`; if that listing itself fails, the hook stops immediately with `ERROR: cannot list missing tools: … exited N` instead of reading empty output as success.
+- After the per-tool retries and npm fallbacks, the hook runs `mise install` once more as the final authority. Only a successful final run exits 0. A failed final run exits 1 and names what is still missing, or prints the final install error when no tool is reported missing — an empty missing list never implies success.
+- A tool the npm fallback satisfied but mise still reports is listed as `provided by the global npm fallback; mise still reports it missing` and the install still fails, because mise itself did not complete. Fix that tool's download or install it with `mise install <tool>`, then re-run.
 
 ### Stale ~/.zprofile shadows node
 
 - **2026-11-23:** An installer leftover `~/.zprofile` prepended a hardcoded Node 26.6.0 path and shadowed mise. That file is not managed. Mise shims own `node`. If `node` is not the mise binary, remove the stale `~/.zprofile` and check `mise which node`.
+
+### Neovim rewrote lazy-lock.json after apply
+
+- **Symptom:** right after an install or `chezmoi apply`, `~/.config/nvim/lazy-lock.json` no longer matches the repository copy — `chezmoi diff` shows plugin commits that the repo does not record, or plugins appear that the repo never added. On another run, apply restores the repository version and the change disappears.
+- **Cause:** the lockfile has two writers. lazy.nvim installs missing plugins at startup and rewrites `lazy-lock.json` with whatever commits it checked out, while chezmoi installs the repository copy. A machine still running an older `lazy.lua` (without `install.missing = false`), or a session where plugins were updated or installed manually, produces that drift.
+- **Fix:** apply the repository version and let the helper converge:
+
+  ```sh
+  chezmoi apply ~/.config/nvim/lazy-lock.json
+  dotfiles-nvim-lock status     # 0 identical, 3 lists the differing plugin names
+  dotfiles-nvim-lock restore    # check installed plugins out at the managed commits
+  ```
+
+- If the divergence was a deliberate `:Lazy update`, do not restore it: run `dotfiles-nvim-lock sync`, review, and commit the source lockfile instead.
+- Current configuration sets `install.missing = false`, so ordinary startup no longer writes the file. See [Neovim plugins and the managed lockfile](operations/nvim-plugins.md) for ownership, the update workflow, and the manual `:Lazy restore` / `:Lazy update` fallbacks.
 
 ### OpenCode automatic updates
 
@@ -130,6 +187,8 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
 - Git signing is only enabled when a key is explicitly configured (`GPG_KEY` or saved config) and locally present.
 - The gpg-preset systemd service only enables when `gpg --list-secret-keys` finds the configured key; otherwise the service is skipped.
+- Two stages matter. `dotfiles-migrate gpg-restore --apply` proves the key with a signed commit in a throwaway repository but writes no Git config. The `run_onchange_after_02-enable-gpg-preset` hook writes `commit.gpgsign = true` into the managed `~/.config/git/portable-signing.conf` and enables `gpg-sign-preset.service`; that hook is what activates signing.
+- On a fresh machine the **install hook wins**: after `chezmoi apply` with a configured, locally present key, signing is on even if you never ran `git config`. If the key is configured but absent locally, the hook leaves signing off; restore the key and re-apply.
 - Set `GPG_KEY` at install time (or in saved config) and ensure the secret key exists locally, then re-apply.
 
 ### `opencode` still launches OpenCode v1
@@ -235,3 +294,192 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - **Fix**: Ensure the preset script ran: `~/.local/bin/gpg-sign-preset`. Run it manually to verify.
 - **If keyring locked** (e.g., headless/SSH before graphical login): `secret-tool lookup service gpg-signing keygrip <grip>` will fail. Log in graphically, or unlock gnome-keyring with `gnome-keyring-daemon --unlock`.
 - **Verify signing works**: after preset, run `echo test | gpg --batch --sign -u C8B994F19E7D34D9` — should succeed with no prompt. Check `git log --show-signature` for "Good signature".
+
+### Migration archive will not download or unlock
+
+- **Symptom**: the Google Drive connector stops or returns a tiny HTML file above the large-file threshold, the direct URL opens a Google sign-in page, and `unzip` fails on the downloaded archive with `unsupported compression method 99`.
+- **Cause**: Drive serves large binaries behind a sign-in and virus-scan confirmation page, so the connector receives HTML instead of file bytes. Separately, Info-ZIP `unzip` cannot read WinZip AES entries, and `7z` is not installed by default.
+- **Fix**: download from a signed-in browser session, verify `stat -c '%s'` and `sha256sum` against the published size and digest, then unlock and stage in one pass. Full steps in [docs/operations/migration.md](operations/migration.md).
+- **Never** pass the archive password as an argument (`7z -p"$PW"`, `--passphrase "$PW"`): it appears in `ps`, in shell history, and in logs. Use a prompt or stdin, and `unset` the variable afterwards.
+
+### Migration staging restarted from the beginning
+
+- **Symptom**: an interrupted `dotfiles-migrate stage` starts extracting the first entry again, or the partial `<dest>/tree` looks complete but a later copy fails or misses files.
+- **Cause**: staging left no run status, so it could not distinguish a partial tree from a finished one and had to start over.
+- **Fix**: re-run the same archive with `--resume`:
+
+  ```sh
+  dotfiles-migrate stage "$ARCHIVE" "$HOME/migration/staging" --resume
+  ```
+
+  Read `<dest>/.dotfiles-migrate/status` and `error.txt` first. `started`, `extracted`, and `failed` are all safe to resume; `failed` means the tree is incomplete, so fix the reported cause before resuming. A different archive digest, or an already `validated` destination, is refused until you pass `--force`, which clears the staged tree and state. See [Staging the archive safely](operations/migration.md#staging-the-archive-safely).
+
+### Staging resume refuses a tree identity token
+
+- **Symptom**: `dotfiles-migrate stage <archive> <dest> --resume` exits 2 with
+  `refusing to replace ...: it already exists and is not a tree this tool owns`,
+  even though `.dotfiles-migrate/status` says `failed` and the archive digest matches.
+- **Cause**: the ownership marker records the archive, but the directory at
+  `<dest>/tree` is not the one this run created. A partial tree moved aside and a
+  different directory put in its place (or a copied state directory next to a fresh
+  tree) no longer carries the matching in-tree token
+  `<dest>/tree/.dotfiles-migrate-tree-id`, whose value must equal
+  `.dotfiles-migrate/tree-id`. The tool never validates or chmods such a tree.
+- **Fix**: keep the directory as it is and start again with `--force`, which moves
+  it to `<dest>/tree.replaced-<UTC-time>` without deleting it, or restore the tree
+  that belongs to this state. Nothing is repaired in place.
+
+### Staging resume refuses a recovery path or recovery directory
+
+- **Symptom**: `dotfiles-migrate stage <archive> <dest> --resume` exits 2 with
+  `refusing recovery path ...` or `refusing recovery directory ...: it is a symlink`.
+- **Cause**: a per-entry resume replays paths recorded in
+  `.dotfiles-migrate/progress.tsv`, and copies from the
+  `.dotfiles-migrate/extract.tmp` workspace. A path that is absolute, contains
+  `..`, begins with `-`, is not normalized, or is absent from the freshly rebuilt
+  member list could direct a create or copy outside `<dest>/tree`; a symlinked
+  workspace could redirect the same copy. Both are tampering, not ordinary
+  interruption.
+- **Fix**: inspect `.dotfiles-migrate/progress.tsv` and `extract.tmp`, then restart
+  with `--force` (which moves any existing tree aside without deleting it). The
+  tool validates every recorded path before copying anything, so a refused run
+  writes nothing outside the staging destination and leaves the tree unchanged.
+
+### Staging refuses a symlinked or malformed archive digest
+
+- **Symptom**: staging exits 2 with
+  `refusing staging state entry 'archive.sha256': it is not a regular file` or
+  `... it does not hold exactly one SHA-256 digest`.
+- **Cause**: `.dotfiles-migrate/archive.sha256` must be a regular file holding one
+  64-hex SHA-256 with optional surrounding whitespace. The value is echoed in
+  digest-mismatch diagnostics, so a symlink or malformed entry could leak
+  unrelated file content. The tool refuses it without printing the entry.
+- **Fix**: restore the recorded digest as a regular file, or reset the stage with
+  `--force`. Diagnose with `stage_status`/`stage_files` in the test harness rather
+  than reading the entry directly.
+
+### Neovim lock sync or restore refuses a malformed lockfile
+
+- **Symptom**: `dotfiles-nvim-lock sync` exits 1 with `cannot parse <path>: ...` and
+  does not copy; or `dotfiles-nvim-lock restore` exits 1 with
+  `could not install the managed lockfile before restoring plugins`.
+- **Cause**: `sync` parses both the live and managed lockfiles before deciding,
+  because an unparseable live file is not drift and would overwrite a valid
+  managed lock. `restore` copies the managed lockfile between its two nvim passes;
+  if that copy fails, it rolls the pre-run live lockfile back from the snapshot
+  instead of leaving a partial file.
+- **Fix**: repair the malformed lockfile (or run `dotfiles-nvim-lock status` to see
+  which file is unparseable), then re-run. A failed restore reports whether the
+  pre-run lockfile was restored; if it could not be, the kept snapshot path is
+  printed and must be moved back manually.
+
+### Merge-report conflict copies failed
+
+- **Symptom**: `merge-report` prints `could not copy the staged/live version of
+  <path>` and `copy failed`, and exits 3 even though every conflict has a rule.
+- **Cause**: both versions of a conflict are evidence, so a rule is not allowed to
+  resolve a path whose copy could not be written. A full or read-only conflicts
+  directory, or an unwritable path inside it, fails the copy. An output directory
+  that cannot be used at all is refused with exit 2 before any copy.
+- **Fix**: name a fresh, writable `--conflicts-dir` and re-run; the failed paths
+  stay in `Manual follow-up` until both copies exist. Re-check the copies with
+  `diff` before recording a rule.
+
+### Keyring empty after a restore
+
+- **Symptom**: `git commit -S` fails with `gpg: signing failed: No secret key`, or `gpg --list-secret-keys` prints nothing after the dotfiles were restored.
+- **Cause**: the backup included the key files but they were never imported into the live keyring. This is missing key material, not a signing-configuration problem; changing `commit.gpgsign` or `user.signingkey` does not create the key.
+- **Fix**: dry-run the restore, apply it, then rely on the probe's classified result:
+
+  ```sh
+  dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg"
+  dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg" --apply
+  git config --global user.signingkey "<fingerprint>"
+  ```
+
+  `--apply` prints only a classified result (`good signature`, `WARN` unsigned, or `FAIL`) and never the raw probe log. On a fresh machine the chezmoi hook enables `commit.gpgsign` after apply when the key is configured and present, so the manual `git config` is optional there. Full steps, including the disposable-repository check and existing-keyring handling, are in [GPG keyring restore and Git signing](operations/migration.md#gpg-keyring-restore-and-git-signing).
+
+### gh CLI returns HTTP 401 after a restore
+
+- **Symptom**: `gh` commands fail with `HTTP 401: Bad credentials`, or `gh auth status` reports `The token in .../hosts.yml is invalid`, right after the dotfiles were restored. `git push` over SSH still works, and a connected GitHub integration can still read the repository.
+- **Cause**: the saved CLI credential in `~/.config/gh/hosts.yml` is invalid, expired, or missing. It is not a repository permission problem, and it is not proof that the restore failed: the integration holds a separate authorization, so a working integration says nothing about the CLI token.
+- **Fix**: run the credential check; it separates a rejected token (exit 2) from an unreachable network (exit 3), and a credential copied into the staging directory is also exit 2:
+
+  ```sh
+  dotfiles-migrate verify --credentials
+  gh auth login -h github.com
+  gh auth status
+  ```
+
+  `gh auth login` needs a browser-capable session, and only a `FAIL saved token rejected by GitHub` calls for it. A `WARN api.github.com unreachable` row (exit 3) is a network problem, not a credential problem: logging in again cannot fix it. A `FAIL staged credential` row (exit 2) means a token, key, or `hosts.yml` sits inside the staging directory; remove it before sharing the backup. Full steps are in [Credential health after restore](operations/migration.md#credential-health-after-restore).
+
+### AgentMemory tools missing after a restore
+
+- **Symptom**: after restoring a machine, an agent session has no AgentMemory tools at all, and `systemctl --user is-active agentmemory.service` reports `inactive`. Memory works again in a later session.
+- **Cause**: three separate layers must line up, and a restore can leave any of them behind. The user service may be installed but not started; a started service may not have bound `localhost:3111` yet; and an agent host reads its MCP configuration only when a session starts, so a session that predates the registration never sees the tools.
+- **Fix**: check all three, then start a new session:
+
+  ```sh
+  dotfiles-migrate verify --agentmemory
+  systemctl --user status agentmemory.service
+  ```
+
+  The table separates the causes: `not active` is the service, `connection refused` with an active unit is the daemon or its startup, and `no agentmemory MCP entry` or `no recall response ... may predate` means the host registration or the session, not the service. `HTTP 401` on `/agentmemory/livez` is a healthy, protected service, not a failure.
+- **Order the unit operations**: install (restore the unit, for example with `chezmoi apply`), then `systemctl --user daemon-reload`, then `systemctl --user enable agentmemory.service`, then `systemctl --user start agentmemory.service`. Do not run `enable --now` before the unit file exists. Exit codes: `0` working, `3` partial (including an active but disabled unit), `2` installed and enabled but not answering.
+- **Note**: the unit is `Type=forking` with a 180-second start timeout, so re-check `status` before restarting it in a loop. Full steps are in [AgentMemory health after restore](operations/migration.md#agentmemory-health-after-restore).
+
+### Extraction rejected absolute symlinks
+
+- **Symptom**: staging stops on archive entries that are absolute symlinks, or the links land in the tree pointing at `/home/<old-user>/...` and break once the tree is copied to the new home.
+- **Cause**: the archive was made under a different account or home path. The links are absolute, so they still name the old home; they are not corrupt files.
+- **Fix**: rebase them in the staged tree, dry run first:
+
+  ```sh
+  dotfiles-migrate rebase-links "$HOME/migration/staging/tree" --old-home "/home/<old-user>"
+  dotfiles-migrate rebase-links "$HOME/migration/staging/tree" --old-home "/home/<old-user>" --apply
+  ```
+
+  Only links whose old-home target exists after the rewrite are changed; escaping, dangling, and cyclic targets are listed with a reason and left alone. Full rules are in [Symlink and path rebase](operations/migration.md#symlink-and-path-rebase).
+
+### Restored symlink points at a missing component
+
+- **Symptom**: after a restore, a link resolves to nothing, or a restore would re-enable `snapd` or another service the host no longer runs. Typical targets are gstack runtime support, the CUA Driver, or a legacy Snap path.
+- **Cause**: the archive did not carry that component, the component now installs somewhere else, or the service is retired on the target host. A link can be valid on the old machine and have no counterpart here.
+- **Fix**: inventory the staged tree before applying it:
+
+  ```sh
+  dotfiles-migrate inventory "$HOME/migration/staging/tree" --old-home "/home/<old-user>"
+  ```
+
+  Read `Manual follow-up`: a missing target means copy it from the old machine, install the package, or add `--map OLD=NEW`. A `retired` row marked `DO NOT ENABLE` means the entry must be removed or relinked, never enabled. Current OpenClaw and AgentMemory install layouts are recognised automatically. Full rules are in [Dependency and retired-service inventory](operations/migration.md#dependency-and-retired-service-inventory).
+
+### Restore found overlapping paths
+
+- **Symptom**: after a restore the live home still holds the old version of paths the
+  backup also carried, and you cannot tell which overlaps were identical, which were app
+  state, and which were real disagreements.
+- **Cause**: a restore never overwrites a live file blindly, so every overlap looks the
+  same from the outside. Classifying them needs a byte comparison before anything is
+  written, plus somewhere to keep both versions of a genuine difference.
+- **Fix**: run the read-only report before copying anything live:
+
+  ```sh
+  dotfiles-migrate merge-report "$HOME/migration/staging/tree" "$HOME" \
+    --conflicts-dir "${TMPDIR:-/tmp}/dotfiles-conflicts"
+  ```
+
+- Read `CLASS`: `IDENTICAL` overlaps need no decision, `NEW` paths are simply added,
+  `LOCAL-STATE` paths are machine state that must never be overwritten, and `CONFLICT` is
+  the only class that needs work. Each conflict keeps both versions as
+  `<conflicts-dir>/<relpath>.staged` and `<conflicts-dir>/<relpath>.live`; diff those two
+  files, then record the decision in a rules file (`identical`, `prefer-staged`,
+  `prefer-live`, `skip`) instead of editing the live tree by hand.
+- A conflicts directory inside the live root is refused with exit 2, and nothing is
+  created. With the default staging layout that means `--conflicts-dir` is required
+  whenever the live root is `$HOME`.
+- Exit 3 means at least one conflict is still unresolved; the `Manual follow-up` list names
+  each one and the two files to compare. Exit 0 means every conflict is resolved and
+  nothing was written to the live root.
+- Do not "fix" an unresolved conflict by deleting the live file or by copying the staged
+  tree over the home directory. Both discard the version the report just preserved. See
+  [Conflict report and merge rules](operations/migration.md#conflict-report-and-merge-rules).

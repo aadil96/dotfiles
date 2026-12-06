@@ -1,0 +1,4437 @@
+#!/usr/bin/env bash
+# dotfiles-migrate — offline helpers for the dotfiles migration runbook.
+#
+# This build implements `stage` (resumable validated archive extraction),
+# `rebase-links` (rewrite symlinks that point at a previous home directory),
+# `inventory` (required-target and retired-service report), `merge-report`
+# (identical/new/conflict classification with merge rules and both conflict
+# versions), `gpg-restore`, and `verify` (credential health and AgentMemory
+# health).
+#
+# Rules:
+#   - anything that changes files defaults to a dry run; --apply opts in.
+#     `stage` is the exception: it writes only inside its explicit <dest>.
+#   - never take a secret in argv; never print key material
+#   - exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe,
+#     3 partial (skips reported)
+set -euo pipefail
+
+# Everything this tool writes holds personal data or credentials: the staged
+# home tree, the payload of an encrypted backup, the copy of a replaced tree,
+# and conflict copies. Set the mask once, before anything is created, so no
+# write depends on the caller's umask.
+umask 077
+
+readonly PROG="${0##*/}"
+
+CLEANUP_PATHS=()
+
+cleanup() {
+  local path
+  for path in "${CLEANUP_PATHS[@]}"; do
+    [[ -n "${path}" ]] && rm -rf -- "${path}"
+  done
+}
+trap cleanup EXIT
+
+log() { printf '%s\n' "$*"; }
+warn() { printf '%s: warning: %s\n' "${PROG}" "$*" >&2; }
+
+die() {
+  local code="$1"
+  shift
+  printf '%s: error: %s\n' "${PROG}" "$*" >&2
+  exit "${code}"
+}
+
+require_cmd() {
+  local cmd
+  for cmd in "$@"; do
+    command -v "${cmd}" >/dev/null 2>&1 || die 1 "required command not found: ${cmd}"
+  done
+}
+
+# Wall-clock bound for probes. `timeout` is not on every host (macOS without
+# coreutils). A local command may run directly without it, but a network probe
+# must never run unbounded, so those callers report SKIP instead.
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_BIN="$(command -v timeout)"
+fi
+
+timeout_available() {
+  [[ -n "${TIMEOUT_BIN}" ]]
+}
+
+# Run a local command under the bound when one exists, otherwise directly.
+run_timeout() {
+  local seconds="$1"
+  shift
+  if [[ -n "${TIMEOUT_BIN}" ]]; then
+    "${TIMEOUT_BIN}" "${seconds}" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Portable lowercase. bash 3.2 (macOS /bin/bash) has no case-modification
+# parameter expansion, so tr does the work.
+to_lower() {
+  printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]'
+}
+
+# Strip anything that looks like a credential from text that is about to be
+# printed. Command output is never trusted to be token-free.
+redact() {
+  sed -E \
+    -e 's/(gh[pousr]_[A-Za-z0-9]{6,})/<redacted>/g' \
+    -e 's/(github_pat_[A-Za-z0-9_]{6,})/<redacted>/g' \
+    -e 's/([Aa]uthorization:).*/\1 <redacted>/'
+}
+
+# First non-empty line of some command output, redacted; safe for a table cell.
+first_line() {
+  printf '%s\n' "$1" | redact | sed -n '/[^[:space:]]/{p;q;}'
+}
+
+# Portable permission bits (GNU stat, then BSD stat).
+file_mode() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true
+}
+
+# Create one directory level with mode 0700. A symlink is refused rather than
+# followed, and an existing real directory is reused as-is. Never widens a mode.
+make_private_dir() {
+  local dir="$1"
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing ${dir}: it is a symlink"
+  fi
+  if [[ -e "${dir}" ]]; then
+    [[ -d "${dir}" ]] || die 1 "${dir} exists and is not a directory"
+    return 0
+  fi
+  mkdir -m 700 -- "${dir}" || die 1 "could not create ${dir}"
+}
+
+# GNU mv -T renames a source over a symlink itself instead of following a link
+# to a directory. Probe the behavior rather than parsing --help: help text is
+# localized and may be wrapped in formatting. `mv -fT src dst`, with dst a
+# symlink to a directory, leaves dst a regular file and the directory empty;
+# without -T the source is moved inside the directory. The test seam forces the
+# "unsupported" answer so the portable fallback is exercised.
+MV_HAS_T=0
+MV_HAS_T_PROBED=0
+mv_supports_target_dir() {
+  local base src dst target
+  if (( MV_HAS_T_PROBED == 0 )); then
+    MV_HAS_T_PROBED=1
+    if [[ "${DOTFILES_MIGRATE_TEST_NO_MV_T:-}" != 1 ]]; then
+      base="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-mvt.XXXXXX" 2>/dev/null)" || {
+        return 1
+      }
+      src="${base}/src"
+      dst="${base}/dst"
+      target="${base}/target"
+      mkdir -- "${target}" 2>/dev/null || true
+      if printf 'probe\n' >"${src}" \
+        && ln -s -- "${target}" "${dst}" \
+        && mv -fT -- "${src}" "${dst}" 2>/dev/null \
+        && [[ -f "${dst}" && ! -L "${dst}" ]] \
+        && [[ -z "$(ls -A -- "${target}" 2>/dev/null)" ]]; then
+        MV_HAS_T=1
+      fi
+      rm -rf -- "${base}"
+    fi
+  fi
+  (( MV_HAS_T ))
+}
+
+# BSD mv -h renames a source over a symlink instead of following it. GNU mv has
+# no -h, so probe by actually moving a file onto a probe symlink; a build that
+# rejects the flag leaves both entries in place. The test seam forces the
+# "unsupported" answer so the refusal branch is exercised on any host.
+MV_HAS_H=0
+MV_HAS_H_PROBED=0
+mv_supports_no_dereference() {
+  local base src dst
+  if (( MV_HAS_H_PROBED == 0 )); then
+    MV_HAS_H_PROBED=1
+    if [[ "${DOTFILES_MIGRATE_TEST_NO_MV_H:-}" != 1 ]]; then
+      base="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-mvh.XXXXXX" 2>/dev/null)" || {
+        return 1
+      }
+      src="${base}/src"
+      dst="${base}/dst"
+      if printf 'probe\n' >"${src}" \
+        && ln -s -- "probe-old" "${dst}" \
+        && mv -fh -- "${src}" "${dst}" 2>/dev/null \
+        && [[ -f "${dst}" && ! -L "${dst}" ]] \
+        && [[ "$(cat -- "${dst}" 2>/dev/null)" == "probe" ]]; then
+        MV_HAS_H=1
+      fi
+      rm -rf -- "${base}"
+    fi
+  fi
+  (( MV_HAS_H ))
+}
+
+# True when directory $1 exists and holds at least one entry.
+dir_has_entries() {
+  local dir="$1"
+  [[ -d "${dir}" ]] || return 1
+  [[ -n "$(ls -A -- "${dir}" 2>/dev/null)" ]]
+}
+
+# True when $2 resolves to a path inside directory $1.
+path_within() {
+  local parent child
+  parent="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  child="$(cd "$(dirname "$2")" 2>/dev/null && pwd -P)" || return 1
+  [[ "${child}/$(basename "$2")" == "${parent}/"* ]]
+}
+
+# Textual absolute-path normalization. Collapses //, . and .., never touches
+# the filesystem, and never follows a symlink. Returns 1 when a '..' would climb
+# above / and 2 when the input is not absolute.
+norm_abs() {
+  local input="$1" out="" part old_ifs="${IFS}"
+  local -a parts=() stack=()
+  [[ "${input}" == /* ]] || return 2
+  IFS='/'
+  read -r -a parts <<< "${input}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    case "${part}" in
+      '' | .) ;;
+      ..)
+        [[ "${#stack[@]}" -gt 0 ]] || return 1
+        unset "stack[$(( ${#stack[@]} - 1 ))]"
+        ;;
+      *) stack+=("${part}") ;;
+    esac
+  done
+  if [[ "${#stack[@]}" -gt 0 ]]; then
+    for part in "${stack[@]}"; do
+      out+="/${part}"
+    done
+  fi
+  printf '%s\n' "${out:-/}"
+}
+
+# True when absolute path $1 is $2 or sits under it. Textual: no symlink is
+# followed, so this answers "does the string agree with the layout".
+path_is_under() {
+  local path="$1" base="$2"
+  [[ -n "${base}" ]] || return 1
+  [[ "${path}" == "${base%/}" || "${path}" == "${base%/}/"* ]]
+}
+
+# Print the part of $1 below $2 ("" when they are equal).
+path_suffix() {
+  local path="$1" base="$2" stem
+  stem="${base%/}"
+  if [[ -z "${stem}" ]]; then
+    printf '%s\n' "${path#/}"
+  elif [[ "${path}" == "${stem}" ]]; then
+    printf '\n'
+  else
+    printf '%s\n' "${path#"${stem}/"}"
+  fi
+}
+
+# Map an absolute path under a home directory onto its place in a staged tree,
+# whose root holds the home directory's contents.
+home_to_tree() {
+  local root="$1" home="$2" abs="$3" suffix
+  path_is_under "${abs}" "${home}" || return 1
+  suffix="$(path_suffix "${abs}" "${home}")"
+  if [[ -z "${suffix}" ]]; then
+    printf '%s\n' "${root}"
+  else
+    printf '%s/%s\n' "${root%/}" "${suffix}"
+  fi
+}
+
+usage() {
+  cat <<'EOF'
+Usage: dotfiles-migrate <command> [options]
+
+Offline helpers for the dotfiles migration runbook. Anything that changes
+files defaults to a dry run; pass --apply to execute. `stage` is the exception:
+it writes only inside its explicit <dest> and needs no --apply.
+
+Commands:
+  gpg-restore <backup-dir> [--apply] [--force] [--gnupg-home DIR]
+      Import GPG secret keys (*.asc, *.gpg, *.key) from <backup-dir> into
+      $GNUPGHOME (default $HOME/.gnupg), enforce keyring permissions, then
+      prove signing works with a normal commit in a disposable repository
+      using the fingerprint the import reported, never the first one in the
+      keyring. Refuses (exit 2) when the target keyring cannot be inspected,
+      when it already holds secret keys and --force is absent, or when the
+      backup imports no secret key at all. Never reads a passphrase from argv
+      or prints key material.
+
+  verify [--credentials] [--agentmemory] [--staging-dir DIR] [--mcp-cmd CMD]
+      Post-restore health check. Without a group flag it runs every group.
+      --credentials  GitHub CLI credential state (rejected token vs
+                     unreachable network), the saved credential file's
+                     permissions and staging overlap, Git identity, and a
+                     signed commit in a disposable repository.
+      --agentmemory  agentmemory.service state, the local /agentmemory/livez
+                     endpoint, and an MCP recall when a client is configured.
+      --staging-dir  scan this directory for credential-bearing paths
+                     (.config/gh/hosts.yml, .ssh/id_* and .ssh/*_key,
+                     .gnupg/private-keys-v1.d/*, .aws/credentials, .netrc,
+                     .docker/config.json). A hit is reported and exits 2:
+                     the credential would be copied into a shared backup.
+                     Only metadata is read; a symlink is reported by target.
+      --mcp-cmd      explicit MCP client command for the recall probe.
+      Never prints a token, a key, or an auth header.
+      Exit codes: 0 all good, 2 a definitively invalid credential, a
+      credential inside the staging directory, or an installed AgentMemory
+      service that does not answer, 3 partial (warnings or skipped checks).
+
+  stage <archive> <dest> [--resume] [--force]
+      Validate an archive and extract it into <dest>/tree. This command is
+      inherently a write operation, but every write is confined to <dest>;
+      it does not use --apply. Status, the archive digest, the manifest, and
+      progress live in <dest>/.dotfiles-migrate.
+      --resume  continue an interrupted stage whose recorded digest matches
+                this archive (status started, extracted, or failed) and whose
+                tree identity token matches the one recorded in the state
+                directory.
+      --force   replace an existing stage, including a validated one or one
+                from a different archive. The existing tree (owned or foreign)
+                is never deleted: it is renamed to
+                <dest>/tree.replaced-<UTC time> before state is written.
+      Any existing <dest>/tree entry (directory, file, symlink, or dangling
+      symlink) is only replaced when .dotfiles-migrate/tree-owned records the
+      same archive digest and the tree carries the recorded identity token
+      (a random value stored in .dotfiles-migrate/tree-id and in
+      <dest>/tree/.dotfiles-migrate-tree-id). Anything else is refused (exit 2)
+      and left untouched, so unrelated content is never validated or lost; the
+      refusal creates no state. A corrupt or unsafe archive fails before any
+      existing tree is moved or deleted. Everything written is private: state
+      and tree directories 0700, staged files 0600.
+      Refuses (exit 2) when <dest> is $HOME or a parent of $HOME, when the
+      archive is encrypted, when it contains unsafe entries, when status or
+      errors would be written through a symlinked .dotfiles-migrate, or when
+      free space is insufficient. Never writes outside <dest>.
+
+  rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
+      Classify every symlink in a staged tree and rewrite the ones that point
+      into a previous home directory. <root> is the tree produced by `stage`;
+      --new-home defaults to $HOME. Each link is classified textually, without
+      following it, and prints as LINK | OLD TARGET | ACTION | REASON:
+        preserve  a relative link inside the tree, a target already under the
+                  new home that exists, or an absolute target outside both
+                  homes that exists on this host
+        rewrite   a target under --old-home whose rewritten path exists in the
+                  staged tree or on this host
+        skip      an escaping, dangling, cyclic, or undecided target, with the
+                  reason printed
+      --old-home is required when absolute targets outside the new home are
+      present; without it they are reported as needing a decision. Dry run by
+      default; --apply replaces only rewritten links, creating the new link
+      under a temporary name in the same directory and renaming it over the
+      old one. Refuses (exit 2) when <root> is $HOME or a parent of it.
+      Exit codes: 0 every link classified, 3 a link was skipped or undecided.
+
+  inventory <root> [--old-home PATH] [--new-home PATH] [--map OLD=NEW]...
+      Read-only required-target report for a staged tree. Every symlink target
+      is resolved against the staged tree and this host, grouped by component
+      (gstack, CUA Driver, legacy Snap, OpenClaw, AgentMemory, other), and
+      printed as REQUIRED TARGET | STATUS | NOTE. Supported replacement
+      layouts (current mise and AgentMemory installs) and --map prefix
+      mappings satisfy an old path instead of reporting it missing. Links and
+      unit files that would re-enable a retired service are marked
+      DO NOT ENABLE. Nothing is enabled, started, or written.
+      Exit codes: 0 every target resolves, 3 a target is missing or a retired
+      service is referenced.
+
+  merge-report <staged> <live> [--conflicts-dir DIR] [--rules FILE] [--new-home PATH] [--protect DIR]...
+      Read-only conflict report for a staged tree against a live root. Every
+      overlapping path (regular files and symlinks) is classified as
+        NEW        absent live; the restore would add it
+        IDENTICAL  same content, or the same symlink target
+        CONFLICT   type mismatch, or differing content or link target
+        LOCAL-STATE machine-local state that must never be proposed for
+                    overwrite; listed separately and never copied
+      Live-only paths are out of scope and reported only as a count.
+      No live symlink is dereferenced: a live entry that is a symlink is
+      compared by its target text and reproduced as a symlink, and a live path
+      reached through a symlink component is classified from that link's target
+      text without reading the external target.
+      --conflicts-dir DIR  Where both versions of a conflict are kept as
+                    <relpath>.staged and <relpath>.live. Defaults to
+                    <staged>/../conflicts. The directory must be new or empty
+                    and no component of its path may be a symlink; it is
+                    created mode 0700 and the copies are written mode 0600.
+                    Must not be inside <live>.
+      --rules FILE  Lines of '<path-or-glob><TAB><rule>' with rule one of
+                    identical, prefer-staged, prefer-live, skip. An exact path
+                    wins over a glob; otherwise the first match wins. A rule
+                    only changes the report and the exit code: nothing is ever
+                    written to the live root.
+      --new-home PATH  The home the staged tree will be restored into
+                    (default: <live>). A staged absolute symlink under this
+                    path equals a live absolute symlink at the same relative
+                    place under <live>.
+      --protect DIR  Also treat <DIR> as machine-local state. Repeatable.
+                    Absolute paths are mapped under <live> or --new-home.
+      Nothing under <live> is created, modified, or deleted.
+      Exit codes: 0 no unresolved conflict, 2 refused (a conflicts directory
+      inside the live root, not new or empty, or reached through a symlink, or
+      a conflict copy that cannot be written at all), 3 an unresolved conflict
+      remains or a conflict copy could not be written.
+
+Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
+EOF
+}
+
+# --- keyring inspection ------------------------------------------------------
+#
+# The listing is run once per decision and its stdout is kept apart from its
+# exit status, so a failed or unparseable listing is never mistaken for an
+# empty keyring. Primary keys (sec) and subkeys (ssb) are tracked separately: a
+# subkey fingerprint is not an identity that can be configured for signing, so
+# it is never used for the "existing keys" decision or the signing identity.
+
+GPG_LIST_OUT=""
+GPG_LIST_RC=0
+GPG_SEC_FPRS=()
+GPG_SSB_FPRS=()
+
+# Run `gpg --list-secret-keys` exactly once. Sets GPG_LIST_OUT and GPG_LIST_RC.
+gpg_list_secret_keys() {
+  local home="$1" out rc=0
+  out="$(gpg --homedir "${home}" --batch --with-colons --list-secret-keys 2>/dev/null)" \
+    || rc=$?
+  GPG_LIST_OUT="${out}"
+  GPG_LIST_RC="${rc}"
+}
+
+# Split a colon listing into primary (sec) and subkey (ssb) fingerprints. Sets
+# GPG_SEC_FPRS and GPG_SSB_FPRS. Returns 1 when the listing cannot be parsed: a
+# key record without a fingerprint, or a line that is not a colon record.
+gpg_parse_secret_listing() {
+  local output="$1" parsed kind fpr
+  GPG_SEC_FPRS=()
+  GPG_SSB_FPRS=()
+  [[ -n "${output}" ]] || return 0
+  parsed="$(printf '%s\n' "${output}" | awk -F: '
+    $1 == "sec" || $1 == "sec#" { pending = "sec"; next }
+    $1 == "ssb" || $1 == "ssb#" { pending = "ssb"; next }
+    $1 == "fpr" {
+      if (pending == "" || $10 == "") { bad = 1; next }
+      print pending "\t" $10
+      pending = ""
+      next
+    }
+    { if (NF < 2) bad = 1 }
+    END { if (pending != "") bad = 1; if (bad) exit 3 }
+  ')" || return 1
+  while IFS=$'\t' read -r kind fpr; do
+    [[ -n "${kind}" && -n "${fpr}" ]] || continue
+    case "${kind}" in
+      sec) GPG_SEC_FPRS+=("${fpr}") ;;
+      ssb) GPG_SSB_FPRS+=("${fpr}") ;;
+    esac
+  done <<< "${parsed}"
+  return 0
+}
+
+# True when the keyring directory holds keyring files at all. Metadata only: gpg
+# is not started, so a read-only report never initializes a keyring.
+keyring_looks_initialized() {
+  local home="$1"
+  [[ -d "${home}" && -r "${home}" && -x "${home}" ]] || return 1
+  compgen -G "${home}/private-keys-v1.d/*" >/dev/null 2>&1 && return 0
+  compgen -G "${home}/pubring.*" >/dev/null 2>&1 && return 0
+  compgen -G "${home}/secring.*" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# True when the keyring directory holds secret-key files. Metadata only, for the
+# same reason: verify must not create common.conf or trustdb.gpg on a host that
+# has never held a key.
+keyring_has_secret_files() {
+  local home="$1"
+  [[ -d "${home}" && -r "${home}" && -x "${home}" ]] || return 1
+  compgen -G "${home}/private-keys-v1.d/*.key" >/dev/null 2>&1 && return 0
+  compgen -G "${home}/secring.*" >/dev/null 2>&1 && return 0
+  return 1
+}
+
+# Inspect one keyring without creating it. Fills GPG_SEC_FPRS/GPG_SSB_FPRS and
+# returns 1 when the keyring exists but cannot be inspected (gpg failed, or the
+# listing could not be parsed), so callers refuse instead of failing open.
+gpg_inspect_secret_keyring() {
+  local home="$1"
+  GPG_LIST_OUT=""
+  GPG_LIST_RC=0
+  GPG_SEC_FPRS=()
+  GPG_SSB_FPRS=()
+  # An absent keyring is definitively empty. One that exists but cannot be read
+  # is an inspection failure, not an empty keyring.
+  [[ -e "${home}" ]] || return 0
+  [[ -d "${home}" && -r "${home}" && -x "${home}" ]] || return 1
+  keyring_looks_initialized "${home}" || return 0
+  gpg_list_secret_keys "${home}"
+  (( GPG_LIST_RC == 0 )) || return 1
+  gpg_parse_secret_listing "${GPG_LIST_OUT}"
+}
+
+# Restrict the keyring to the permissions GPG expects for private material.
+harden_keyring() {
+  local home="$1" path
+  chmod 700 "${home}"
+  if [[ -d "${home}/private-keys-v1.d" ]]; then
+    chmod 700 "${home}/private-keys-v1.d"
+    for path in "${home}/private-keys-v1.d/"*.key; do
+      [[ -f "${path}" ]] && chmod 600 "${path}"
+    done
+  fi
+  for path in "${home}/pubring."* "${home}/secring."* "${home}/trustdb."* "${home}/"*.gpg; do
+    [[ -f "${path}" ]] && chmod 600 "${path}"
+  done
+}
+
+# Prove that a key can make a normal signed commit. Uses a scratch repository
+# and command-local config only; the user's repos and global config are
+# untouched.
+#
+# Every command runs under an allowlisted environment (env -i), so nothing the
+# caller exported can reach it: GIT_DIR and the other repository pointers,
+# GIT_CONFIG_COUNT/GIT_CONFIG_KEY_*/GIT_CONFIG_VALUE_* (which would inject config
+# without a file), and GIT_TRACE* (which would write a trace file). Only PATH,
+# HOME, TMPDIR, GNUPGHOME, the locale, and the explicit global/system config
+# diversion are passed.
+#
+# Nothing is logged: stdout and stderr of every command are discarded. The
+# verdict comes from git's exit status and from GnuPG's status records
+# (`git verify-commit --raw` forwards them), which are read in memory.
+#
+# The step about to run is written to $3 so a failure is classified without ever
+# printing command output. Returns 0 with a GOODSIG record, 2 when the commit was
+# made but no good signature was reported, and any other status when a command
+# failed.
+signing_probe_work() {
+  local repo="$1" fingerprint="$2" step_file="$3" gnupg_home="$4"
+  local probe_home="${repo}/home" probe_tmp="${repo}/tmp" status_stream="" verify_rc=0
+  local -a git_safe=(git
+    -c core.hooksPath=/dev/null
+    -c init.templateDir=
+    -c commit.gpgsign=true
+    -c user.name=dotfiles-migrate
+    -c user.email=dotfiles-migrate@localhost
+    -c user.signingkey="${fingerprint}"
+    -c gpg.program=gpg)
+  local -a probe_env=(env -i
+    "PATH=${PATH:-/usr/local/bin:/usr/bin:/bin}"
+    "HOME=${probe_home}"
+    "TMPDIR=${probe_tmp}"
+    "GNUPGHOME=${gnupg_home}"
+    LC_ALL=C
+    LANG=C
+    GIT_CONFIG_GLOBAL=/dev/null
+    GIT_CONFIG_SYSTEM=/dev/null)
+
+  mkdir -p "${probe_home}" "${probe_tmp}" || return 1
+
+  printf 'init\n' > "${step_file}" || return 3
+  "${probe_env[@]}" "${git_safe[@]}" -C "${repo}" init -q >/dev/null 2>&1 || return $?
+
+  printf 'marker\n' > "${step_file}" || return 3
+  printf 'dotfiles-migrate signing verification\n' > "${repo}/marker.txt" || return 1
+
+  printf 'add\n' > "${step_file}" || return 3
+  "${probe_env[@]}" "${git_safe[@]}" -C "${repo}" add marker.txt >/dev/null 2>&1 || return $?
+
+  printf 'commit\n' > "${step_file}" || return 3
+  "${probe_env[@]}" "${git_safe[@]}" -C "${repo}" commit -S -q \
+    -m "dotfiles-migrate: verify signing key" >/dev/null 2>&1 || return $?
+
+  printf 'verify\n' > "${step_file}" || return 3
+  # stderr carries the GnuPG status records; stdout is discarded. Capturing the
+  # stream in memory keeps git's own exit status, so "unsigned" (git ran, no
+  # GOODSIG) is distinct from "failed" (a command did not run).
+  status_stream="$("${probe_env[@]}" "${git_safe[@]}" -C "${repo}" \
+    verify-commit --raw HEAD 2>&1 >/dev/null)" || verify_rc=$?
+
+  if (( verify_rc == 0 )) && [[ "${status_stream}" == *"[GNUPG:] GOODSIG "* ]]; then
+    printf 'done\n' > "${step_file}" || return 3
+    return 0
+  fi
+  return 2
+}
+
+# Fills SIGN_RESULT (good|unsigned|failed) and SIGN_DETAIL. No probe output is
+# printed or kept: it may hold key, path, or host detail.
+signing_probe() {
+  local fingerprint="$1" repo step_file rc=0 step=""
+  local gnupg_home="${GNUPGHOME:-${HOME}/.gnupg}"
+  SIGN_RESULT="failed"
+  SIGN_DETAIL=""
+  repo="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-verify.XXXXXX")" \
+    || die 1 "could not create a temporary directory"
+  CLEANUP_PATHS+=("${repo}")
+  step_file="${repo}/probe.step"
+
+  signing_probe_work "${repo}" "${fingerprint}" "${step_file}" "${gnupg_home}" || rc=$?
+
+  case "${rc}" in
+    0)
+      SIGN_RESULT=good
+      SIGN_DETAIL="good signature from a disposable repository (GnuPG GOODSIG)"
+      return 0
+      ;;
+    2)
+      SIGN_RESULT=unsigned
+      SIGN_DETAIL="commit made but no GnuPG GOODSIG record was reported"
+      return 0
+      ;;
+  esac
+
+  step="$(head -n 1 "${step_file}" 2>/dev/null || true)"
+  SIGN_RESULT=failed
+  SIGN_DETAIL="signing probe failed at ${step:-startup} (git exit ${rc})"
+  return 1
+}
+
+# gpg-restore wrapper: a failed or unsigned probe must stop the restore.
+verify_signing() {
+  local fingerprint="$1"
+  if signing_probe "${fingerprint}" && [[ "${SIGN_RESULT}" == good ]]; then
+    log "Signing verification: good signature (disposable repository)"
+    return 0
+  fi
+
+  if [[ "${SIGN_RESULT}" == unsigned ]]; then
+    warn "git log --show-signature did not report a good signature"
+  else
+    warn "signing verification failed: ${SIGN_DETAIL}"
+  fi
+  die 2 "signing verification failed; do not enable commit.gpgsign"
+}
+
+# Fingerprints from IMPORT_OK status records that carried secret-key material,
+# in import order and de-duplicated.
+IMPORT_SECRET_FPRS=()
+
+import_secret_fpr_add() {
+  local needle="$1" item
+  for item in ${IMPORT_SECRET_FPRS[@]+"${IMPORT_SECRET_FPRS[@]}"}; do
+    [[ "${item}" == "${needle}" ]] && return 0
+  done
+  IMPORT_SECRET_FPRS+=("${needle}")
+}
+
+cmd_gpg_restore() {
+  local backup_dir="" apply=0 force=0 gnupg_home="${GNUPGHOME:-}" file
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --apply) apply=1 ;;
+      --force) force=1 ;;
+      --gnupg-home)
+        [[ "$#" -ge 2 ]] || die 1 "--gnupg-home requires a directory argument"
+        gnupg_home="$2"
+        shift
+        ;;
+      --gnupg-home=*) gnupg_home="${1#*=}" ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          [[ -z "${backup_dir}" ]] || die 1 "unexpected argument: $1"
+          backup_dir="$1"
+          shift
+        done
+        break
+        ;;
+      -*)
+        die 1 "unknown option: $1"
+        ;;
+      *)
+        [[ -z "${backup_dir}" ]] || die 1 "unexpected argument: $1"
+        backup_dir="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${backup_dir}" ]] \
+    || die 1 "usage: ${PROG} gpg-restore <backup-dir> [--apply] [--force] [--gnupg-home DIR]"
+  [[ -d "${backup_dir}" ]] || die 1 "backup directory not found: ${backup_dir}"
+  [[ -n "${gnupg_home}" ]] || gnupg_home="${HOME}/.gnupg"
+
+  local -a key_files=()
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] && key_files+=("${file}")
+  done < <(find "${backup_dir}" -mindepth 1 -maxdepth 1 -type f \
+    \( -name '*.asc' -o -name '*.gpg' -o -name '*.key' \) -print | LC_ALL=C sort)
+
+  if [[ "${#key_files[@]}" -eq 0 ]]; then
+    die 1 "no key files (*.asc, *.gpg, *.key) found in ${backup_dir}"
+  fi
+
+  local -a unreadable=()
+  for file in "${key_files[@]}"; do
+    [[ -r "${file}" ]] || unreadable+=("${file}")
+  done
+  if [[ "${#unreadable[@]}" -gt 0 ]]; then
+    warn "refusing to import: unreadable key file(s):"
+    for file in "${unreadable[@]}"; do
+      warn "  ${file}"
+    done
+    exit 2
+  fi
+
+  require_cmd gpg
+
+  # One listing decides whether the target keyring already holds secret keys. A
+  # failed or unparseable listing must refuse: treating it as empty would import
+  # over key material this command could not see. Only primary (sec) keys count.
+  if ! gpg_inspect_secret_keyring "${gnupg_home}"; then
+    die 2 "cannot inspect the target keyring; refusing to import (${gnupg_home})"
+  fi
+
+  local -a existing=(${GPG_SEC_FPRS[@]+"${GPG_SEC_FPRS[@]}"})
+
+  if [[ "${#existing[@]}" -gt 0 ]]; then
+    warn "target keyring already contains secret keys (${gnupg_home}):"
+    for file in "${existing[@]}"; do
+      warn "  ${file}"
+    done
+    if (( force == 0 )); then
+      warn "refusing to import without --force; no changes made"
+      exit 2
+    fi
+    warn "--force set: importing may replace the key material for the fingerprint(s) above"
+  fi
+
+  if (( apply == 0 )); then
+    if [[ -d "${gnupg_home}" ]]; then
+      log "Target keyring: ${gnupg_home}"
+    else
+      log "Target keyring: ${gnupg_home} (will be created)"
+    fi
+    log "Key file(s) to import (${#key_files[@]}):"
+    for file in "${key_files[@]}"; do
+      log "  ${file}"
+    done
+    log "DRY-RUN: no changes made. Re-run with --apply to import and verify signing."
+    exit 0
+  fi
+
+  require_cmd git
+  mkdir -p "${gnupg_home}"
+  chmod 700 "${gnupg_home}"
+
+  # The import status is read from a dedicated fd so the signing identity is the
+  # key that was actually imported, not whatever the keyring lists first. The
+  # file holds GnuPG status records only, is created 0600, parsed, and deleted in
+  # this block: nothing from gpg's own output is kept or printed.
+  local import_log import_rc=0 import_flags import_fpr
+  import_log="$(mktemp "${TMPDIR:-/tmp}/dotfiles-migrate-import.XXXXXX")" \
+    || die 1 "could not create a temporary file"
+  chmod 600 "${import_log}" || die 1 "could not restrict ${import_log}"
+  CLEANUP_PATHS+=("${import_log}")
+  IMPORT_SECRET_FPRS=()
+
+  for file in "${key_files[@]}"; do
+    log "Importing ${file}"
+    import_rc=0
+    gpg --homedir "${gnupg_home}" --batch --status-fd 3 --import "${file}" \
+      >/dev/null 2>/dev/null 3>"${import_log}" || import_rc=$?
+    if (( import_rc != 0 )); then
+      die 1 "import failed: ${file} (gpg exit ${import_rc})"
+    fi
+    # Only IMPORT_OK records carrying secret-key material count; a public key
+    # import reports IMPORT_OK too and must not be treated as a secret key.
+    while IFS=$'\t' read -r import_flags import_fpr; do
+      [[ "${import_flags}" =~ ^[0-9]+$ ]] || continue
+      (( import_flags & 16 )) || continue
+      [[ -n "${import_fpr}" ]] || continue
+      import_secret_fpr_add "${import_fpr}"
+    done < <(awk '$1 == "[GNUPG:]" && $2 == "IMPORT_OK" { print $3 "\t" $4 }' "${import_log}")
+    rm -f -- "${import_log}" || die 1 "could not remove ${import_log}"
+  done
+
+  harden_keyring "${gnupg_home}"
+
+  if ! gpg_inspect_secret_keyring "${gnupg_home}"; then
+    die 2 "cannot inspect ${gnupg_home} after the import; refusing to claim success"
+  fi
+  local -a restored=(${GPG_SEC_FPRS[@]+"${GPG_SEC_FPRS[@]}"})
+
+  # The verification identity is the imported secret primary key: a matching
+  # fingerprint in the ring, chosen from the import status rather than from the
+  # listing order. A public-only backup imports successfully but cannot sign.
+  local verify_fpr="" imported candidate
+  for imported in ${IMPORT_SECRET_FPRS[@]+"${IMPORT_SECRET_FPRS[@]}"}; do
+    for candidate in ${restored[@]+"${restored[@]}"}; do
+      if [[ "${candidate}" == "${imported}" ]]; then
+        verify_fpr="${candidate}"
+        break
+      fi
+    done
+    [[ -n "${verify_fpr}" ]] && break
+  done
+  if [[ -z "${verify_fpr}" ]]; then
+    die 2 "no secret key imported from ${backup_dir}; a public-only import cannot sign and was not verified"
+  fi
+
+  log "Secret key(s) in ${gnupg_home}:"
+  for file in "${restored[@]}"; do
+    log "  ${file}"
+  done
+
+  log "Signing key: ${verify_fpr}"
+  export GNUPGHOME="${gnupg_home}"
+  verify_signing "${verify_fpr}"
+
+  log ""
+  log "Enable signing only after checking the fingerprint above:"
+  log "  git config --global user.signingkey ${verify_fpr}"
+  log "  git config --global commit.gpgsign true"
+}
+
+# --- verify ------------------------------------------------------------------
+
+GH_PROBE_TIMEOUT=10
+HTTP_TIMEOUT=5
+AM_UNIT="agentmemory.service"
+AM_URL="http://localhost:3111/agentmemory/livez"
+
+VERIFY_ROWS=()
+VERIFY_NEXT=()
+VERIFY_OK=0
+VERIFY_WARN=0
+VERIFY_FAIL=0
+VERIFY_SKIP=0
+VERIFY_HARD=0
+
+SIGN_RESULT=""
+SIGN_DETAIL=""
+
+GH_OUT=""
+GH_RC=0
+SYS_OUT=""
+SYS_RC=0
+HTTP_CODE=""
+HTTP_RC=0
+
+# Append one row to the verification table. A row is "name|status|detail"; '|'
+# is folded out of the detail so the table stays parseable.
+record_check() {
+  local name="$1" status="$2" detail="${3//|//}"
+  detail="${detail//$'\n'/ }"
+  VERIFY_ROWS+=("${name}|${status}|${detail}")
+  case "${status}" in
+    OK) VERIFY_OK=$((VERIFY_OK + 1)) ;;
+    WARN) VERIFY_WARN=$((VERIFY_WARN + 1)) ;;
+    FAIL) VERIFY_FAIL=$((VERIFY_FAIL + 1)) ;;
+    SKIP) VERIFY_SKIP=$((VERIFY_SKIP + 1)) ;;
+  esac
+}
+
+record_next() { VERIFY_NEXT+=("$1"); }
+
+print_verify_table() {
+  local row name status detail
+  log ""
+  printf '%-22s | %-6s | %s\n' "CHECK" "STATUS" "DETAIL"
+  printf '%s\n' "-----------------------+--------+---------------------------------------"
+  if [[ "${#VERIFY_ROWS[@]}" -gt 0 ]]; then
+    for row in "${VERIFY_ROWS[@]}"; do
+      IFS='|' read -r name status detail <<< "${row}"
+      printf '%-22s | %-6s | %s\n' "${name}" "${status}" "${detail}"
+    done
+  fi
+  log ""
+  printf 'Summary: %d ok, %d warn, %d fail, %d skip\n' \
+    "${VERIFY_OK}" "${VERIFY_WARN}" "${VERIFY_FAIL}" "${VERIFY_SKIP}"
+}
+
+# Classify an API probe result by the evidence it carries, never by advisory
+# text. `rejected` means a server response with HTTP 401 came back.
+# `offline` means the request itself failed before a server answered. Anything
+# else, including a local refusal such as "Bad credentials" with no HTTP status,
+# is `unknown`: only a response proves rejection.
+classify_api_evidence() {
+  local text
+  text="$(to_lower "$1")"
+  case "${text}" in
+    *"http 401"* | *"http/1.0 401"* | *"http/1.1 401"* | *"http/2 401"* | *"http/2.0 401"* | *"401 unauthorized"* | *"401 bad credentials"*)
+      printf 'rejected\n'
+      ;;
+    *"dial tcp"* | *"no such host"* | *"i/o timeout"* | *"timed out"* | *"timeout"* | *"connection refused"* | *"network is unreachable"* | *"tls handshake"* | *"proxyconnect"* | *"resolve host"* | *"name resolution"*)
+      printf 'offline\n'
+      ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+gh_run() {
+  GH_RC=0
+  # Pinned to github.com, so a credential stored for another host cannot answer
+  # for this one.
+  GH_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" env GH_HOST=github.com gh "$@" 2>&1)" || GH_RC=$?
+}
+
+# Token presence is a local fact: the exit status of `gh auth token` answers it,
+# and its output (the token itself) is discarded rather than captured or shown.
+gh_token_present() {
+  local rc=0
+  run_timeout "${GH_PROBE_TIMEOUT}" env GH_HOST=github.com \
+    gh auth token -h github.com >/dev/null 2>&1 || rc=$?
+  (( rc == 0 ))
+}
+
+sys_run() {
+  SYS_RC=0
+  SYS_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" systemctl "$@" 2>&1)" || SYS_RC=$?
+}
+
+# `gh` and `curl` stubs may print anything; keep a secret out of the table.
+# The saved credential lives in hosts.yml, so this path is not secret itself.
+gh_hosts_file() {
+  printf '%s/hosts.yml\n' "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/gh}"
+}
+
+# Paths that carry a credential when they appear in a staged tree. A staging
+# directory is meant to become a shared backup, so a copy of any of these there
+# is a leak. Only metadata is used: no file is opened, and a symlink is read as
+# text (its target path) without ever reading the target.
+STAGED_CREDENTIAL_PATTERNS=(
+  '*/.config/gh/hosts.yml'
+  '*/.ssh/id_*'
+  '*/.ssh/*_key'
+  '*/.gnupg/private-keys-v1.d/*'
+  '*/.aws/credentials'
+  '*/.netrc'
+  '*/.docker/config.json'
+)
+
+scan_staged_credentials() {
+  local staging_dir="$1" hit target pattern
+  local -a find_args=()
+  [[ -n "${staging_dir}" ]] || return 0
+
+  for pattern in "${STAGED_CREDENTIAL_PATTERNS[@]}"; do
+    [[ "${#find_args[@]}" -gt 0 ]] && find_args+=(-o)
+    find_args+=(-path "${pattern}")
+  done
+
+  while IFS= read -r hit; do
+    [[ -n "${hit}" ]] || continue
+    if [[ -L "${hit}" ]]; then
+      target="$(readlink -- "${hit}" 2>/dev/null)" || target="unreadable"
+      record_check "staged credential" FAIL "FOUND ${hit} -> ${target} (symlink; the target was not read)"
+    else
+      record_check "staged credential" FAIL "FOUND ${hit} (a credential inside the staging directory)"
+    fi
+    VERIFY_HARD=1
+    record_next "remove ${hit} from ${staging_dir}, then rotate the credential before sharing the backup"
+  done < <(find "${staging_dir}" -mindepth 1 \( "${find_args[@]}" \) -print 2>/dev/null |
+    LC_ALL=C sort)
+}
+
+check_gh_credentials() {
+  local staging_dir="$1" hosts mode reachability="" credential="" token_state=unknown api_evidence=""
+  local api_rc=0
+
+  hosts="$(gh_hosts_file)"
+
+  # A credential copied into the staging directory leaks through the backup
+  # whether or not the live file also exists there.
+  scan_staged_credentials "${staging_dir}"
+
+  if [[ -f "${hosts}" ]]; then
+    mode="$(file_mode "${hosts}")"
+    if [[ -n "${mode}" ]] && ((8#${mode} & 077)); then
+      record_check "gh hosts.yml perms" WARN "mode ${mode} on ${hosts}; want 600"
+      record_next "chmod 600 ${hosts}"
+    else
+      record_check "gh hosts.yml perms" OK "mode ${mode:-unknown} on ${hosts}; owner-only"
+    fi
+    if [[ -n "${staging_dir}" ]]; then
+      if path_within "${staging_dir}" "${hosts}"; then
+        record_check "gh hosts.yml staging" WARN "${hosts} is inside ${staging_dir}; it would be copied into a shared backup"
+        record_next "move ${hosts} out of ${staging_dir}, or exclude it before archiving"
+      else
+        record_check "gh hosts.yml staging" OK "${hosts} is outside ${staging_dir}"
+      fi
+    fi
+  else
+    record_check "gh hosts.yml perms" SKIP "no saved credential file at ${hosts}"
+  fi
+
+  if ! command -v gh >/dev/null 2>&1; then
+    record_check "gh credential" SKIP "gh not installed; the saved GitHub credential cannot be checked"
+    record_next "install the GitHub CLI (mise install github-cli), or use the GitHub integration for repo access"
+    return
+  fi
+
+  # Which credential is meant: environment token or the saved hosts.yml. The
+  # value itself is never printed.
+  if [[ -n "${GH_TOKEN:-}" || -n "${GITHUB_TOKEN:-}" ]]; then
+    record_check "gh credential source" OK "GH_TOKEN environment variable"
+  else
+    record_check "gh credential source" OK "saved hosts.yml credential"
+  fi
+
+  # Token presence is decided by an exit status, so an absent token is known
+  # even when the network is down.
+  if gh_token_present; then
+    token_state=present
+  else
+    token_state=absent
+  fi
+
+  # Reachability and credential validity come from one API call, classified by
+  # what the response proves: a returned HTTP 401 is a rejection, a failed
+  # request is offline, and anything else (including local credential text) is
+  # unknown. An offline probe never invalidates a credential.
+  if timeout_available; then
+    gh_run api rate_limit
+    api_rc="${GH_RC}"
+    if (( api_rc == 0 )); then
+      reachability=ok
+      record_check "gh api reachability" OK "api.github.com reachable"
+    else
+      api_evidence="$(classify_api_evidence "${GH_OUT}")"
+      case "${api_evidence}" in
+        offline)
+          reachability=offline
+          record_check "gh api reachability" WARN "api.github.com unreachable (network, DNS, or timeout)"
+          ;;
+        rejected)
+          reachability=ok
+          record_check "gh api reachability" OK "api.github.com reachable; the request was rejected (HTTP 401)"
+          ;;
+        *)
+          reachability=unknown
+          record_check "gh api reachability" WARN "probe failed (exit ${api_rc}); network state unknown"
+          ;;
+      esac
+    fi
+  else
+    reachability=unknown
+    record_check "gh api reachability" SKIP "no timeout command; the network probe was not run"
+    record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --credentials"
+  fi
+
+  if [[ "${token_state}" == absent ]]; then
+    record_check "gh credential" FAIL "no credential stored for github.com (gh auth token found none)"
+    record_next "gh auth login -h github.com"
+  elif [[ "${reachability}" == offline ]]; then
+    record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
+    record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
+  elif [[ "${reachability}" == unknown ]]; then
+    record_check "gh credential" WARN "credential state unknown: probe failed (exit ${api_rc}); network state unknown"
+    record_next "re-run once a probe can reach api.github.com: dotfiles-migrate verify --credentials"
+  elif (( api_rc == 0 )); then
+    record_check "gh credential" OK "authenticated for github.com (api.github.com accepted the credential)"
+  elif [[ "${api_evidence}" == rejected ]]; then
+    credential=invalid
+    record_check "gh credential" FAIL "saved token rejected by GitHub (HTTP 401 from api.github.com)"
+    VERIFY_HARD=1
+    record_next "gh auth login -h github.com    # needs a browser-capable session; no token is echoed"
+  else
+    record_check "gh credential" WARN "credential state unknown: the request failed locally (exit ${api_rc}) without an HTTP response"
+    record_next "check the gh installation and its credential store, then re-run: dotfiles-migrate verify --credentials"
+  fi
+
+  if [[ "${reachability}" == offline && -z "${credential}" ]]; then
+    record_next "a working GitHub integration does not prove the CLI token is valid; re-check once the network is up"
+  fi
+}
+
+check_git_identity() {
+  local name="" email=""
+  if ! command -v git >/dev/null 2>&1; then
+    record_check "git user.name" SKIP "git not installed"
+    record_check "git user.email" SKIP "git not installed"
+    return
+  fi
+
+  name="$(git config --global --get user.name 2>/dev/null || true)"
+  email="$(git config --global --get user.email 2>/dev/null || true)"
+
+  if [[ -n "${name}" ]]; then
+    record_check "git user.name" OK "${name}"
+  else
+    record_check "git user.name" FAIL "not set"
+    record_next 'git config --global user.name "<name>"'
+  fi
+  if [[ -n "${email}" ]]; then
+    record_check "git user.email" OK "${email}"
+  else
+    record_check "git user.email" FAIL "not set"
+    record_next 'git config --global user.email "<email>"'
+  fi
+}
+
+check_git_signing() {
+  local key="" gnupg_home key_count=0
+
+  if ! command -v git >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
+    record_check "git signing" SKIP "git or gpg not installed"
+    return
+  fi
+
+  gnupg_home="${GNUPGHOME:-${HOME}/.gnupg}"
+  key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+
+  # This report is read-only: gpg creates common.conf and trustdb.gpg in any
+  # directory it is asked to use, so a keyring without secret-key files is
+  # reported instead of probed. No gpg process runs for it.
+  if ! keyring_has_secret_files "${gnupg_home}"; then
+    record_check "git signing" SKIP "no secret keyring at ${gnupg_home}; gpg was not run"
+    record_next "dotfiles-migrate gpg-restore <backup-dir> --apply    # then re-verify signing"
+    return
+  fi
+
+  if [[ -z "${key}" ]]; then
+    # A failed listing is a real result: report it instead of letting set -e
+    # abort the table, and never read it as "no keys".
+    if ! gpg_inspect_secret_keyring "${gnupg_home}"; then
+      record_check "git signing" FAIL "cannot inspect the keyring at ${gnupg_home}; the listing failed or could not be parsed"
+      record_next "gpg --list-secret-keys    # check the keyring permissions by hand"
+      return
+    fi
+    # Primary keys only: a subkey fingerprint is not a signing identity.
+    key_count="${#GPG_SEC_FPRS[@]}"
+    if [[ "${key_count}" -eq 0 ]]; then
+      record_check "git signing" SKIP "no secret primary key in ${gnupg_home}; run dotfiles-migrate gpg-restore first"
+      return
+    fi
+    if [[ "${key_count}" -gt 1 ]]; then
+      record_check "git signing" SKIP "${key_count} secret keys in ${gnupg_home}; set user.signingkey to test one"
+      return
+    fi
+    key="${GPG_SEC_FPRS[0]}"
+  fi
+
+  signing_probe "${key}" || true
+  case "${SIGN_RESULT}" in
+    good)
+      record_check "git signing" OK "${SIGN_DETAIL} (${key:0:16})"
+      ;;
+    unsigned)
+      record_check "git signing" WARN "${SIGN_DETAIL}; check the local keyring"
+      ;;
+    *)
+      record_check "git signing" FAIL "${SIGN_DETAIL}"
+      record_next "dotfiles-migrate gpg-restore <backup-dir> --apply    # then re-verify signing"
+      ;;
+  esac
+}
+
+http_probe() {
+  local url="$1"
+  HTTP_RC=0
+  HTTP_CODE=""
+  if ! timeout_available; then
+    HTTP_RC=127
+    return 0
+  fi
+  # --disable first: a ~/.curlrc must not add headers, tracing, or output files.
+  # curl's diagnostics are discarded, never captured: they can name paths and
+  # endpoints, and the exit status already classifies the failure. Nothing about
+  # this probe is written to a file.
+  HTTP_CODE="$(curl --disable -fsS --max-time "${HTTP_TIMEOUT}" \
+    --output /dev/null --write-out '%{http_code}' "${url}" 2>/dev/null)" || HTTP_RC=$?
+}
+
+# True when a host config mentions an agentmemory MCP server. Grep is enough:
+# the point is "is a client registered", not to parse the file.
+find_agentmemory_mcp_config() {
+  local base="${XDG_CONFIG_HOME:-${HOME}/.config}" file
+  for file in \
+    "${base}/opencode/opencode.json" \
+    "${base}/opencode/opencode.jsonc" \
+    "${base}/opencode/ocx.jsonc" \
+    "${HOME}/.opencode.json" \
+    "${base}/codex/config.toml" \
+    "${HOME}/.codex/config.toml"; do
+    if [[ -f "${file}" ]] && grep -q 'agentmemory' "${file}" 2>/dev/null; then
+      printf '%s\n' "${file}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+MCP_RESULT=""
+MCP_DETAIL=""
+
+# Classify the JSON-RPC response line carrying request id $2: ok when it has a
+# result that is not an error result, error when it carries an error object or a
+# result with isError true, missing when no response line has that id. The two
+# responses are judged separately, so an initialize result can never stand in
+# for the recall call.
+mcp_response_state() {
+  local out="$1" id="$2" line
+  line="$(printf '%s\n' "${out}" | awk -v want="${id}" '
+    {
+      if (match($0, /"id"[[:space:]]*:[[:space:]]*[0-9]+/)) {
+        found = substr($0, RSTART, RLENGTH)
+        gsub(/[^0-9]/, "", found)
+        if (found == want) { print; exit }
+      }
+    }')"
+  if [[ -z "${line}" ]]; then
+    printf 'missing\n'
+  elif printf '%s' "${line}" | grep -Eq '"error"[[:space:]]*:'; then
+    printf 'error\n'
+  elif printf '%s' "${line}" | grep -Eq '"isError"[[:space:]]*:[[:space:]]*true'; then
+    printf 'error_result\n'
+  elif printf '%s' "${line}" | grep -Eq '"result"[[:space:]]*:'; then
+    printf 'ok\n'
+  else
+    printf 'malformed\n'
+  fi
+}
+
+# Send the minimal MCP handshake plus one harmless recall call over stdio and
+# require a JSON-RPC result for each request. Only stdout is read: a server that
+# writes its response to stderr has not answered on the protocol stream. No user
+# data is included in the query, and no captured server output is ever printed.
+mcp_recall_probe() {
+  local cmd="$1" out="" rc=0 init_state recall_state
+  local -a argv=()
+  read -r -a argv <<< "${cmd}"
+  MCP_RESULT=failed
+  MCP_DETAIL="no MCP command"
+  if [[ "${#argv[@]}" -eq 0 ]]; then
+    return 0
+  fi
+
+  out="$(
+    {
+      printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"dotfiles-migrate","version":"1"}}}'
+      printf '%s\n' '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+      printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"recall","arguments":{"query":"dotfiles-migrate health probe"}}}'
+    } | run_timeout 20 "${argv[@]}" 2>/dev/null
+  )" || rc=$?
+
+  init_state="$(mcp_response_state "${out}" 1)"
+  case "${init_state}" in
+    ok) ;;
+    error)
+      MCP_DETAIL="initialize returned a JSON-RPC error"
+      return 0
+      ;;
+    error_result)
+      MCP_DETAIL="initialize returned a result with isError true"
+      return 0
+      ;;
+    *)
+      if [[ "${rc}" -eq 124 ]]; then
+        MCP_DETAIL="initialize timed out (exit ${rc})"
+      else
+        MCP_DETAIL="no initialize response (exit ${rc}); the session may predate the connection"
+      fi
+      return 0
+      ;;
+  esac
+
+  recall_state="$(mcp_response_state "${out}" 2)"
+  case "${recall_state}" in
+    ok)
+      MCP_RESULT=ok
+      MCP_DETAIL="recall returned a response"
+      ;;
+    error)
+      MCP_DETAIL="recall returned a JSON-RPC error"
+      ;;
+    error_result)
+      MCP_DETAIL="recall returned a result with isError true"
+      ;;
+    *)
+      if [[ "${rc}" -eq 124 ]]; then
+        MCP_DETAIL="recall timed out (exit ${rc})"
+      else
+        MCP_DETAIL="no recall response (exit ${rc}); the session may predate the connection"
+      fi
+      ;;
+  esac
+}
+
+check_agentmemory_mcp() {
+  local mcp_cmd="$1" cfg=""
+  cfg="$(find_agentmemory_mcp_config || true)"
+
+  if [[ -n "${mcp_cmd}" ]]; then
+    :
+  elif [[ -n "${cfg}" ]]; then
+    if command -v agentmemory-mcp >/dev/null 2>&1; then
+      mcp_cmd=agentmemory-mcp
+    else
+      record_check "agentmemory mcp" SKIP "registered in ${cfg}; the server binary is not on PATH"
+      record_next "mise which agentmemory-mcp    # register that path, then start a new session"
+      return
+    fi
+  else
+    record_check "agentmemory mcp" SKIP "no agentmemory MCP entry in the opencode or codex host config"
+    record_next "register the agentmemory MCP server in the host config, then start a new session"
+    return
+  fi
+
+  if ! timeout_available; then
+    record_check "agentmemory mcp" SKIP "no timeout command; the MCP probe was not run"
+    record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --agentmemory"
+    return
+  fi
+
+  mcp_recall_probe "${mcp_cmd}"
+
+  if [[ "${MCP_RESULT}" == ok ]]; then
+    record_check "agentmemory mcp" OK "${MCP_DETAIL}"
+  else
+    record_check "agentmemory mcp" FAIL "${MCP_DETAIL}"
+    record_next "start a new session: the host registers MCP servers at session start"
+  fi
+}
+
+check_agentmemory() {
+  local mcp_cmd="$1" service_state=unknown endpoint_ok=0 endpoint_checked=0
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    record_check "agentmemory service" SKIP "systemd not available (container or WSL?); check the service on the host"
+  else
+    sys_run --user is-active "${AM_UNIT}"
+    local active_out="${SYS_OUT}" active_rc="${SYS_RC}"
+    sys_run --user is-enabled "${AM_UNIT}"
+    local enabled_out="${SYS_OUT:-unknown}" enabled_rc="${SYS_RC}"
+
+    if [[ "${active_out}" == *"Failed to connect to bus"* || "${active_out}" == *"not been booted with systemd"* ]]; then
+      record_check "agentmemory service" SKIP "systemd user bus unavailable; check the service on the host"
+    elif [[ "${active_rc}" -eq 0 && "${active_out}" == "active" ]]; then
+      service_state=active
+      # Active and enabled are separate facts: an active unit that is disabled
+      # works now but will not start at boot, which is not OK. `enabled-runtime`
+      # is runtime-only: the symlink lives in /run and is gone after a reboot.
+      case "${enabled_out}" in
+        enabled)
+          record_check "agentmemory service" OK "active (enabled)"
+          ;;
+        enabled-runtime)
+          record_check "agentmemory service" WARN "active but enabled-runtime only; it will not start at boot"
+          record_next "systemctl --user enable ${AM_UNIT}"
+          ;;
+        *)
+          record_check "agentmemory service" WARN "active but not enabled (state: ${enabled_out}); it will not start at boot"
+          record_next "systemctl --user enable ${AM_UNIT}"
+          ;;
+      esac
+    elif [[ "${enabled_rc}" -ne 0 && ( "${enabled_out}" == *"not-found"* || "${enabled_out}" == *"No such file"* || "${active_out}" == *"could not be found"* ) ]]; then
+      service_state=missing
+      record_check "agentmemory service" SKIP "unit not installed (${active_out})"
+      record_next "install agentmemory, then: systemctl --user enable --now ${AM_UNIT}"
+    else
+      service_state=inactive
+      record_check "agentmemory service" FAIL "not active (state: ${active_out}, ${enabled_out})"
+      record_next "systemctl --user start ${AM_UNIT}    # then journalctl --user -u ${AM_UNIT} -n 40"
+    fi
+  fi
+
+  if ! timeout_available; then
+    record_check "agentmemory endpoint" SKIP "no timeout command; the network probe was not run"
+    record_next "install coreutils (timeout), then re-run: dotfiles-migrate verify --agentmemory"
+  else
+    endpoint_checked=1
+    http_probe "${AM_URL}"
+    if [[ "${HTTP_RC}" -eq 0 ]]; then
+      case "${HTTP_CODE}" in
+        2??)
+          endpoint_ok=1
+          record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE} at ${AM_URL}"
+          ;;
+        401 | 403)
+          endpoint_ok=1
+          record_check "agentmemory endpoint" OK "HTTP ${HTTP_CODE}: reachable, authentication required (no key sent)"
+          record_next "the running server requires a key; a plain localhost probe without one is expected to be refused"
+          ;;
+        *)
+          record_check "agentmemory endpoint" FAIL "HTTP ${HTTP_CODE} at ${AM_URL}"
+          record_next "journalctl --user -u ${AM_UNIT} -n 40    # the endpoint answered, the service is unhealthy"
+          ;;
+      esac
+    elif [[ "${HTTP_RC}" -eq 7 ]]; then
+      record_check "agentmemory endpoint" FAIL "connection refused: nothing is listening on localhost:3111"
+      record_next "systemctl --user restart ${AM_UNIT}"
+    elif [[ "${HTTP_RC}" -eq 28 ]]; then
+      record_check "agentmemory endpoint" FAIL "timeout: localhost:3111 does not answer (port mismatch or firewall)"
+      record_next "ss -ltnp    # confirm which port the service actually listens on"
+    elif [[ "${HTTP_RC}" -eq 6 ]]; then
+      record_check "agentmemory endpoint" FAIL "host resolution failed (curl exit ${HTTP_RC})"
+      record_next "check the hostname and port, then re-run: dotfiles-migrate verify --agentmemory"
+    else
+      record_check "agentmemory endpoint" FAIL "request failed (curl exit ${HTTP_RC})"
+      record_next "journalctl --user -u ${AM_UNIT} -n 40    # inspect the server, then re-run"
+    fi
+  fi
+
+  # An installed service that does not answer is the failure this check exists
+  # to catch, so it is a hard verdict rather than a partial one. A probe that
+  # could not run is not evidence either way.
+  if [[ "${service_state}" == active || "${service_state}" == inactive ]]; then
+    if (( endpoint_checked )) && [[ "${endpoint_ok}" -eq 0 ]]; then
+      VERIFY_HARD=1
+    fi
+  fi
+
+  check_agentmemory_mcp "${mcp_cmd}"
+}
+
+cmd_verify() {
+  local do_credentials=0 do_agentmemory=0 staging_dir="" mcp_cmd=""
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --credentials) do_credentials=1 ;;
+      --agentmemory) do_agentmemory=1 ;;
+      --staging-dir)
+        [[ "$#" -ge 2 ]] || die 1 "--staging-dir requires a directory argument"
+        staging_dir="$2"
+        shift
+        ;;
+      --staging-dir=*) staging_dir="${1#*=}" ;;
+      --mcp-cmd)
+        [[ "$#" -ge 2 ]] || die 1 "--mcp-cmd requires a command argument"
+        mcp_cmd="$2"
+        shift
+        ;;
+      --mcp-cmd=*) mcp_cmd="${1#*=}" ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        [[ "$#" -eq 0 ]] || die 1 "unexpected argument: $1"
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *) die 1 "unexpected argument: $1" ;;
+    esac
+    shift
+  done
+
+  if [[ -n "${staging_dir}" ]]; then
+    [[ -d "${staging_dir}" ]] || die 1 "staging directory not found: ${staging_dir}"
+  fi
+
+  if ((do_credentials == 0 && do_agentmemory == 0)); then
+    do_credentials=1
+    do_agentmemory=1
+  fi
+
+  if ((do_credentials)); then
+    log "Credential and Git checks"
+    check_gh_credentials "${staging_dir}"
+    check_git_identity
+    check_git_signing
+  fi
+
+  if ((do_agentmemory)); then
+    log "AgentMemory checks"
+    check_agentmemory "${mcp_cmd}"
+  fi
+
+  print_verify_table
+
+  if [[ "${#VERIFY_NEXT[@]}" -gt 0 ]]; then
+    log ""
+    log "Next steps:"
+    local step seen_steps=$'\n'
+    for step in "${VERIFY_NEXT[@]}"; do
+      if [[ "${seen_steps}" == *$'\n'"${step}"$'\n'* ]]; then
+        continue
+      fi
+      seen_steps+="${step}"$'\n'
+      log "  ${step}"
+    done
+  fi
+
+  log ""
+  if ((VERIFY_HARD)); then
+    log "Verdict: a hard failure was found — a credential is definitively invalid, a credential would leak into a shared backup, or an installed service does not answer (exit 2)"
+    exit 2
+  fi
+  if ((VERIFY_FAIL || VERIFY_WARN || VERIFY_SKIP)); then
+    log "Verdict: partial — some checks were skipped or need attention (exit 3)"
+    exit 3
+  fi
+  log "Verdict: all checks passed (exit 0)"
+}
+
+# --- stage -------------------------------------------------------------------
+#
+# State machine: started -> extracted -> validated, with failed reachable from
+# any step. `validated` is written only after the extracted tree matches the
+# manifest captured from the archive listing. Extraction is written to a work
+# directory first, then copied into <dest>/tree, so an interrupted run never
+# leaves a partial file that later looks complete.
+#
+# Test-only seams (inert unless the environment variable is set). They exist
+# for tests/migration/run.sh and are not part of the user workflow:
+#   DOTFILES_MIGRATE_THROTTLE_MS=N
+#       Sleep N milliseconds between per-entry extractions.
+#   DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=N
+#       Force per-entry extraction and stop after N entries with status=failed.
+#   DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION=1
+#       Stop after status=started is recorded, before any extraction.
+#   DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD=1
+#       Skip the member-list symlink-ancestor refusal so the post-extraction
+#       escape check can be exercised on its own.
+
+STAGE_STATE=""
+STAGE_FAIL_STATE=""
+STAGE_DIGEST=""
+STAGE_TREE=""
+STAGE_WORK=""
+STAGE_ARCHIVE=""
+STAGE_DEST=""
+STAGE_PAYLOAD=""
+STAGE_KIND=""
+STAGE_REMAINING_NORM=()
+STAGE_REMAINING_ORIG=()
+STAGE_TAR_OPTS=()
+STAGE_INCLUDE_DIRS=0
+
+# Tree identity. The ownership marker proves the tree came from this archive,
+# but not that the directory now at <dest>/tree is the one this run created. A
+# random token is written into the state directory and into the tree itself at
+# creation; resume, validation, and permission tightening require the two to
+# match. A tree dropped at the path without that exact token is foreign.
+readonly STAGE_TREE_ID_NAME=".dotfiles-migrate-tree-id"
+
+# Read one state entry for a decision or a diagnostic. Only a regular entry is
+# read: following a symlink here would print whatever it points at (the status
+# value is echoed in refusal messages). The refusal message is fixed and never
+# includes the entry's contents or its link target.
+stage_read_state_file() {
+  local dir="$1" name="$2" path
+  path="${dir}/${name}"
+  if [[ -L "${path}" ]]; then
+    die 2 "refusing to read staging state entry '${name}': it is a symlink"
+  fi
+  if [[ ! -e "${path}" ]]; then
+    return 0
+  fi
+  if [[ ! -f "${path}" ]]; then
+    die 2 "refusing to read staging state entry '${name}': it is not a regular file"
+  fi
+  if ! tr -d '[:space:]' <"${path}" 2>/dev/null; then
+    die 2 "refusing to read staging state entry '${name}': it is unreadable"
+  fi
+}
+
+stage_status() {
+  local value=""
+  if [[ -n "${STAGE_STATE}" ]] \
+    && [[ -e "${STAGE_STATE}/status" || -L "${STAGE_STATE}/status" ]]; then
+    value="$(stage_read_state_file "${STAGE_STATE}" status)" || exit $?
+    [[ -n "${value}" ]] || value=none
+  else
+    value=none
+  fi
+  printf '%s' "${value}"
+}
+
+# Create a fresh 0600 file with an unpredictable name in the state directory.
+# Nothing pre-existing is opened: mktemp fails instead of following a symlink.
+stage_temp_state_file() {
+  local dir="$1" base="$2" tmp
+  tmp="$(mktemp "${dir}/.${base}.XXXXXX" 2>/dev/null)" || {
+    die 1 "could not create a temporary state file in ${dir}"
+  }
+  chmod 600 -- "${tmp}" 2>/dev/null || true
+  printf '%s\n' "${tmp}"
+}
+
+# Replace one state file without ever opening the existing entry for writing.
+# A symlink at <dir>/<name> must not be followed: opening it in place would
+# truncate its target. The content goes to a fresh 0600 file in the same real
+# directory and is then renamed over the entry, so the link target is untouched
+# and the entry becomes a regular file. A failed rename stops the command and
+# leaves the old entry in place.
+stage_write_state_file() {
+  local dir="$1" name="$2" tmp
+  tmp="$(stage_temp_state_file "${dir}" "${name}")" || exit $?
+  if ! cat > "${tmp}"; then
+    rm -f -- "${tmp}"
+    die 1 "could not write state file ${dir}/${name}"
+  fi
+  if mv_supports_target_dir; then
+    if ! mv -fT -- "${tmp}" "${dir}/${name}" 2>/dev/null; then
+      rm -f -- "${tmp}"
+      die 1 "could not replace state file ${dir}/${name}; the previous entry was left in place"
+    fi
+    return 0
+  fi
+  # A plain rename over a symlink to a directory would move the temporary file
+  # inside that directory. Refuse instead of writing through the entry.
+  if [[ -L "${dir}/${name}" && -d "${dir}/${name}" ]]; then
+    rm -f -- "${tmp}"
+    die 1 "refusing to replace ${dir}/${name}: it is a symlink to a directory"
+  fi
+  if ! mv -f -- "${tmp}" "${dir}/${name}" 2>/dev/null; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace state file ${dir}/${name}; the previous entry was left in place"
+  fi
+}
+
+# Append to a state file through the same temp+rename path. The previous entry
+# is read only when it is a regular file (a symlink is treated as empty and is
+# replaced, never followed), the combined content is written to a fresh file,
+# and the rename keeps the update atomic. New data arrives on stdin.
+stage_append_state_file() {
+  local dir="$1" name="$2" path old=""
+  path="${dir}/${name}"
+  if [[ -f "${path}" && ! -L "${path}" ]]; then
+    old="$(cat -- "${path}")" || die 1 "could not read state file ${dir}/${name}"
+  fi
+  {
+    [[ -z "${old}" ]] || printf '%s\n' "${old}"
+    cat
+  } | stage_write_state_file "${dir}" "${name}"
+}
+
+stage_write_status() {
+  printf '%s\n' "$1" | stage_write_state_file "${STAGE_STATE}" status
+}
+
+# The ownership marker is written at the moment this tool creates the tree. A
+# tree is resumable, validatable, or safe to tighten only when the marker, the
+# recorded archive digest, and the tree identity all agree. Without the marker
+# the tree is foreign, whatever the status file says: a stale digest+status must
+# never validate files this tool did not write. The identity is a random token
+# kept in the state directory and inside the tree, so a different directory
+# placed at the same path (an earlier partial tree moved aside, say) cannot be
+# mistaken for this run's tree.
+stage_tree_owned() {
+  local marker digest tree_id in_tree_id
+  [[ -d "${STAGE_TREE}" && ! -L "${STAGE_TREE}" ]] || return 1
+  [[ -f "${STAGE_STATE}/tree-owned" ]] || return 1
+  [[ -f "${STAGE_STATE}/archive.sha256" && ! -L "${STAGE_STATE}/archive.sha256" ]] || return 1
+  [[ -f "${STAGE_STATE}/tree-id" ]] || return 1
+  marker="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-owned" 2>/dev/null)" || return 1
+  digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256" 2>/dev/null)" || return 1
+  tree_id="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-id" 2>/dev/null)" || return 1
+  [[ -n "${marker}" && "${marker}" == "${digest}" && -n "${tree_id}" ]] || return 1
+  [[ -f "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" ]] || return 1
+  in_tree_id="$(tr -d '[:space:]' < "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" 2>/dev/null)" || return 1
+  [[ "${in_tree_id}" == "${tree_id}" ]]
+}
+
+# A fresh random identity for one tree. Device randomness when it is readable,
+# and a time/pid/random fallback otherwise so the token is still unique enough
+# to prove "this directory is (not) the one this run created".
+stage_new_tree_id() {
+  local token=""
+  if [[ -r /dev/urandom ]]; then
+    token="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 32 || true)"
+  fi
+  if [[ -z "${token}" ]]; then
+    token="$(printf '%s-%s-%s-%s' "$$" "${RANDOM}" "$(date +%s 2>/dev/null)" "${RANDOM}" \
+      | LC_ALL=C tr -dc 'a-zA-Z0-9-' || true)"
+  fi
+  printf '%s\n' "${token}"
+}
+
+# The state directory is where status and diagnostics are written. A symlink at
+# that path would redirect them outside <dest>, so it is refused before anything
+# is read or written through it. <dest> is already canonical, so a real
+# directory at this fixed path cannot escape it.
+stage_require_state_dir() {
+  local dir="$1"
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing staging state ${dir}: it is a symlink; status and errors would be written outside ${STAGE_DEST}"
+  fi
+  if [[ -e "${dir}" && ! -d "${dir}" ]]; then
+    die 2 "refusing staging state ${dir}: it is not a directory"
+  fi
+}
+
+# Write a failed status and error.txt into one state directory. The marker is
+# deliberately left alone: a resume failure keeps ownership so --resume can
+# continue. The caller that publishes to a different (canonical) state clears
+# the marker there.
+stage_write_failure() {
+  local dir="$1" message="$2" line
+  shift 2
+  [[ -n "${dir}" ]] || return 0
+  # Never write through a symlinked state directory: the failure report is not
+  # worth redirecting a write outside <dest>.
+  [[ -L "${dir}" ]] && return 0
+  if [[ ! -d "${dir}" ]]; then
+    mkdir -p -- "${dir}" 2>/dev/null || return 0
+    chmod 700 -- "${dir}" 2>/dev/null || true
+  fi
+  {
+    printf '%s\n' "${message}"
+    for line in "$@"; do
+      printf '%s\n' "${line}"
+    done
+  } | stage_write_state_file "${dir}" error.txt
+  printf 'failed\n' | stage_write_state_file "${dir}" status
+  if [[ -n "${STAGE_DIGEST}" ]]; then
+    printf '%s\n' "${STAGE_DIGEST}" | stage_write_state_file "${dir}" archive.sha256
+  fi
+}
+
+# Record a failure: message on stderr, full detail in error.txt, status=failed.
+# Extra arguments become detail lines in error.txt and on stderr. When the run
+# validates in a temporary state directory, the canonical state also receives
+# the failure (without an ownership marker) so the next invocation sees it.
+stage_fail() {
+  local message="$1" line
+  shift
+  stage_write_failure "${STAGE_STATE}" "${message}" "$@"
+  if [[ -n "${STAGE_FAIL_STATE}" && "${STAGE_FAIL_STATE}" != "${STAGE_STATE}" ]]; then
+    stage_write_failure "${STAGE_FAIL_STATE}" "${message}" "$@"
+    rm -f -- "${STAGE_FAIL_STATE}/tree-owned" 2>/dev/null || true
+  fi
+  printf '%s: error: %s\n' "${PROG}" "${message}" >&2
+  for line in "$@"; do
+    printf '  %s\n' "${line}" >&2
+  done
+}
+
+stage_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  else
+    die 1 "no SHA-256 tool found (sha256sum or shasum)"
+  fi
+}
+
+# Read the recorded archive digest from a staging state directory. The entry
+# must be a regular file (never a symlink) holding exactly one 64-hex SHA-256
+# with at most one trailing newline. The bytes are inspected with od, never a
+# shell string: bash drops NUL bytes, so "64 valid hex, then NUL" would
+# otherwise look like a valid digest. A symlink or a malformed entry is refused
+# with a fixed message that never includes the entry's content: the value is
+# echoed in later diagnostics, and following a link here would read and print
+# unrelated data. Returns 1 when the entry is absent.
+stage_read_recorded_digest() { # <dir>
+  local dir="$1" path bytes digest
+  path="${dir}/archive.sha256"
+  if [[ ! -e "${path}" && ! -L "${path}" ]]; then
+    return 1
+  fi
+  if [[ -L "${path}" || ! -f "${path}" ]]; then
+    die 2 "refusing staging state entry 'archive.sha256': it is not a regular file"
+  fi
+  # Read at most 66 bytes: enough to prove the length is 64 or 65 and to see
+  # anything longer as malformed. The output is hex text from od, which is safe
+  # to pass through a shell string.
+  bytes="$(od -An -v -tx1 -N 66 -- "${path}" 2>/dev/null)" \
+    || die 2 "refusing staging state entry 'archive.sha256': it is unreadable"
+  if ! printf '%s\n' "${bytes}" | awk '
+      BEGIN {
+        # Map the allowed byte values to their od tokens: 0-9, a-f.
+        for (i = 48; i <= 57; i++) ok[sprintf("%02x", i)] = 1
+        for (i = 97; i <= 102; i++) ok[sprintf("%02x", i)] = 1
+      }
+      {
+        for (i = 1; i <= NF; i++) {
+          n++
+          b = tolower($i)
+          if (n <= 64) {
+            if (!(b in ok)) bad = 1
+          } else if (n == 65) {
+            if (b != "0a") bad = 1
+          } else {
+            bad = 1
+          }
+        }
+      }
+      END {
+        if (n != 64 && n != 65) bad = 1
+        if (bad) exit 1
+      }
+    '; then
+    die 2 "refusing staging state entry 'archive.sha256': it does not hold exactly one SHA-256 digest"
+  fi
+  # The bytes are now known to be 64 ASCII hex digits (plus at most one
+  # newline), so reading them back cannot hide a NUL.
+  digest="$(head -c 64 -- "${path}" 2>/dev/null)" \
+    || die 2 "refusing staging state entry 'archive.sha256': it is unreadable"
+  printf '%s\n' "${digest}"
+}
+
+stage_archive_kind() {
+  local lower
+  lower="$(to_lower "$1")"
+  case "${lower}" in
+    *.zip.zst | *.zip.zstd) printf 'zst_zip\n' ;;
+    *.tar.zst | *.tar.zstd | *.tzst) printf 'tar_zst\n' ;;
+    *.zip) printf 'zip\n' ;;
+    *.tar.gz | *.tgz) printf 'tgz\n' ;;
+    *.tar.xz | *.txz) printf 'txz\n' ;;
+    *.tar.bz2 | *.tbz2 | *.tbz) printf 'tbz\n' ;;
+    *.tar) printf 'tar\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+# Normalize a listing entry: drop a leading ./ and any trailing /.
+stage_normalize_name() {
+  local path="$1"
+  while [[ "${path}" == ./* ]]; do
+    path="${path#./}"
+  done
+  while [[ "${path}" == */ ]]; do
+    path="${path%/}"
+  done
+  printf '%s' "${path}"
+}
+
+# Print an unsafe-path reason and return 0, or return 1 when the path is safe.
+stage_unsafe_reason() {
+  local path="$1"
+  if [[ -z "${path}" ]]; then
+    printf 'empty entry name'
+  elif [[ "${path}" == /* ]]; then
+    printf 'absolute path'
+  elif [[ "${path}" == [A-Za-z]:[\\/]* ]]; then
+    printf 'absolute Windows path'
+  elif [[ "${path}" == ".." || "/${path}/" == *"/../"* ]]; then
+    printf 'parent-directory segment'
+  elif [[ "${path}" == -* ]]; then
+    printf "name begins with '-' (tar option injection)"
+  else
+    return 1
+  fi
+}
+
+stage_archive_names() {
+  case "${STAGE_KIND}" in
+    zip | zst_zip) unzip -Z1 "${STAGE_PAYLOAD}" ;;
+    *) tar -tf "${STAGE_PAYLOAD}" ;;
+  esac
+}
+
+# First character of each verbose tar line: d/-/l are safe, b/c/p/s are not.
+stage_archive_types() {
+  case "${STAGE_KIND}" in
+    zip | zst_zip) return 0 ;;
+    *) tar -tvf "${STAGE_PAYLOAD}" 2>/dev/null | cut -c1 ;;
+  esac
+}
+
+# Uncompressed size in bytes when the container reports it; otherwise nothing.
+stage_uncompressed_bytes() {
+  case "${STAGE_KIND}" in
+    zst_zip)
+      unzip -l "${STAGE_PAYLOAD}" 2>/dev/null \
+        | awk '/^ *[0-9]+ +[0-9]+ files?$/ { print $1 }' | tail -n 1
+      ;;
+    tar_zst)
+      zstd -l -v "${STAGE_ARCHIVE}" 2>/dev/null \
+        | awk -F'[()]' '/Decompressed Size:/ { gsub(/[^0-9]/, "", $2); if ($2 != "") print $2 }' \
+        | tail -n 1
+      ;;
+    tgz)
+      gzip -l "${STAGE_ARCHIVE}" 2>/dev/null | awk 'NR == 2 { print $2 }'
+      ;;
+    zip)
+      unzip -l "${STAGE_PAYLOAD}" 2>/dev/null \
+        | awk '/^ *[0-9]+ +[0-9]+ files?$/ { print $1 }' | tail -n 1
+      ;;
+    tar)
+      stat -c '%s' "${STAGE_ARCHIVE}" 2>/dev/null || stat -f '%z' "${STAGE_ARCHIVE}" 2>/dev/null || true
+      ;;
+    *) printf '' ;;
+  esac
+}
+
+stage_check_space() {
+  local bytes free_kb free_bytes payload_bytes want
+  bytes="$(stage_uncompressed_bytes)" || bytes=""
+  if [[ ! "${bytes}" =~ ^[0-9]+$ ]]; then
+    warn "cannot determine the uncompressed size; skipping the free-space check"
+    return 0
+  fi
+  free_kb="$(df -P -k "${STAGE_DEST}" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [[ ! "${free_kb}" =~ ^[0-9]+$ ]]; then
+    warn "cannot read free space for ${STAGE_DEST}; skipping the free-space check"
+    return 0
+  fi
+  free_bytes=$((free_kb * 1024))
+  payload_bytes="$(stat -c '%s' "${STAGE_PAYLOAD}" 2>/dev/null || stat -f '%z' "${STAGE_PAYLOAD}" 2>/dev/null || printf '0')"
+  # The tree, plus room for an unwrapped container when one is required.
+  want="${bytes}"
+  case "${STAGE_KIND}" in
+    zst_zip | tar_zst) want=$((bytes + payload_bytes)) ;;
+  esac
+  printf 'stage: archive expands to %d bytes; %d bytes free on the destination\n' \
+    "${bytes}" "${free_bytes}" >&2
+  if (( free_bytes < want )); then
+    stage_fail "insufficient free space on ${STAGE_DEST}: need about ${want} bytes (tree plus a temporary container), have ${free_bytes}"
+    exit 2
+  fi
+}
+
+stage_run_integrity() {
+  local out="${STAGE_STATE}/tmp/integrity.txt" rc=0
+  "$@" > "${out}" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    stage_fail "archive integrity check failed (${STAGE_KIND}, exit ${rc}): $(first_line "$(<"${out}")")"
+    exit 1
+  fi
+}
+
+stage_check_encrypted_zip() {
+  local info
+  info="$(unzip -Z -v "${STAGE_PAYLOAD}" 2>&1)" || true
+  if printf '%s\n' "${info}" | grep -qiE 'file security status:[[:space:]]+encrypted|AES|compression method 99|need PK compat'; then
+    stage_fail "archive is encrypted (ZIP encryption or AES); staging cannot read it" \
+      "unlock it first: docs/operations/migration.md, section 'Large encrypted backup: download and unlock'"
+    exit 2
+  fi
+}
+
+# Validate the container and produce STAGE_PAYLOAD (unwrapped when needed).
+stage_prepare_payload() {
+  case "${STAGE_KIND}" in
+    zst_zip)
+      stage_run_integrity zstd -t "${STAGE_ARCHIVE}"
+      STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.zip"
+      zstd -dc "${STAGE_ARCHIVE}" > "${STAGE_PAYLOAD}" || {
+        stage_fail "could not decompress the zstd wrapper: ${STAGE_ARCHIVE}"
+        exit 1
+      }
+      stage_check_encrypted_zip
+      stage_run_integrity unzip -tqq "${STAGE_PAYLOAD}"
+      ;;
+    zip)
+      STAGE_PAYLOAD="${STAGE_ARCHIVE}"
+      stage_check_encrypted_zip
+      stage_run_integrity unzip -tqq "${STAGE_PAYLOAD}"
+      ;;
+    tar_zst)
+      stage_run_integrity zstd -t "${STAGE_ARCHIVE}"
+      STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.tar"
+      zstd -dc "${STAGE_ARCHIVE}" > "${STAGE_PAYLOAD}" || {
+        stage_fail "could not decompress the zstd wrapper: ${STAGE_ARCHIVE}"
+        exit 1
+      }
+      stage_run_integrity tar -tf "${STAGE_PAYLOAD}"
+      ;;
+    tgz)
+      stage_run_integrity gzip -t "${STAGE_ARCHIVE}"
+      stage_run_integrity tar -tf "${STAGE_ARCHIVE}"
+      ;;
+    txz)
+      stage_run_integrity xz -t "${STAGE_ARCHIVE}"
+      stage_run_integrity tar -tf "${STAGE_ARCHIVE}"
+      ;;
+    tbz)
+      stage_run_integrity bzip2 -t "${STAGE_ARCHIVE}"
+      stage_run_integrity tar -tf "${STAGE_ARCHIVE}"
+      ;;
+    tar)
+      stage_run_integrity tar -tf "${STAGE_PAYLOAD}"
+      ;;
+  esac
+}
+
+# GNU tar recurses into a directory member unless --no-recursion is given,
+# which would make later explicit children "not found". When the option is
+# supported, directory entries are extracted too (keeping their modes). On
+# tar builds without it, directories are created with mkdir and the extraction
+# list contains only non-directories.
+stage_detect_tar_options() {
+  STAGE_TAR_OPTS=()
+  STAGE_INCLUDE_DIRS=0
+  case "${STAGE_KIND}" in
+    zip | zst_zip)
+      STAGE_INCLUDE_DIRS=1
+      ;;
+    *)
+      if tar --help 2>&1 | grep -q -- '--no-recursion'; then
+        STAGE_TAR_OPTS=(--no-recursion)
+        STAGE_INCLUDE_DIRS=1
+      fi
+      # A list passed with -T can be read as tar options. Rejecting names that
+      # begin with "-" is the primary defence; this flag makes GNU tar treat
+      # such names literally as a second layer. Probed once and ignored on tar
+      # builds that do not accept it.
+      if tar --verbatim-files-from --help >/dev/null 2>&1; then
+        STAGE_TAR_OPTS+=(--verbatim-files-from)
+      fi
+      ;;
+  esac
+}
+
+# Symlink member names, when the container reports them. tar supplies an entry
+# type per member; a ZIP listing does not, so zipinfo's long form is parsed for
+# a leading "l" (best effort: an unparsed name is simply not treated a link).
+stage_symlink_member_names() {
+  local line name
+  if [[ "${STAGE_KIND}" == zip || "${STAGE_KIND}" == zst_zip ]]; then
+    unzip -Z "${STAGE_PAYLOAD}" 2>/dev/null | while IFS= read -r line; do
+      [[ "${line:0:1}" == "l" ]] || continue
+      line="${line%% -> *}"
+      name="${line##* }"
+      [[ -n "${name}" ]] && stage_normalize_name "${name}"
+    done
+  fi
+}
+
+# Refuse an archive whose symlink member is a parent of another member:
+# extracting the descendant through the link would write outside the staged
+# tree. This is a member-list check, so it runs before anything is extracted.
+stage_reject_symlink_ancestors() {
+  local norm original type member
+  local -a symlinks=() details=()
+  while IFS=$'\t' read -r norm original type; do
+    [[ -n "${norm}" ]] || continue
+    [[ "${type}" == l ]] && symlinks+=("${norm}")
+  done < "${STAGE_STATE}/members.tsv"
+  while IFS= read -r member; do
+    [[ -n "${member}" ]] && symlinks+=("${member}")
+  done < <(stage_symlink_member_names)
+
+  [[ "${#symlinks[@]}" -gt 0 ]] || return 0
+
+  while IFS= read -r member; do
+    [[ -n "${member}" ]] || continue
+    for norm in "${symlinks[@]}"; do
+      [[ "${norm}" == "${member}" ]] && continue
+      if [[ "${member}" == "${norm}/"* ]]; then
+        details+=("symlink: ${norm}" "entry: ${member}")
+      fi
+    done
+  done < "${STAGE_STATE}/manifest.txt"
+
+  if [[ "${#details[@]}" -gt 0 ]]; then
+    stage_fail "refusing a symlink that is an ancestor of another archive entry" \
+      "${details[@]}" \
+      "extracting the descendant through the link would write outside the staged tree"
+    exit 2
+  fi
+}
+
+# Reject unsafe entries and write the normalized manifest the rest of the run
+# compares against. members.tsv maps each normalized path back to the exact
+# member name the container stores (tar keeps a "./" prefix), and records the
+# entry type so extraction can skip directory members and create them itself.
+stage_build_manifest() {
+  local -a names=() types=() details=()
+  local name norm reason type i=0 unsafe_count=0 count line noun
+  local manifest_tmp members_tmp unsafe_file
+
+  # Fresh unpredictable names: these are written incrementally below, so they
+  # must never be an existing entry (a symlink would be followed by >>).
+  manifest_tmp="$(stage_temp_state_file "${STAGE_STATE}" manifest.build)" || exit $?
+  members_tmp="$(stage_temp_state_file "${STAGE_STATE}" members.build)" || exit $?
+  unsafe_file="$(stage_temp_state_file "${STAGE_STATE}/tmp" unsafe)" || exit $?
+  CLEANUP_PATHS+=("${manifest_tmp}" "${members_tmp}" "${unsafe_file}")
+
+  while IFS= read -r name; do
+    names+=("${name}")
+  done < <(stage_archive_names)
+
+  while IFS= read -r type; do
+    types+=("${type}")
+  done < <(stage_archive_types)
+
+  if [[ "${#names[@]}" -eq 0 ]]; then
+    stage_fail "archive contains no entries: ${STAGE_ARCHIVE}"
+    exit 1
+  fi
+
+  for name in "${names[@]}"; do
+    type="${types[$i]:-}"
+    i=$((i + 1))
+    if [[ -z "${type}" ]]; then
+      # ZIP listings do not provide a type column; a trailing slash is a dir.
+      if [[ "${name}" == */ ]]; then
+        type=d
+      else
+        type=-
+      fi
+    fi
+    case "${type}" in
+      b | c | p | s)
+        stage_fail "unsafe archive entry (special file '${type}'): ${name}"
+        exit 2
+        ;;
+    esac
+
+    norm="$(stage_normalize_name "${name}")"
+    # "./" is the archive root marker, not an entry.
+    [[ -z "${norm}" ]] && continue
+    # The root token is this tool's; an archive entry with that name would
+    # overwrite the tree identity and be hidden from the manifest comparison.
+    if [[ "${norm}" == "${STAGE_TREE_ID_NAME}" ]]; then
+      unsafe_count=$((unsafe_count + 1))
+      if (( unsafe_count <= 20 )); then
+        printf 'unsafe entry (reserved staging metadata name): %s\n' "${name}" >> "${unsafe_file}"
+      fi
+      continue
+    fi
+    if reason="$(stage_unsafe_reason "${norm}")"; then
+      unsafe_count=$((unsafe_count + 1))
+      if (( unsafe_count <= 20 )); then
+        printf 'unsafe entry (%s): %s\n' "${reason}" "${name}" >> "${unsafe_file}"
+      fi
+      continue
+    fi
+    printf '%s\n' "${norm}" >> "${manifest_tmp}"
+    printf '%s\t%s\t%s\n' "${norm}" "${name}" "${type}" >> "${members_tmp}"
+  done
+
+  if (( unsafe_count > 0 )); then
+    while IFS= read -r line; do
+      details+=("${line}")
+    done < "${unsafe_file}"
+    noun=entries
+    (( unsafe_count == 1 )) && noun=entry
+    stage_fail "refusing ${unsafe_count} unsafe archive ${noun}" "${details[@]}"
+    exit 2
+  fi
+
+  # Publish each map through the atomic state writer: manifest.txt and
+  # members.tsv may already exist (a resume), and must never be opened in
+  # place where a symlink could redirect the write.
+  LC_ALL=C sort -u "${manifest_tmp}" \
+    | stage_write_state_file "${STAGE_STATE}" manifest.txt \
+    || die 1 "could not write state file ${STAGE_STATE}/manifest.txt"
+  # One mapping per normalized path; first occurrence wins. The mapping is
+  # tab-separated, so the key must be split on TAB: the default blank split
+  # would use only the first word of a path and collapse distinct names such
+  # as "meeting agenda.txt" and "meeting notes.txt".
+  LC_ALL=C sort -t $'\t' -u -k1,1 "${members_tmp}" \
+    | stage_write_state_file "${STAGE_STATE}" members.tsv \
+    || die 1 "could not write state file ${STAGE_STATE}/members.tsv"
+  rm -f "${manifest_tmp}" "${members_tmp}" "${unsafe_file}"
+
+  # Test-only seam: DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD disables the
+  # member-list ancestor refusal so the post-extraction escape check can be
+  # exercised on its own. Inert unless set.
+  if [[ -z "${DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD:-}" ]]; then
+    stage_reject_symlink_ancestors
+  fi
+
+  count="$(wc -l < "${STAGE_STATE}/manifest.txt" | tr -d ' ')"
+  if (( count == 0 )); then
+    stage_fail "archive has no safe entries"
+    exit 1
+  fi
+  printf 'stage: validated %d archive entries\n' "${count}" >&2
+}
+
+stage_progress_mode() {
+  # Only a regular progress file is read; a symlink is treated as absent so its
+  # target is never parsed as this run's progress.
+  [[ -f "${STAGE_STATE}/progress.tsv" && ! -L "${STAGE_STATE}/progress.tsv" ]] || return 0
+  awk -F'\t' '$1 == "# mode" { print $2; exit }' "${STAGE_STATE}/progress.tsv"
+}
+
+# Copy entries that a per-entry run completed before it stopped. Entries in
+# progress.tsv were written only after a successful extraction, so a partially
+# written file from a killed run is never promoted into the tree.
+#
+# A recovery path is only trusted after it has been validated against the member
+# list rebuilt from this archive, and the recovery directory must be a real
+# directory inside <dest>. Both checks run before anything is created or copied,
+# so a tampered progress file or a symlinked workspace cannot direct a write
+# outside the staged tree or leave a half-applied tree behind.
+stage_require_recovery_dir() { # <dir>
+  local dir="$1" real
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing recovery directory ${dir}: it is a symlink"
+  fi
+  [[ -e "${dir}" ]] || return 0
+  if [[ ! -d "${dir}" ]]; then
+    die 2 "refusing recovery directory ${dir}: it is not a directory"
+  fi
+  real="$(cd "${dir}" 2>/dev/null && pwd -P)" || real=""
+  if [[ -z "${real}" ]] || ! path_is_under "${real}" "${STAGE_DEST}"; then
+    die 2 "refusing recovery directory ${dir}: it resolves outside the staging destination"
+  fi
+}
+
+# True only when members.tsv lists the given normalized path. The value goes
+# through the environment so a path containing a backslash is compared
+# literally instead of being unescaped by awk -v.
+stage_member_known() { # <name>
+  STAGE_MEMBER_NAME="$1" awk -F'\t' '
+    $1 == ENVIRON["STAGE_MEMBER_NAME"] { found = 1; exit }
+    END { exit(found ? 0 : 1) }
+  ' "${STAGE_STATE}/members.tsv"
+}
+
+# Validate one path recorded in an interrupted run's progress file. The path
+# must be a member this run validated: no absolute path, no parent segment, no
+# leading dash, and no normalization change. Refuse exit 2 on any mismatch,
+# before anything is created or copied.
+stage_validate_recovery_name() { # <name>
+  local name="$1" reason
+  if reason="$(stage_unsafe_reason "${name}")"; then
+    die 2 "refusing recovery path '${name}': ${reason}"
+  fi
+  if [[ "$(stage_normalize_name "${name}")" != "${name}" ]]; then
+    die 2 "refusing recovery path '${name}': it is not a normalized member name"
+  fi
+  if ! stage_member_known "${name}"; then
+    die 2 "refusing recovery path '${name}': it is not in the validated member list"
+  fi
+}
+
+# Refuse to recover through a symlink. Every component of the destination path
+# is walked from the tree root down to the final entry, including an existing
+# final entry: a symlink anywhere in that path would redirect the copy outside
+# the staged tree. The destination is also proved lexically inside the tree
+# before anything is created or copied.
+stage_require_recovery_destination() { # <name>
+  local name="$1" dest lexical cur comp
+  local -a parts=()
+  dest="${STAGE_TREE}/${name}"
+  lexical="$(norm_abs "${dest}")" || lexical=""
+  if [[ -z "${lexical}" ]] || ! path_is_under "${lexical}" "${STAGE_TREE}"; then
+    die 2 "refusing recovery path '${name}': it resolves outside the staged tree"
+  fi
+  cur="${STAGE_TREE}"
+  IFS='/' read -r -a parts <<< "${name}"
+  for comp in ${parts[@]+"${parts[@]}"}; do
+    [[ -z "${comp}" || "${comp}" == "." ]] && continue
+    cur="${cur}/${comp}"
+    if [[ -L "${cur}" ]]; then
+      die 2 "refusing recovery path '${name}': ${cur} is a symlink"
+    fi
+  done
+}
+
+stage_replay_partial() {
+  local idx name
+  local -a replay=()
+  if [[ -L "${STAGE_STATE}/progress.tsv" || ! -f "${STAGE_STATE}/progress.tsv" ]]; then
+    die 2 "refusing recovery: progress.tsv is not a regular file"
+  fi
+  # Validate every recorded path before copying any, so a single bad row cannot
+  # leave a half-applied tree. The recovery destination is checked here too, so
+  # a symlinked parent planted in the tree is refused before any copy.
+  while IFS=$'\t' read -r idx name; do
+    [[ "${idx}" == "# mode" ]] && continue
+    [[ -n "${name}" ]] || continue
+    stage_validate_recovery_name "${name}"
+    stage_require_recovery_destination "${name}"
+    replay+=("${name}")
+  done < "${STAGE_STATE}/progress.tsv"
+  for name in ${replay[@]+"${replay[@]}"}; do
+    # Check again immediately before each copy: an earlier entry in this replay
+    # can itself be a symlink, and the copy must never travel through it.
+    stage_require_recovery_destination "${name}"
+    if [[ -d "${STAGE_WORK}/${name}" && ! -L "${STAGE_WORK}/${name}" ]]; then
+      mkdir -p "${STAGE_TREE}/${name}"
+    elif [[ -e "${STAGE_WORK}/${name}" || -L "${STAGE_WORK}/${name}" ]]; then
+      mkdir -p "$(dirname "${STAGE_TREE}/${name}")"
+      cp -a "${STAGE_WORK}/${name}" "${STAGE_TREE}/${name}"
+    fi
+  done
+}
+
+stage_extract() {
+  local norm original kind total already=0 mode
+  make_private_dir "${STAGE_TREE}"
+  make_private_dir "${STAGE_STATE}/tmp"
+
+  if [[ -e "${STAGE_WORK}" || -L "${STAGE_WORK}" ]]; then
+    stage_require_recovery_dir "${STAGE_WORK}"
+    if [[ -f "${STAGE_STATE}/work.complete" ]]; then
+      printf 'stage: recovering the last extraction batch\n' >&2
+      cp -a "${STAGE_WORK}/." "${STAGE_TREE}/" || {
+        stage_fail "could not move extracted entries into ${STAGE_TREE}"
+        exit 1
+      }
+    elif [[ "$(stage_progress_mode)" == per-entry ]]; then
+      printf 'stage: recovering entries completed before the interruption\n' >&2
+      stage_replay_partial
+    fi
+    rm -rf "${STAGE_WORK}"
+    rm -f "${STAGE_STATE}/work.complete"
+  fi
+
+  STAGE_REMAINING_NORM=()
+  STAGE_REMAINING_ORIG=()
+  while IFS=$'\t' read -r norm original kind; do
+    [[ -n "${norm}" ]] || continue
+    if [[ "${kind}" == d ]]; then
+      if (( STAGE_INCLUDE_DIRS )); then
+        if [[ -d "${STAGE_TREE}/${norm}" ]]; then
+          already=$((already + 1))
+        else
+          STAGE_REMAINING_NORM+=("${norm}")
+          STAGE_REMAINING_ORIG+=("${original}")
+        fi
+      else
+        mkdir -p "${STAGE_TREE}/${norm}" || {
+          stage_fail "could not create directory: ${STAGE_TREE}/${norm}"
+          exit 1
+        }
+        already=$((already + 1))
+      fi
+    elif [[ -e "${STAGE_TREE}/${norm}" || -L "${STAGE_TREE}/${norm}" ]]; then
+      already=$((already + 1))
+    else
+      STAGE_REMAINING_NORM+=("${norm}")
+      STAGE_REMAINING_ORIG+=("${original}")
+    fi
+  done < "${STAGE_STATE}/members.tsv"
+
+  total="$(wc -l < "${STAGE_STATE}/manifest.txt" | tr -d ' ')"
+  printf 'stage: %d of %d entries already present; %d to extract\n' \
+    "${already}" "${total}" "${#STAGE_REMAINING_ORIG[@]}" >&2
+
+  if [[ "${#STAGE_REMAINING_ORIG[@]}" -eq 0 ]]; then
+    stage_write_status extracted
+    return 0
+  fi
+
+  make_private_dir "${STAGE_WORK}"
+  if [[ -n "${DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES:-}" || -n "${DOTFILES_MIGRATE_THROTTLE_MS:-}" ]]; then
+    mode=per-entry
+  else
+    mode=bulk
+  fi
+  # Replace the header atomically; progress.tsv may be a leftover symlink from a
+  # tampered or interrupted state directory.
+  printf '# mode\t%s\n' "${mode}" | stage_write_state_file "${STAGE_STATE}" progress.tsv
+
+  if [[ "${mode}" == per-entry ]]; then
+    stage_extract_per_entry
+  else
+    stage_extract_bulk
+  fi
+
+  printf '1\n' | stage_write_state_file "${STAGE_STATE}" work.complete
+  cp -a "${STAGE_WORK}/." "${STAGE_TREE}/" || {
+    stage_fail "could not move extracted entries into ${STAGE_TREE}"
+    exit 1
+  }
+  rm -rf "${STAGE_WORK}"
+  rm -f "${STAGE_STATE}/work.complete"
+  stage_write_status extracted
+}
+
+# Escape unzip pattern metacharacters so an archive member is selected as the
+# literal name it was listed as. `unzip` treats the file arguments as wildcard
+# patterns, so `notes[1].txt` matches nothing (exit 11) and `a*?.txt` would match
+# several members. Only the selection argument is escaped; paths written to disk
+# keep their real names.
+unzip_member_pattern() {
+  local name="$1"
+  name="${name//\\/\\\\}"
+  name="${name//\*/\\*}"
+  name="${name//\?/\\?}"
+  name="${name//\[/\\[}"
+  printf '%s\n' "${name}"
+}
+
+stage_extract_per_entry() {
+  local entry original index count=0 rc stop throttle one_list="${STAGE_STATE}/tmp/entry.txt"
+  local total="${#STAGE_REMAINING_ORIG[@]}"
+  stop="${DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES:-0}"
+  throttle="${DOTFILES_MIGRATE_THROTTLE_MS:-0}"
+
+  for index in "${!STAGE_REMAINING_ORIG[@]}"; do
+    original="${STAGE_REMAINING_ORIG[$index]}"
+    entry="${STAGE_REMAINING_NORM[$index]}"
+    count=$((count + 1))
+    rc=0
+    case "${STAGE_KIND}" in
+      zip | zst_zip)
+        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "$(unzip_member_pattern "${original}")" >/dev/null 2>&1 || rc=$?
+        ;;
+      *)
+        printf '%s\n' "${original}" > "${one_list}"
+        tar "${STAGE_TAR_OPTS[@]}" -xf "${STAGE_PAYLOAD}" -C "${STAGE_WORK}" -T "${one_list}" >/dev/null 2>&1 || rc=$?
+        ;;
+    esac
+    if (( rc != 0 )); then
+      stage_fail "extraction failed for entry: ${original}" "archive: ${STAGE_ARCHIVE}" "exit: ${rc}"
+      exit 1
+    fi
+    printf '%d\t%s\n' "${count}" "${entry}" \
+      | stage_append_state_file "${STAGE_STATE}" progress.tsv
+    printf 'stage: [%d/%d] %s\n' "${count}" "${total}" "${entry}" >&2
+
+    if [[ "${throttle}" =~ ^[0-9]+$ ]] && (( throttle > 0 )); then
+      sleep "$(awk -v ms="${throttle}" 'BEGIN { printf "%.3f", ms / 1000 }')"
+    fi
+    if [[ "${stop}" =~ ^[0-9]+$ ]] && (( stop > 0 && count >= stop )); then
+      stage_fail "extraction interrupted after ${count} entries (test seam)"
+      exit 1
+    fi
+  done
+}
+
+stage_extract_bulk() {
+  local entry line count=0 start=0 end=0 index=0 total="${#STAGE_REMAINING_ORIG[@]}" rc=0
+  local list="${STAGE_STATE}/tmp/entries.txt" row chunk_rows=""
+  local progress_batch=""
+  local -a chunk=() pipe_rc=() pattern_chunk=()
+
+  printf '%s\n' "${STAGE_REMAINING_ORIG[@]}" > "${list}"
+
+  case "${STAGE_KIND}" in
+    zip | zst_zip)
+      while (( start < total )); do
+        end=$((start + 100))
+        (( end > total )) && end=$total
+        chunk=("${STAGE_REMAINING_ORIG[@]:start:end-start}")
+        pattern_chunk=()
+        for entry in "${chunk[@]}"; do
+          pattern_chunk+=("$(unzip_member_pattern "${entry}")")
+        done
+        rc=0
+        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "${pattern_chunk[@]}" >/dev/null 2>&1 || rc=$?
+        if (( rc != 0 )); then
+          stage_fail "extraction failed (unzip exit ${rc})"
+          exit 1
+        fi
+        for entry in "${chunk[@]}"; do
+          count=$((count + 1))
+          printf -v row '%d\t%s' "${count}" "${STAGE_REMAINING_NORM[$index]}"
+          chunk_rows+="${row}"$'\n'
+          index=$((index + 1))
+        done
+        printf '%s' "${chunk_rows}" | stage_append_state_file "${STAGE_STATE}" progress.tsv
+        chunk_rows=""
+        printf 'stage: [%d/%d] extracted a zip chunk\n' "${end}" "${total}" >&2
+        start=$end
+      done
+      ;;
+    *)
+      # The listing loop runs in a subshell, so collect its rows in a fresh
+      # temporary file and publish them with one atomic append afterwards.
+      progress_batch="$(stage_temp_state_file "${STAGE_STATE}/tmp" progress.batch)" || exit $?
+      CLEANUP_PATHS+=("${progress_batch}")
+      set +e
+      tar "${STAGE_TAR_OPTS[@]}" -xvf "${STAGE_PAYLOAD}" -C "${STAGE_WORK}" -T "${list}" 2>&1 \
+        | while IFS= read -r line; do
+            count=$((count + 1))
+            printf '%d\t%s\n' "${count}" "${line}" >> "${progress_batch}"
+            printf 'stage: [%d/%d] %s\n' "${count}" "${total}" "${line}" >&2
+          done
+      pipe_rc=("${PIPESTATUS[@]}")
+      set -e
+      if (( pipe_rc[0] != 0 )); then
+        stage_fail "extraction failed (tar exit ${pipe_rc[0]})"
+        exit 1
+      fi
+      cat -- "${progress_batch}" | stage_append_state_file "${STAGE_STATE}" progress.tsv
+      rm -f -- "${progress_batch}"
+      ;;
+  esac
+}
+
+# After extraction, prove lexically that no member resolves outside the tree
+# through a symlink ancestor. readlink returns target text only; nothing is
+# followed, so a broken or cyclic link cannot hide an escape. Only ancestor
+# components are resolved, so a legitimate leaf symlink that points outside is
+# not a failure.
+stage_check_no_escape() {
+  local norm original type rel comp cur target resolved
+  local tree="${STAGE_TREE}"
+  local -a parts=()
+
+  while IFS=$'\t' read -r norm original type; do
+    [[ -n "${norm}" ]] || continue
+    rel="${norm%/*}"
+    [[ "${rel}" == "${norm}" ]] && continue
+    cur="${tree}"
+    IFS='/' read -r -a parts <<< "${rel}"
+    for comp in ${parts[@]+"${parts[@]}"}; do
+      [[ -z "${comp}" || "${comp}" == "." ]] && continue
+      cur="${cur}/${comp}"
+      [[ -L "${cur}" ]] || continue
+      target="$(readlink -- "${cur}" 2>/dev/null)" || target=""
+      [[ -n "${target}" ]] || continue
+      if [[ "${target}" == /* ]]; then
+        resolved="$(norm_abs "${target}" 2>/dev/null)" || resolved="${target}"
+      else
+        resolved="$(norm_abs "$(dirname "${cur}")/${target}" 2>/dev/null)" || resolved=""
+      fi
+      if [[ -z "${resolved}" ]] || ! path_is_under "${resolved}" "${tree}"; then
+        stage_fail "a staged member resolves outside the tree through a symlink" \
+          "symlink: ${cur}" "entry: ${norm}" "resolved: ${resolved:-<unresolvable>}"
+        exit 1
+      fi
+      cur="${resolved}"
+    done
+  done < "${STAGE_STATE}/members.tsv"
+}
+
+# Compare the tree with the manifest captured from the archive listing. Dirs
+# that the archive implied but did not list are allowed; unexpected non-dirs
+# and missing entries are not.
+stage_verify() {
+  local manifest="${STAGE_STATE}/manifest.txt"
+  local actual_all="${STAGE_STATE}/tmp/actual-all.txt"
+  local actual_nondirs="${STAGE_STATE}/tmp/actual-nondirs.txt"
+  local missing extras total line
+  local -a details=()
+
+  ( cd "${STAGE_TREE}" && find . -mindepth 1 -print ) 2>/dev/null \
+    | sed 's#^\./##' | grep -v -x -- "${STAGE_TREE_ID_NAME}" \
+    | LC_ALL=C sort > "${actual_all}" || {
+    stage_fail "could not enumerate ${STAGE_TREE}"
+    exit 1
+  }
+  ( cd "${STAGE_TREE}" && find . -mindepth 1 ! -type d -print ) 2>/dev/null \
+    | sed 's#^\./##' | grep -v -x -- "${STAGE_TREE_ID_NAME}" \
+    | LC_ALL=C sort > "${actual_nondirs}" || true
+
+  missing="$(LC_ALL=C comm -23 "${manifest}" "${actual_all}")"
+  extras="$(LC_ALL=C comm -13 "${manifest}" "${actual_nondirs}")"
+
+  total="$(wc -l < "${manifest}" | tr -d ' ')"
+
+  if [[ -n "${missing}" || -n "${extras}" ]]; then
+    details+=("staged tree: ${STAGE_TREE}")
+    details+=("manifest entries: ${total}")
+    if [[ -n "${missing}" ]]; then
+      details+=("missing entries (first 20):")
+      while IFS= read -r line; do
+        details+=("  ${line}")
+      done < <(printf '%s\n' "${missing}" | head -n 20)
+    fi
+    if [[ -n "${extras}" ]]; then
+      details+=("unexpected entries (first 20):")
+      while IFS= read -r line; do
+        details+=("  ${line}")
+      done < <(printf '%s\n' "${extras}" | head -n 20)
+    fi
+    stage_fail "staged tree does not match the archive manifest" "${details[@]}"
+    exit 1
+  fi
+
+  rm -f "${STAGE_STATE}/error.txt"
+  if ! stage_tree_owned; then
+    stage_fail "refusing to validate ${STAGE_TREE}: it has no ownership marker for this archive"
+    exit 1
+  fi
+  stage_write_status validated
+  log "stage: validated ${total} entries in ${STAGE_TREE}"
+  log "stage: status=validated (state: ${STAGE_STATE})"
+}
+
+# Move the existing tree aside before replacing it. The backup is a sibling of
+# tree (outside .dotfiles-migrate) so a later state reset can never delete it.
+# The rename is finished before any canonical state is written.
+stage_backup_tree() {
+  local stamp collision=1 moved
+  stamp="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null)" || stamp=""
+  [[ -n "${stamp}" ]] || stamp="$(date -u +%Y%m%dT%H%M%S)"
+  moved="${STAGE_DEST}/tree.replaced-${stamp}"
+  while [[ -e "${moved}" || -L "${moved}" ]]; do
+    moved="${STAGE_DEST}/tree.replaced-${stamp}-${collision}"
+    collision=$((collision + 1))
+  done
+  if ! mv -- "${STAGE_TREE}" "${moved}"; then
+    stage_fail "could not move the existing tree aside; nothing was replaced" \
+      "tree: ${STAGE_TREE}" "target: ${moved}"
+    exit 1
+  fi
+  # The backup is foreign content, kept exactly as it was found. It is never
+  # chmod'ed (a chmod on a symlinked backup would change its target instead) and
+  # never tightened later.
+  log "stage: preserved the existing tree at ${moved}"
+}
+
+# A destination written by an older run (or a looser umask) may carry modes that
+# expose the staged data. Tighten only the two directories this tool owns; the
+# user's archive and any foreign tree are never touched. The tree is tightened
+# only when the ownership marker proves this tool created it.
+stage_tighten_existing() {
+  local dir mode
+  for dir in "${STAGE_STATE}" "${STAGE_TREE}"; do
+    [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+    if [[ "${dir}" == "${STAGE_TREE}" ]] && ! stage_tree_owned; then
+      continue
+    fi
+    mode="$(file_mode "${dir}")"
+    [[ -n "${mode}" && "${mode}" != 700 ]] || continue
+    warn "${dir} was mode ${mode}; tightening it to 0700"
+    chmod 700 -- "${dir}" 2>/dev/null || warn "could not tighten ${dir} to 0700"
+  done
+}
+
+# Staged data stays private while it sits in <dest>. The modes a restored home
+# receives are decided when the tree is merged, not taken from the stage. Only
+# the tree this run created (proved by the identity token) is tightened, and the
+# walk never follows a symlink: a link leaf is not -type f/-type d, and a
+# symlinked ancestor cannot be entered from -P.
+stage_tighten_tree() {
+  [[ -d "${STAGE_TREE}" && ! -L "${STAGE_TREE}" ]] || return 0
+  stage_tree_owned || return 0
+  find -P "${STAGE_TREE}" -type d -exec chmod 700 {} + 2>/dev/null || true
+  find -P "${STAGE_TREE}" -type f -exec chmod 600 {} + 2>/dev/null || true
+}
+
+cmd_stage() {
+  local archive="" dest="" resume=0 force=0
+  local status existing_digest digest reset=0 home_real dest_prefix dest_real
+  local owned=0 tree_present=0 marker_digest="" canonical_state="" validate_state=""
+  local digest_rc=0
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --resume) resume=1 ;;
+      --force) force=1 ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          if [[ -z "${archive}" ]]; then
+            archive="$1"
+          elif [[ -z "${dest}" ]]; then
+            dest="$1"
+          else
+            die 1 "unexpected argument: $1"
+          fi
+          shift
+        done
+        break
+        ;;
+      -*)
+        die 1 "unknown option: $1"
+        ;;
+      *)
+        if [[ -z "${archive}" ]]; then
+          archive="$1"
+        elif [[ -z "${dest}" ]]; then
+          dest="$1"
+        else
+          die 1 "unexpected argument: $1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${archive}" && -n "${dest}" ]] \
+    || die 1 "usage: ${PROG} stage <archive> <dest> [--resume] [--force]"
+  [[ -f "${archive}" ]] || die 1 "archive not found: ${archive}"
+  [[ -r "${archive}" ]] || die 1 "archive not readable: ${archive}"
+
+  dest_real="$(cd "${dest}" 2>/dev/null && pwd -P)" || dest_real=""
+  if [[ -z "${dest_real}" ]]; then
+    mkdir -p -- "${dest}" || die 1 "cannot create destination: ${dest}"
+    dest_real="$(cd "${dest}" && pwd -P)" || die 1 "cannot resolve destination: ${dest}"
+  fi
+  dest="${dest_real}"
+
+  home_real="$(cd "${HOME}" && pwd -P)" || die 1 "cannot resolve \$HOME"
+  dest_prefix="${dest%/}/"
+  if [[ "${dest}" == "${home_real}" || "${home_real}" == "${dest_prefix}"* ]]; then
+    die 2 "refusing to stage in ${dest}: it is \$HOME or a parent of \$HOME; choose a subdirectory such as \$HOME/migration/staging"
+  fi
+
+  STAGE_STATE="${dest}/.dotfiles-migrate"
+  STAGE_TREE="${dest}/tree"
+  STAGE_WORK="${STAGE_STATE}/extract.tmp"
+  STAGE_ARCHIVE="${archive}"
+  STAGE_DEST="${dest}"
+  STAGE_PAYLOAD="${archive}"
+  STAGE_FAIL_STATE=""
+  # Refuse a symlinked state directory before reading its status or writing any
+  # failure report through it.
+  stage_require_state_dir "${STAGE_STATE}"
+  STAGE_KIND="$(stage_archive_kind "${archive}")"
+  if [[ "${STAGE_KIND}" == unknown ]]; then
+    die 1 "unsupported archive type: ${archive} (expected .tar, .tar.gz, .tar.zst, .zip, or .zip.zst)"
+  fi
+
+  digest="$(stage_sha256 "${archive}")"
+  STAGE_DIGEST="${digest}"
+  canonical_state="${STAGE_STATE}"
+
+  # Occupancy is decided before anything under <dest> is written. Any existing
+  # entry counts, including a regular file, a symlink and a dangling symlink,
+  # so it cannot be deleted and replaced by the directory-only check.
+  tree_present=0
+  if [[ -e "${STAGE_TREE}" || -L "${STAGE_TREE}" ]]; then
+    tree_present=1
+  fi
+
+  status="$(stage_status)"
+  existing_digest=""
+  digest_rc=0
+  if [[ -d "${STAGE_STATE}" ]]; then
+    existing_digest="$(stage_read_recorded_digest "${STAGE_STATE}")" || digest_rc=$?
+    if (( digest_rc == 1 )); then
+      existing_digest=""
+    elif (( digest_rc != 0 )); then
+      exit "${digest_rc}"
+    fi
+  fi
+  marker_digest=""
+  if [[ -f "${STAGE_STATE}/tree-owned" ]]; then
+    marker_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-owned" 2>/dev/null || true)"
+  fi
+  # Ownership requires an existing tree, the marker, and a digest that matches
+  # both the marker and the archive being staged. Status alone proves nothing.
+  if (( tree_present )) && stage_tree_owned \
+    && [[ -n "${existing_digest}" && "${existing_digest}" == "${digest}" ]] \
+    && [[ "${marker_digest}" == "${digest}" ]]; then
+    owned=1
+  fi
+
+  if (( owned )); then
+    case "${status}" in
+      validated)
+        (( force )) || die 2 "destination is already validated; pass --force to stage again"
+        reset=1
+        ;;
+      started | extracted | failed)
+        if (( force )); then
+          reset=1
+        elif (( resume )); then
+          :
+        else
+          die 2 "destination has an unfinished stage (status ${status}); re-run with --resume or --force"
+        fi
+        ;;
+      none | '')
+        reset=1
+        ;;
+      *)
+        (( force )) || die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
+        reset=1
+        ;;
+    esac
+  elif (( tree_present )); then
+    # Any existing entry without the ownership marker is foreign, whatever the
+    # status file says. It is never deleted: --force moves it aside first.
+    if [[ -n "${existing_digest}" && "${existing_digest}" != "${digest}" ]]; then
+      (( force )) || die 2 "destination was staged from a different archive (expected ${digest}, recorded ${existing_digest}); pass --force to replace it"
+    else
+      (( force )) || die 2 "refusing to replace ${STAGE_TREE}: it already exists and is not a tree this tool owns for this archive (no ownership marker); move it aside or pass --force"
+    fi
+    reset=1
+  elif [[ -d "${STAGE_STATE}" ]]; then
+    if [[ -z "${existing_digest}" ]]; then
+      (( force )) || die 2 "destination has staging state without an archive digest; pass --force to reset"
+    elif [[ "${existing_digest}" != "${digest}" ]]; then
+      (( force )) || die 2 "destination was staged from a different archive (expected ${digest}, recorded ${existing_digest}); pass --force to replace it"
+    else
+      # Matching digest but no marker and no tree: an earlier run was interrupted
+      # after moving the old tree aside. There is nothing to resume; start fresh.
+      reset=1
+    fi
+  else
+    reset=1
+  fi
+
+  if (( reset )); then
+    # Validate in a temporary state directory. The canonical state (digest,
+    # status, marker) is not written until the existing tree, if any, has been
+    # moved aside completely.
+    validate_state="${STAGE_DEST}/.dotfiles-migrate.validate.$$"
+    rm -rf -- "${validate_state}" 2>/dev/null || true
+    make_private_dir "${validate_state}"
+    make_private_dir "${validate_state}/tmp"
+    CLEANUP_PATHS+=("${validate_state}")
+    STAGE_FAIL_STATE="${canonical_state}"
+    STAGE_STATE="${validate_state}"
+  else
+    # Resume: the tree is owned (marker plus matching digest) and is kept.
+    stage_tighten_existing
+    rm -rf "${STAGE_STATE}/tmp"
+    make_private_dir "${STAGE_STATE}/tmp"
+    rm -f "${STAGE_STATE}/error.txt"
+    stage_write_status started
+  fi
+
+  printf 'stage: archive=%s\n' "${archive}" >&2
+  printf 'stage: destination=%s\n' "${dest}" >&2
+
+  require_cmd tar
+  case "${STAGE_KIND}" in
+    zst_zip | tar_zst) require_cmd zstd ;;
+    zip) require_cmd unzip ;;
+    tgz) require_cmd gzip ;;
+    txz) require_cmd xz ;;
+    tbz) require_cmd bzip2 ;;
+  esac
+
+  # Validate the archive before any tree change. A validation failure is
+  # published to the canonical state without an ownership marker.
+  stage_prepare_payload
+  stage_detect_tar_options
+  stage_build_manifest
+  stage_check_space
+
+  if (( reset )); then
+    # (b) Finish the replacement before writing any canonical state. A regular
+    # file, directory, symlink or dangling symlink is renamed to a sibling
+    # backup outside .dotfiles-migrate, never deleted.
+    if (( tree_present )); then
+      stage_backup_tree
+      case "${DOTFILES_MIGRATE_TEST_STOP_AFTER_REPLACE:-}" in
+        '' | 0) ;;
+        *)
+          printf 'stage: interrupted after moving the existing tree aside (test seam)\n' >&2
+          exit 1
+          ;;
+      esac
+    fi
+
+    # (c) Only now create the canonical state/status=started.
+    STAGE_FAIL_STATE=""
+    rm -rf -- "${canonical_state}" 2>/dev/null || true
+    mv -- "${validate_state}" "${canonical_state}" || {
+      printf '%s: error: could not publish the staging state\n' "${PROG}" >&2
+      exit 1
+    }
+    STAGE_STATE="${canonical_state}"
+    case "${STAGE_KIND}" in
+      zst_zip) STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.zip" ;;
+      tar_zst) STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.tar" ;;
+      *) STAGE_PAYLOAD="${STAGE_ARCHIVE}" ;;
+    esac
+    printf '%s\n' "${digest}" | stage_write_state_file "${STAGE_STATE}" archive.sha256
+    stage_write_status started
+  fi
+
+  # Test-only seam: inert unless DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION
+  # is set. It records the same failure state a real interruption would.
+  case "${DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION:-}" in
+    '' | 0) ;;
+    *)
+      stage_fail "validation interrupted (test seam); no tree was written"
+      exit 1
+      ;;
+  esac
+
+  # The tool creates the tree here and records ownership in the same step, so a
+  # later resume can only continue a tree that was written from this archive.
+  # The random identity is stored in both the state directory and the tree
+  # itself, so a different directory placed at this path later is refused.
+  if (( reset )); then
+    local tree_id
+    make_private_dir "${STAGE_TREE}"
+    tree_id="$(stage_new_tree_id)"
+    [[ -n "${tree_id}" ]] || {
+      stage_fail "could not create a tree identity token"
+      exit 1
+    }
+    printf '%s\n' "${tree_id}" | stage_write_state_file "${STAGE_STATE}" tree-id
+    printf '%s\n' "${tree_id}" > "${STAGE_TREE}/${STAGE_TREE_ID_NAME}"
+    chmod 600 -- "${STAGE_STATE}/tree-id" "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" 2>/dev/null || true
+    printf '%s\n' "${digest}" | stage_write_state_file "${STAGE_STATE}" tree-owned
+  fi
+
+  stage_extract
+  stage_check_no_escape
+  stage_tighten_tree
+  stage_verify
+}
+
+# --- rebase-links ------------------------------------------------------------
+#
+# An archive made under a different account (or home path) stores absolute
+# symlinks that point at the old home. A link may be rewritten only when the
+# result is provably reachable, so every link is classified textually first and
+# every row carries the reason it was kept or skipped. Nothing is followed and
+# no target is read or executed.
+
+REBASE_ROOT=""
+REBASE_OLD_HOME=""
+REBASE_NEW_HOME=""
+REBASE_ROWS=()
+REBASE_MEMBERS=""
+REBASE_TOTAL=0
+REBASE_PRESERVE=0
+REBASE_REWRITE=0
+REBASE_SKIP=0
+
+REBASE_CHAIN=""
+REBASE_CHAIN_HOPS=0
+REBASE_FINAL=""
+REBASE_CYCLE=0
+REBASE_ESCAPE=0
+REBASE_TOO_DEEP=0
+REBASE_SEEN=()
+REBASE_CHAIN_LINKS=()
+
+REBASE_ACTION=""
+REBASE_REASON=""
+REBASE_NEW_TARGET=""
+REBASE_MEMBER_HEAD=""
+REBASE_CHAIN_DEPTH=8
+
+rebase_seen() {
+  local needle="$1" item
+  for item in ${REBASE_SEEN[@]+"${REBASE_SEEN[@]}"}; do
+    [[ "${item}" == "${needle}" ]] && return 0
+  done
+  return 1
+}
+
+# Resolve the chain a link starts, following only symlinks that live inside the
+# staged tree. Fills REBASE_CHAIN (text chain), REBASE_FINAL (textual absolute
+# final target), REBASE_CHAIN_LINKS (in-tree links visited after the head), and
+# the cycle/escape/depth flags.
+rebase_resolve_chain() {
+  local link_abs="$1" cur target next
+  REBASE_CHAIN=""
+  REBASE_CHAIN_HOPS=0
+  REBASE_CYCLE=0
+  REBASE_ESCAPE=0
+  REBASE_TOO_DEEP=0
+  REBASE_SEEN=("${link_abs}")
+  REBASE_CHAIN_LINKS=()
+  cur="${link_abs}"
+  REBASE_CHAIN="${link_abs}"
+
+  while target="$(readlink -- "${cur}" 2>/dev/null)"; do
+    if [[ "${target}" == /* ]]; then
+      if ! next="$(norm_abs "${target}")"; then
+        REBASE_ESCAPE=1
+        REBASE_CHAIN+=" -> ${target}"
+        break
+      fi
+    elif ! next="$(norm_abs "$(dirname "${cur}")/${target}")"; then
+      REBASE_ESCAPE=1
+      REBASE_CHAIN+=" -> ${target}"
+      break
+    fi
+    REBASE_CHAIN+=" -> ${next}"
+    REBASE_CHAIN_HOPS=$((REBASE_CHAIN_HOPS + 1))
+    cur="${next}"
+    if path_is_under "${cur}" "${REBASE_ROOT}" && [[ -L "${cur}" ]]; then
+      if rebase_seen "${cur}"; then
+        REBASE_CYCLE=1
+        break
+      fi
+      REBASE_CHAIN_LINKS+=("${cur}")
+      REBASE_SEEN+=("${cur}")
+      if (( REBASE_CHAIN_HOPS >= REBASE_CHAIN_DEPTH )); then
+        REBASE_TOO_DEEP=1
+        break
+      fi
+      continue
+    fi
+    break
+  done
+  REBASE_FINAL="${cur}"
+}
+
+# True when an absolute path is present in the staged tree (as the new home's
+# content) or on this host.
+rebase_path_exists() {
+  local abs="$1" candidate
+  [[ -e "${abs}" || -L "${abs}" ]] && return 0
+  if candidate="$(home_to_tree "${REBASE_ROOT}" "${REBASE_NEW_HOME}" "${abs}")"; then
+    [[ -e "${candidate}" || -L "${candidate}" ]] && return 0
+  fi
+  return 1
+}
+
+# Decide what to do with one link. Sets REBASE_ACTION (preserve|rewrite|skip),
+# REBASE_REASON, and REBASE_NEW_TARGET for a rewrite.
+rebase_classify() {
+  local suffix rewritten
+  REBASE_ACTION=preserve
+  REBASE_REASON=""
+  REBASE_NEW_TARGET=""
+
+  if (( REBASE_CYCLE )); then
+    REBASE_ACTION=skip
+    REBASE_REASON="symlink cycle"
+    return
+  fi
+  if (( REBASE_ESCAPE )); then
+    REBASE_ACTION=skip
+    REBASE_REASON="target escapes the staged tree via .."
+    return
+  fi
+  if (( REBASE_TOO_DEEP )); then
+    REBASE_ACTION=skip
+    REBASE_REASON="chain deeper than ${REBASE_CHAIN_DEPTH} links"
+    return
+  fi
+
+  if path_is_under "${REBASE_FINAL}" "${REBASE_ROOT}"; then
+    REBASE_REASON="relative link inside the staged tree"
+    return
+  fi
+
+  if path_is_under "${REBASE_FINAL}" "${REBASE_NEW_HOME}"; then
+    if rebase_path_exists "${REBASE_FINAL}"; then
+      REBASE_REASON="already under the new home"
+    else
+      REBASE_ACTION=skip
+      REBASE_REASON="dangling under the new home: ${REBASE_FINAL}"
+    fi
+    return
+  fi
+
+  if [[ -n "${REBASE_OLD_HOME}" ]] && path_is_under "${REBASE_FINAL}" "${REBASE_OLD_HOME}"; then
+    suffix="$(path_suffix "${REBASE_FINAL}" "${REBASE_OLD_HOME}")"
+    rewritten="${REBASE_NEW_HOME%/}${suffix:+/${suffix}}"
+    if rebase_path_exists "${rewritten}"; then
+      REBASE_ACTION=rewrite
+      REBASE_NEW_TARGET="${rewritten}"
+      REBASE_REASON="rebased from the old home"
+    else
+      REBASE_ACTION=skip
+      REBASE_REASON="dangling after rebase: ${rewritten} is not in the staged tree or on this host"
+    fi
+    return
+  fi
+
+  if [[ -z "${REBASE_OLD_HOME}" ]]; then
+    REBASE_ACTION=skip
+    REBASE_REASON="absolute target outside the new home; pass --old-home to classify it"
+    return
+  fi
+
+  if [[ -e "${REBASE_FINAL}" || -L "${REBASE_FINAL}" ]]; then
+    REBASE_REASON="outside the old and new home; exists on this host"
+  else
+    REBASE_ACTION=skip
+    REBASE_REASON="absolute target outside the old and new home and missing"
+  fi
+}
+
+rebase_record() {
+  local link_rel="$1" target_text="$2" reason chain=""
+  reason="${REBASE_REASON//|//}"
+  reason="${reason//$'\n'/ }"
+  if (( REBASE_CHAIN_HOPS > 1 )); then
+    chain="; chain: ${REBASE_CHAIN}"
+  fi
+  REBASE_ROWS+=("${link_rel}|${target_text}|${REBASE_ACTION}|${reason}${chain}")
+  REBASE_TOTAL=$((REBASE_TOTAL + 1))
+  case "${REBASE_ACTION}" in
+    rewrite) REBASE_REWRITE=$((REBASE_REWRITE + 1)) ;;
+    preserve) REBASE_PRESERVE=$((REBASE_PRESERVE + 1)) ;;
+    skip) REBASE_SKIP=$((REBASE_SKIP + 1)) ;;
+  esac
+}
+
+# True when $1 was reached through a chain whose head was rewritten. Sets
+# REBASE_MEMBER_HEAD to that head.
+rebase_member_head() {
+  local want="$1" stored_link stored_head
+  REBASE_MEMBER_HEAD=""
+  [[ -n "${REBASE_MEMBERS}" ]] || return 1
+  while IFS='|' read -r stored_link stored_head; do
+    [[ "${stored_link}" == "${want}" ]] || continue
+    REBASE_MEMBER_HEAD="${stored_head}"
+    return 0
+  done <<< "${REBASE_MEMBERS}"
+  return 1
+}
+
+rebase_record_members() {
+  local head="$1" member
+  for member in ${REBASE_CHAIN_LINKS[@]+"${REBASE_CHAIN_LINKS[@]}"}; do
+    REBASE_MEMBERS+="${member}|${head}"$'\n'
+  done
+}
+
+# Commit a prepared replacement link over the original entry. Only a rename
+# primitive is used: the prepared link is renamed over the entry itself, so the
+# original is never removed before a complete replacement exists. A failure
+# leaves the temporary link removed and the original entry untouched.
+#
+# Test-only seam (inert unless set):
+#   DOTFILES_MIGRATE_TEST_MV_FAIL=1  Fail the rename after the temporary link
+#                                    exists, proving the original survives.
+rebase_commit_link() {
+  local tmp="$1" link_abs="$2"
+  shift 2
+  if [[ "${DOTFILES_MIGRATE_TEST_MV_FAIL:-}" == 1 ]]; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace ${link_abs}: the original link is unchanged"
+  fi
+  if ! mv "$@" -- "${tmp}" "${link_abs}"; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace ${link_abs}: the original link is unchanged"
+  fi
+}
+
+# Replace a link without following it or deleting the original first. The
+# replacement is created beside the original. GNU mv -T renames it over the
+# entry; BSD mv -h does the same. A host with neither primitive is refused
+# (exit 2) and the original entry and its target are left exactly as they were.
+# No ln -s replacement is used: ln can unlink the entry before it creates the
+# new link, which would destroy it on failure.
+#
+# Test-only seams (inert unless set):
+#   DOTFILES_MIGRATE_TEST_NO_MV_T=1  Force the portable replacement path.
+#   DOTFILES_MIGRATE_TEST_NO_MV_H=1  Force mv -h to look unsupported, so the
+#                                    no-primitive refusal is exercised.
+rebase_write_link() {
+  local link_abs="$1" new_target="$2" dir tmp
+  dir="$(dirname "${link_abs}")"
+  tmp="${dir}/.dotfiles-migrate-link.$$"
+  while [[ -e "${tmp}" || -L "${tmp}" ]]; do
+    tmp="${tmp}.x"
+  done
+  ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
+  if mv_supports_target_dir; then
+    rebase_commit_link "${tmp}" "${link_abs}" -fT
+    return 0
+  fi
+  if ! mv_supports_no_dereference; then
+    rm -f -- "${tmp}"
+    die 2 "cannot safely replace ${link_abs}: mv supports neither -T nor -h; the original link was not changed"
+  fi
+  rebase_commit_link "${tmp}" "${link_abs}" -fh
+}
+
+print_rebase_table() {
+  local row link raw action reason
+  log ""
+  printf '%-38s | %-46s | %-8s | %s\n' "LINK" "OLD TARGET" "ACTION" "REASON"
+  printf '%s\n' "---------------------------------------+------------------------------------------------+----------+-------"
+  for row in ${REBASE_ROWS[@]+"${REBASE_ROWS[@]}"}; do
+    IFS='|' read -r link raw action reason <<< "${row}"
+    printf '%-38s | %-46s | %-8s | %s\n' "${link}" "${raw}" "${action}" "${reason}"
+  done
+}
+
+cmd_rebase_links() {
+  local root="" old_home="" new_home="" apply=0
+  local link_abs rel raw member_rel home_real
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --apply) apply=1 ;;
+      --old-home)
+        [[ "$#" -ge 2 ]] || die 1 "--old-home requires a path argument"
+        old_home="$2"
+        shift
+        ;;
+      --old-home=*) old_home="${1#*=}" ;;
+      --new-home)
+        [[ "$#" -ge 2 ]] || die 1 "--new-home requires a path argument"
+        new_home="$2"
+        shift
+        ;;
+      --new-home=*) new_home="${1#*=}" ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+          root="$1"
+          shift
+        done
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *)
+        [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+        root="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${root}" ]] || die 1 "usage: ${PROG} rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]"
+  [[ -d "${root}" ]] || die 1 "staged tree not found: ${root}"
+  [[ -n "${new_home}" ]] || new_home="${HOME}"
+  [[ "${new_home}" == /* ]] || die 1 "--new-home must be an absolute path"
+  if [[ -n "${old_home}" && "${old_home}" != /* ]]; then
+    die 1 "--old-home must be an absolute path"
+  fi
+
+  REBASE_ROOT="$(cd "${root}" && pwd -P)" || die 1 "cannot resolve ${root}"
+  REBASE_NEW_HOME="$(norm_abs "${new_home}")" || die 1 "cannot normalize --new-home: ${new_home}"
+  REBASE_OLD_HOME=""
+  if [[ -n "${old_home}" ]]; then
+    REBASE_OLD_HOME="$(norm_abs "${old_home}")" || die 1 "cannot normalize --old-home: ${old_home}"
+    [[ "${REBASE_OLD_HOME}" != / ]] || die 1 "--old-home cannot be the filesystem root"
+  fi
+  [[ "${REBASE_NEW_HOME}" != / ]] || die 1 "--new-home cannot be the filesystem root"
+
+  home_real="$(cd "${HOME}" && pwd -P)" || die 1 "cannot resolve \$HOME"
+  if [[ "${REBASE_ROOT}" == "${home_real}" || "${home_real}" == "${REBASE_ROOT%/}/"* ]]; then
+    die 2 "refusing to rebase links in ${REBASE_ROOT}: it is \$HOME or a parent of \$HOME"
+  fi
+
+  log "Root: ${REBASE_ROOT}"
+  log "New home: ${REBASE_NEW_HOME}"
+  if [[ -n "${REBASE_OLD_HOME}" ]]; then
+    log "Old home: ${REBASE_OLD_HOME}"
+  fi
+
+  while IFS= read -r link_abs; do
+    [[ -n "${link_abs}" ]] || continue
+    rel="${link_abs#"${REBASE_ROOT%/}/"}"
+    raw="$(readlink -- "${link_abs}" 2>/dev/null)" || raw=""
+    rebase_resolve_chain "${link_abs}"
+
+    if rebase_member_head "${link_abs}"; then
+      member_rel="${REBASE_MEMBER_HEAD#"${REBASE_ROOT%/}/"}"
+      REBASE_ACTION=preserve
+      REBASE_REASON="chain member of ${member_rel}; rewritten with that head"
+      rebase_record "${rel}" "${raw}"
+      continue
+    fi
+
+    rebase_classify "${raw}"
+    if [[ "${REBASE_ACTION}" == rewrite ]]; then
+      # A rewritten chain head collapses the chain: the intermediate links are
+      # reported once, with the head, instead of being rewritten twice.
+      rebase_record_members "${link_abs}"
+      if (( apply )); then
+        rebase_write_link "${link_abs}" "${REBASE_NEW_TARGET}"
+        log "rewrote ${rel} -> ${REBASE_NEW_TARGET}"
+      fi
+    fi
+    rebase_record "${rel}" "${raw}"
+  done < <(find "${REBASE_ROOT}" -mindepth 1 -type l -print | LC_ALL=C sort)
+
+  print_rebase_table
+
+  log ""
+  printf 'Summary: %d link(s): %d preserved, %d rewritten, %d skipped\n' \
+    "${REBASE_TOTAL}" "${REBASE_PRESERVE}" "${REBASE_REWRITE}" "${REBASE_SKIP}"
+
+  if (( apply == 0 && REBASE_REWRITE > 0 )); then
+    log "DRY-RUN: no changes made. Re-run with --apply to rewrite ${REBASE_REWRITE} link(s)."
+  fi
+  if (( REBASE_SKIP > 0 )); then
+    log "Verdict: partial — ${REBASE_SKIP} link(s) skipped or undecided (exit 3)"
+    exit 3
+  fi
+  log "Verdict: every symlink is classified (exit 0)"
+}
+
+# --- inventory ---------------------------------------------------------------
+#
+# A restored link can point at something the backup never contained: optional
+# runtime support, a driver, or a service the target host retired. Inventory
+# resolves every requirement before anything is applied and never writes,
+# enables, or starts anything.
+
+INVENTORY_ROOT=""
+INVENTORY_OLD_HOME=""
+INVENTORY_NEW_HOME=""
+INVENTORY_MAPS=()
+INVENTORY_ROWS=()
+INVENTORY_TOTAL=0
+INVENTORY_TREE=0
+INVENTORY_LIVE=0
+INVENTORY_MAPPED=0
+INVENTORY_MISSING=0
+INVENTORY_RETIRED=0
+
+# Component rules, tried in order against the absolute target path. The first
+# match wins; `other` is the fallback. Extend by adding a row.
+INVENTORY_COMPONENT_RULES=(
+  "gstack|*/.gstack/*"
+  "gstack|*/gstack/*"
+  "cua-driver|*cua-driver*"
+  "cua-driver|*CUA Driver*"
+  "snap|/snap/*"
+  "snap|/var/snap/*"
+  "snap|*snapd*"
+  "openclaw|*openclaw*"
+  "agentmemory|*agentmemory*"
+)
+
+# Retired services: matched against link targets and unit file paths. These are
+# reported DO NOT ENABLE; nothing here is ever started or enabled.
+INVENTORY_RETIRED_RULES=(
+  "/snap/*|Snap mounts are retired on this host"
+  "/var/snap/*|Snap data is retired on this host"
+  "*/snap/*.mount|Snap mount units are retired"
+  "*snapd.service|snapd is retired and must not be enabled"
+  "*snapd.socket|snapd is retired and must not be enabled"
+  "*snapd.seeded.service|snapd is retired and must not be enabled"
+)
+
+# Supported replacement layouts. A target from an old per-user install is
+# satisfied by the package manager's current layout. Rows are
+# "component|glob relative to the new home|subdirectory".
+INVENTORY_REPLACEMENT_RULES=(
+  "openclaw|.local/share/mise/installs/*openclaw*/*|bin"
+  "openclaw|.local/share/mise/installs/*openclaw*/*|"
+  "openclaw|.local/share/mise/installs/*openclaw*|bin"
+  "openclaw|.local/share/openclaw|bin"
+  "agentmemory|.local/share/mise/installs/*agentmemory*/*|bin"
+  "agentmemory|.local/share/mise/installs/*agentmemory*/*|"
+  "agentmemory|.local/share/mise/installs/*agentmemory*|"
+  "agentmemory|.agentmemory|bin"
+  "agentmemory|.agentmemory|packages/mcp"
+)
+
+INVENTORY_COMPONENTS=(gstack cua-driver snap openclaw agentmemory other)
+
+inv_component() {
+  local path="$1" rule component pattern
+  for rule in "${INVENTORY_COMPONENT_RULES[@]}"; do
+    IFS='|' read -r component pattern <<< "${rule}"
+    # shellcheck disable=SC2254
+    case "${path}" in
+      ${pattern}) printf '%s\n' "${component}"; return 0 ;;
+    esac
+  done
+  printf 'other\n'
+}
+
+inv_retired_reason() {
+  local path="$1" rule pattern reason
+  for rule in "${INVENTORY_RETIRED_RULES[@]}"; do
+    IFS='|' read -r pattern reason <<< "${rule}"
+    # shellcheck disable=SC2254
+    case "${path}" in
+      ${pattern}) printf '%s\n' "${reason}"; return 0 ;;
+    esac
+  done
+  return 1
+}
+
+inv_apply_maps() {
+  local path="$1" entry old new suffix
+  for entry in ${INVENTORY_MAPS[@]+"${INVENTORY_MAPS[@]}"}; do
+    old="${entry%%=*}"
+    new="${entry#*=}"
+    [[ -n "${old}" && -n "${new}" ]] || continue
+    path_is_under "${path}" "${old}" || continue
+    suffix="$(path_suffix "${path}" "${old}")"
+    if [[ -z "${suffix}" ]]; then
+      printf '%s\n' "${new}"
+    else
+      printf '%s/%s\n' "${new%/}" "${suffix}"
+    fi
+    return 0
+  done
+  return 1
+}
+
+inv_replacement() {
+  local component="$1" basename="$2" rule comp relglob sub dir candidate
+  for rule in "${INVENTORY_REPLACEMENT_RULES[@]}"; do
+    IFS='|' read -r comp relglob sub <<< "${rule}"
+    [[ "${comp}" == "${component}" ]] || continue
+    while IFS= read -r dir; do
+      [[ -n "${dir}" ]] || continue
+      for candidate in "${dir}${sub:+/${sub}}/${basename}" "${dir}/${basename}"; do
+        if [[ -e "${candidate}" ]]; then
+          printf '%s\n' "${candidate}"
+          return 0
+        fi
+      done
+    done < <(compgen -G "${INVENTORY_NEW_HOME}/${relglob}" 2>/dev/null | LC_ALL=C sort)
+  done
+  return 1
+}
+
+inv_record() {
+  local component="$1" target="$2" status="$3" note="${4:-}"
+  note="${note//|//}"
+  note="${note//$'\n'/ }"
+  INVENTORY_ROWS+=("${component}|${target}|${status}|${note}")
+  INVENTORY_TOTAL=$((INVENTORY_TOTAL + 1))
+  case "${status}" in
+    "present in tree") INVENTORY_TREE=$((INVENTORY_TREE + 1)) ;;
+    "present live") INVENTORY_LIVE=$((INVENTORY_LIVE + 1)) ;;
+    "mapped to "*) INVENTORY_MAPPED=$((INVENTORY_MAPPED + 1)) ;;
+    missing) INVENTORY_MISSING=$((INVENTORY_MISSING + 1)) ;;
+    retired) INVENTORY_RETIRED=$((INVENTORY_RETIRED + 1)) ;;
+  esac
+}
+
+inv_resolve() {
+  local link_abs="$1" raw="$2" target component retired mapped candidate
+  local suffix rebased replacement base
+
+  if [[ "${raw}" == /* ]]; then
+    target="$(norm_abs "${raw}")" || target="${raw}"
+  elif ! target="$(norm_abs "$(dirname "${link_abs}")/${raw}")"; then
+    inv_record "$(inv_component "${raw}")" "${raw}" "missing" \
+      "relative target escapes the staged tree"
+    return
+  fi
+
+  component="$(inv_component "${target}")"
+  if retired="$(inv_retired_reason "${target}")"; then
+    inv_record "${component}" "${target}" "retired" "DO NOT ENABLE: ${retired}"
+    return
+  fi
+
+  if mapped="$(inv_apply_maps "${target}")"; then
+    if [[ -e "${mapped}" ]]; then
+      inv_record "${component}" "${target}" "mapped to ${mapped}" "explicit --map"
+    else
+      inv_record "${component}" "${target}" "missing" "explicit --map ${mapped} does not exist"
+    fi
+    return
+  fi
+
+  if path_is_under "${target}" "${INVENTORY_ROOT}" \
+      && [[ -e "${target}" || -L "${target}" ]]; then
+    inv_record "${component}" "${target}" "present in tree" "relative target inside the staged tree"
+    return
+  fi
+
+  if path_is_under "${target}" "${INVENTORY_NEW_HOME}"; then
+    if candidate="$(home_to_tree "${INVENTORY_ROOT}" "${INVENTORY_NEW_HOME}" "${target}")" \
+        && [[ -e "${candidate}" || -L "${candidate}" ]]; then
+      inv_record "${component}" "${target}" "present in tree" "matches the new home layout"
+      return
+    fi
+  fi
+
+  if [[ -e "${target}" || -L "${target}" ]]; then
+    inv_record "${component}" "${target}" "present live" ""
+    return
+  fi
+
+  if [[ -n "${INVENTORY_OLD_HOME}" ]] && path_is_under "${target}" "${INVENTORY_OLD_HOME}"; then
+    suffix="$(path_suffix "${target}" "${INVENTORY_OLD_HOME}")"
+    rebased="${INVENTORY_NEW_HOME%/}${suffix:+/${suffix}}"
+    if candidate="$(home_to_tree "${INVENTORY_ROOT}" "${INVENTORY_NEW_HOME}" "${rebased}")" \
+        && [[ -e "${candidate}" || -L "${candidate}" ]]; then
+      inv_record "${component}" "${target}" "present in tree" "rebased path ${rebased} is staged"
+      return
+    fi
+  fi
+
+  base="$(basename "${target}")"
+  if replacement="$(inv_replacement "${component}" "${base}")"; then
+    inv_record "${component}" "${target}" "mapped to ${replacement}" "supported replacement layout"
+    return
+  fi
+
+  inv_record "${component}" "${target}" "missing" \
+    "not in the staged tree, not on this host, and no ${component} replacement layout"
+}
+
+inv_scan_units() {
+  local file reason rel
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] || continue
+    reason="$(inv_retired_reason "${file}")" || continue
+    rel="${file#"${INVENTORY_ROOT%/}/"}"
+    inv_record "snap" "unit:${rel}" "retired" "DO NOT ENABLE: ${reason} (unit file in the staged tree)"
+  done < <(find "${INVENTORY_ROOT}" -mindepth 1 -type f -name 'snapd*' -print | LC_ALL=C sort)
+}
+
+inv_print_table() {
+  local component row comp target status note printed
+  for component in "${INVENTORY_COMPONENTS[@]}"; do
+    printed=0
+    for row in ${INVENTORY_ROWS[@]+"${INVENTORY_ROWS[@]}"}; do
+      IFS='|' read -r comp target status note <<< "${row}"
+      [[ "${comp}" == "${component}" ]] || continue
+      if (( printed == 0 )); then
+        log ""
+        log "${component}"
+        printf '  %-52s | %-16s | %s\n' "REQUIRED TARGET" "STATUS" "NOTE"
+        printf '  %s\n' "-----------------------------------------------------+------------------+------"
+        printed=1
+      fi
+      printf '  %-52s | %-16s | %s\n' "${target}" "${status}" "${note}"
+    done
+  done
+}
+
+inv_print_followups() {
+  local row comp target status note printed=0
+  for row in ${INVENTORY_ROWS[@]+"${INVENTORY_ROWS[@]}"}; do
+    IFS='|' read -r comp target status note <<< "${row}"
+    case "${status}" in
+      missing | retired)
+        if (( printed == 0 )); then
+          log ""
+          log "Manual follow-up:"
+          printed=1
+        fi
+        log "  ${comp}: ${target} — ${note}"
+        ;;
+    esac
+  done
+  if (( printed == 0 )); then
+    log ""
+    log "Manual follow-up: none"
+  fi
+}
+
+cmd_inventory() {
+  local root="" old_home="" new_home="" mapping link_abs raw
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --old-home)
+        [[ "$#" -ge 2 ]] || die 1 "--old-home requires a path argument"
+        old_home="$2"
+        shift
+        ;;
+      --old-home=*) old_home="${1#*=}" ;;
+      --new-home)
+        [[ "$#" -ge 2 ]] || die 1 "--new-home requires a path argument"
+        new_home="$2"
+        shift
+        ;;
+      --new-home=*) new_home="${1#*=}" ;;
+      --map)
+        [[ "$#" -ge 2 ]] || die 1 "--map requires OLD=NEW"
+        [[ "$2" == *=* ]] || die 1 "--map requires OLD=NEW, got: $2"
+        INVENTORY_MAPS+=("$2")
+        shift
+        ;;
+      --map=*)
+        mapping="${1#*=}"
+        [[ "${mapping}" == *=* ]] || die 1 "--map requires OLD=NEW, got: ${mapping}"
+        INVENTORY_MAPS+=("${mapping}")
+        ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+          root="$1"
+          shift
+        done
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *)
+        [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+        root="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${root}" ]] || die 1 "usage: ${PROG} inventory <root> [--old-home PATH] [--new-home PATH] [--map OLD=NEW]..."
+  [[ -d "${root}" ]] || die 1 "staged tree not found: ${root}"
+  [[ -n "${new_home}" ]] || new_home="${HOME}"
+  [[ "${new_home}" == /* ]] || die 1 "--new-home must be an absolute path"
+  if [[ -n "${old_home}" && "${old_home}" != /* ]]; then
+    die 1 "--old-home must be an absolute path"
+  fi
+
+  INVENTORY_ROOT="$(cd "${root}" && pwd -P)" || die 1 "cannot resolve ${root}"
+  INVENTORY_NEW_HOME="$(norm_abs "${new_home}")" || die 1 "cannot normalize --new-home: ${new_home}"
+  INVENTORY_OLD_HOME=""
+  if [[ -n "${old_home}" ]]; then
+    INVENTORY_OLD_HOME="$(norm_abs "${old_home}")" || die 1 "cannot normalize --old-home: ${old_home}"
+  fi
+
+  log "Root: ${INVENTORY_ROOT}"
+  log "New home: ${INVENTORY_NEW_HOME}"
+  if [[ -n "${INVENTORY_OLD_HOME}" ]]; then
+    log "Old home: ${INVENTORY_OLD_HOME}"
+  fi
+  if [[ "${#INVENTORY_MAPS[@]}" -gt 0 ]]; then
+    log "Explicit mappings: ${INVENTORY_MAPS[*]}"
+  fi
+
+  while IFS= read -r link_abs; do
+    [[ -n "${link_abs}" ]] || continue
+    raw="$(readlink -- "${link_abs}" 2>/dev/null)" || raw=""
+    inv_resolve "${link_abs}" "${raw}"
+  done < <(find "${INVENTORY_ROOT}" -mindepth 1 -type l -print | LC_ALL=C sort)
+
+  inv_scan_units
+  inv_print_table
+  inv_print_followups
+
+  log ""
+  printf 'Summary: %d target(s): %d present in tree, %d present live, %d mapped, %d missing, %d retired\n' \
+    "${INVENTORY_TOTAL}" "${INVENTORY_TREE}" "${INVENTORY_LIVE}" "${INVENTORY_MAPPED}" \
+    "${INVENTORY_MISSING}" "${INVENTORY_RETIRED}"
+
+  if (( INVENTORY_MISSING > 0 || INVENTORY_RETIRED > 0 )); then
+    log "Verdict: partial — a required target is missing or a retired service is referenced (exit 3)"
+    exit 3
+  fi
+  log "Verdict: every required target resolves (exit 0)"
+}
+
+# --- merge-report ------------------------------------------------------------
+#
+# A restore overlaps the live home. Some overlapping paths are byte-identical,
+# some differ only because an application rewrote its own state, and some are
+# real conflicts. Comparing before writing separates the three and keeps both
+# versions of every conflict, so a merge is a decision instead of a silent
+# overwrite. Nothing under the live root is created, modified, or deleted: the
+# only writes are the conflict copies under --conflicts-dir.
+#
+# Machine-local state (caches, keyrings, agent and browser state) is never
+# proposed for overwrite. Managed configuration files stay reportable; they are
+# not protected by default.
+
+MERGE_STAGED=""
+MERGE_LIVE=""
+MERGE_NEW_HOME=""
+MERGE_CONFLICTS=""
+MERGE_TMP=""
+MERGE_RULES=()
+MERGE_PROTECT_REL=()
+MERGE_PATHS=()
+MERGE_ROWS=()
+MERGE_COPY_ROWS=()
+MERGE_FOLLOWUPS=()
+MERGE_TOTAL=0
+MERGE_IDENTICAL=0
+MERGE_NEW=0
+MERGE_CONFLICT=0
+MERGE_RESOLVED=0
+MERGE_UNRESOLVED=0
+MERGE_LOCAL=0
+MERGE_LIVE_ONLY=""
+MERGE_RULE_VALUE=""
+MERGE_RULE_PATTERN=""
+MERGE_ACTION=""
+MERGE_COPY_STAGED=""
+MERGE_COPY_LIVE=""
+MERGE_COPY_ERR=""
+MERGE_COPY_FAILED=0
+MERGE_COPY_DEST=""
+MERGE_LIVE_LINK_REL=""
+MERGE_LIVE_LINK_TEXT=""
+
+# Relative prefixes that are machine-local state. A path equal to, or under, one
+# of these is reported LOCAL-STATE and never copied or proposed for overwrite.
+# Format: "<relative-prefix>|<reason>". Managed configuration is deliberately
+# absent: a file such as .config/mise/mise.toml must stay reportable.
+MERGE_LOCAL_STATE_RULES=(
+  ".cache|tool caches and build output"
+  ".local/share|application data and installed tools"
+  ".local/state|application runtime state"
+  ".config/opencode|OpenCode runtime state"
+  ".agentmemory|AgentMemory state, including the memory store"
+  ".gnupg|GnuPG keyring and trust database"
+  ".ssh|SSH private keys and known_hosts"
+  ".mozilla/firefox|Firefox profile directory"
+  ".mozilla/thunderbird|Thunderbird profile directory"
+  ".config/google-chrome|Chrome profile directory"
+  ".config/chromium|Chromium profile directory"
+  ".config/microsoft-edge|Edge profile directory"
+  ".config/BraveSoftware|Brave profile directory"
+  ".config/brave|Brave profile directory"
+  ".config/vivaldi|Vivaldi profile directory"
+  ".config/opera|Opera profile directory"
+)
+
+# True when relative path $1 is $2 or sits under it.
+merge_rel_under() {
+  local rel="$1" base="$2"
+  [[ -n "${base}" ]] || return 1
+  [[ "${rel}" == "${base%/}" || "${rel}" == "${base%/}/"* ]]
+}
+
+merge_entry_kind() {
+  local path="$1"
+  if [[ -L "${path}" ]]; then
+    printf 'symlink\n'
+  elif [[ -f "${path}" ]]; then
+    printf 'file\n'
+  elif [[ -d "${path}" ]]; then
+    printf 'directory\n'
+  elif [[ -e "${path}" ]]; then
+    printf 'special\n'
+  else
+    printf 'absent\n'
+  fi
+}
+
+file_size() {
+  stat -c '%s' "$1" 2>/dev/null || stat -f '%z' "$1" 2>/dev/null || printf '?'
+}
+
+# Resolve --conflicts-dir to a lexical absolute path without following any
+# symlink. Every existing component except the final one must be a real
+# directory, and the final one must not be a symlink either: a reused path
+# cannot redirect the copies outside the directory the user named.
+merge_resolve_conflicts() {
+  local raw="$1" abs rest part cur="" old_ifs="${IFS}"
+  local -a parts=()
+  if [[ "${raw}" == /* ]]; then
+    abs="$(norm_abs "${raw}")" || die 1 "cannot resolve --conflicts-dir: ${raw}"
+  else
+    abs="$(norm_abs "$(pwd -P)/${raw}")" || die 1 "cannot resolve --conflicts-dir: ${raw}"
+  fi
+  [[ "${abs}" != / ]] || die 2 "refusing the filesystem root as --conflicts-dir"
+  rest="${abs#/}"
+  IFS='/'
+  read -r -a parts <<< "${rest}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "${part}" ]] || continue
+    cur="${cur}/${part}"
+    if [[ -L "${cur}" ]]; then
+      die 2 "refusing --conflicts-dir ${abs}: ${cur} is a symlink"
+    fi
+    if [[ -e "${cur}" && "${cur}" != "${abs}" && ! -d "${cur}" ]]; then
+      die 2 "refusing --conflicts-dir ${abs}: ${cur} is not a directory"
+    fi
+  done
+  MERGE_CONFLICTS="${abs}"
+}
+
+# Require a conflicts directory that is new or empty, and create it 0700. The
+# resolver above already refused a symlink in the path, so this mkdir cannot be
+# redirected outside the named directory. An existing directory with content is
+# refused instead of being mixed with this run's copies. A directory that
+# cannot be read or cannot be tightened to 0700 is refused before any copy.
+merge_prepare_conflicts() {
+  local dir="${MERGE_CONFLICTS}" listing
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing --conflicts-dir ${dir}: it is a symlink"
+  fi
+  if [[ -e "${dir}" ]]; then
+    if [[ ! -d "${dir}" ]]; then
+      die 2 "refusing --conflicts-dir ${dir}: it exists and is not a directory"
+    fi
+    if ! listing="$(ls -A -- "${dir}" 2>/dev/null)"; then
+      die 2 "refusing --conflicts-dir ${dir}: cannot read it"
+    fi
+    if [[ -n "${listing}" ]]; then
+      die 2 "refusing --conflicts-dir ${dir}: it is not empty; use a new or empty directory"
+    fi
+    if ! chmod 700 -- "${dir}" 2>/dev/null; then
+      die 2 "refusing --conflicts-dir ${dir}: cannot set its mode to 0700"
+    fi
+    return 0
+  fi
+  make_private_dir "${dir}"
+}
+
+# Why a staged relative path is protected, or failure when it is not.
+merge_protection_reason() {
+  local rel="$1" rule pattern reason
+  for rule in "${MERGE_LOCAL_STATE_RULES[@]}"; do
+    IFS='|' read -r pattern reason <<< "${rule}"
+    if merge_rel_under "${rel}" "${pattern}"; then
+      printf '%s\n' "${reason}"
+      return 0
+    fi
+  done
+  for pattern in ${MERGE_PROTECT_REL[@]+"${MERGE_PROTECT_REL[@]}"}; do
+    if merge_rel_under "${rel}" "${pattern}"; then
+      printf 'requested with --protect (%s)\n' "${pattern}"
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Map one --protect argument onto a path relative to the staged tree.
+merge_normalize_protect() {
+  local dir="$1" abs rel=""
+  if [[ "${dir}" == /* ]]; then
+    abs="$(norm_abs "${dir}")" || die 1 "cannot normalize --protect path: ${dir}"
+    if path_is_under "${abs}" "${MERGE_LIVE}"; then
+      rel="$(path_suffix "${abs}" "${MERGE_LIVE}")"
+    elif path_is_under "${abs}" "${MERGE_NEW_HOME}"; then
+      rel="$(path_suffix "${abs}" "${MERGE_NEW_HOME}")"
+    else
+      if [[ "${MERGE_NEW_HOME}" == "${MERGE_LIVE}" ]]; then
+        warn "--protect ${dir}: not under ${MERGE_LIVE}; ignored"
+      else
+        warn "--protect ${dir}: not under ${MERGE_LIVE} or ${MERGE_NEW_HOME}; ignored"
+      fi
+      return 0
+    fi
+  else
+    rel="${dir}"
+    while [[ "${rel}" == ./* ]]; do
+      rel="${rel#./}"
+    done
+    rel="${rel%/}"
+  fi
+  case "/${rel}/" in
+    *"/../"*)
+      warn "--protect ${dir}: contains '..'; ignored"
+      return 0
+      ;;
+  esac
+  [[ -n "${rel}" ]] || return 0
+  MERGE_PROTECT_REL+=("${rel}")
+}
+
+# Load the optional rules file. Format: '<path-or-glob><TAB><rule>'. Blank
+# lines and lines starting with '#' are ignored.
+merge_load_rules() {
+  local file="$1" line pattern rule lineno=0
+  [[ -n "${file}" ]] || return 0
+  [[ -f "${file}" ]] || die 1 "rules file not found: ${file}"
+  [[ -r "${file}" ]] || die 1 "rules file not readable: ${file}"
+  while IFS= read -r line || [[ -n "${line}" ]]; do
+    lineno=$((lineno + 1))
+    line="${line%$'\r'}"
+    case "${line}" in
+      '#'* | '') continue ;;
+    esac
+    if [[ "${line}" != *$'\t'* ]]; then
+      die 1 "rules file line ${lineno}: expected '<path-or-glob><TAB><rule>': ${line}"
+    fi
+    IFS=$'\t' read -r pattern rule <<< "${line}"
+    rule="${rule#"${rule%%[![:space:]]*}"}"
+    rule="${rule%"${rule##*[![:space:]]}"}"
+    case "${rule}" in
+      identical | prefer-staged | prefer-live | skip) ;;
+      *)
+        die 1 "rules file line ${lineno}: unknown rule '${rule}' (identical|prefer-staged|prefer-live|skip)"
+        ;;
+    esac
+    [[ -n "${pattern}" ]] || die 1 "rules file line ${lineno}: empty path"
+    MERGE_RULES+=("${pattern}"$'\t'"${rule}")
+  done < "${file}"
+}
+
+# Find the rule for a staged relative path. An exact path wins over any glob;
+# otherwise the first matching row wins. Sets MERGE_RULE_PATTERN and
+# MERGE_RULE_VALUE.
+merge_rule_for() {
+  local rel="$1" entry pattern rule
+  MERGE_RULE_PATTERN=""
+  MERGE_RULE_VALUE=""
+  for entry in ${MERGE_RULES[@]+"${MERGE_RULES[@]}"}; do
+    IFS=$'\t' read -r pattern rule <<< "${entry}"
+    [[ "${pattern}" == "${rel}" ]] || continue
+    MERGE_RULE_PATTERN="${pattern}"
+    MERGE_RULE_VALUE="${rule}"
+    return 0
+  done
+  for entry in ${MERGE_RULES[@]+"${MERGE_RULES[@]}"}; do
+    IFS=$'\t' read -r pattern rule <<< "${entry}"
+    # shellcheck disable=SC2254
+    case "${rel}" in
+      ${pattern})
+        MERGE_RULE_PATTERN="${pattern}"
+        MERGE_RULE_VALUE="${rule}"
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+# Compare two symlink target texts. Identical text always matches. When the
+# staged tree is restored into a home other than the live root (--new-home),
+# the same relative location under the two homes matches too.
+merge_same_target() {
+  local staged_target="$1" live_target="$2"
+  [[ "${staged_target}" == "${live_target}" ]] && return 0
+  if [[ -n "${MERGE_NEW_HOME}" ]] \
+    && path_is_under "${staged_target}" "${MERGE_NEW_HOME}" \
+    && path_is_under "${live_target}" "${MERGE_LIVE}"; then
+    [[ "$(path_suffix "${staged_target}" "${MERGE_NEW_HOME}")" \
+      == "$(path_suffix "${live_target}" "${MERGE_LIVE}")" ]] && return 0
+  fi
+  return 1
+}
+
+# Resolve the destination for one conflict copy. The directory tree is created
+# in this shell (not a subshell), so an unusable output location exits 2 instead
+# of being mistaken for an empty copy path.
+merge_conflict_path() {
+  local rel="$1" suffix="$2" dest
+  dest="${MERGE_CONFLICTS}/${rel}${suffix}"
+  merge_make_private_dirs "$(dirname -- "${dest}")"
+  MERGE_COPY_DEST="${dest}"
+}
+
+# Create every missing component of $1 (which must sit under MERGE_CONFLICTS)
+# with mode 0700. A symlink or a non-directory in the way is refused: the copy
+# then cannot land outside the directory named on the command line.
+merge_make_private_dirs() {
+  local dir="$1" rel cur="${MERGE_CONFLICTS}" part old_ifs="${IFS}"
+  local -a parts=()
+  if [[ "${dir}" == "${MERGE_CONFLICTS}" ]]; then
+    return 0
+  fi
+  rel="${dir#"${MERGE_CONFLICTS%/}/"}"
+  if [[ -z "${rel}" || "${rel}" == "${dir}" || "${rel}" == .. || "${rel}" == ../* ]]; then
+    die 2 "refusing a conflict copy outside ${MERGE_CONFLICTS}: ${dir}"
+  fi
+  IFS='/'
+  read -r -a parts <<< "${rel}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "${part}" && "${part}" != . ]] || continue
+    cur="${cur}/${part}"
+    if [[ -L "${cur}" ]]; then
+      die 2 "refusing to write through the symlink ${cur}"
+    fi
+    if [[ -e "${cur}" ]]; then
+      [[ -d "${cur}" ]] || die 2 "refusing ${cur}: it exists and is not a directory"
+      continue
+    fi
+    mkdir -m 700 -- "${cur}" || die 2 "could not create ${cur} in the conflict output directory"
+  done
+}
+
+# Find the first symlink component of a live path below the live root. A staged
+# file under a live directory that is a symlink would otherwise be compared and
+# copied *through* that link, reading the external target's contents. On a hit,
+# sets MERGE_LIVE_LINK_REL and MERGE_LIVE_LINK_TEXT (the lexical target text of
+# the entry) and returns 0; the link itself is never followed and its target is
+# never read. A symlink at the entry itself is handled by merge_entry_kind.
+merge_live_symlink_ancestor() {
+  local rel="$1" prefix="" part target rest resolved old_ifs="${IFS}"
+  local -a parts=()
+  IFS='/'
+  read -r -a parts <<< "${rel}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "${part}" ]] || continue
+    prefix="${prefix:+${prefix}/}${part}"
+    [[ "${prefix}" == "${rel}" ]] && return 1
+    if [[ -L "${MERGE_LIVE%/}/${prefix}" ]]; then
+      target="$(readlink -- "${MERGE_LIVE%/}/${prefix}" 2>/dev/null)" || target=""
+      [[ -n "${target}" ]] || return 1
+      rest="${rel#"${prefix}"}"
+      rest="${rest#/}"
+      if [[ "${target}" == /* ]]; then
+        resolved="$(norm_abs "${target}" 2>/dev/null)" || resolved="${target}"
+      else
+        resolved="$(norm_abs "$(dirname -- "${MERGE_LIVE%/}/${prefix}")/${target}" 2>/dev/null)" || resolved=""
+      fi
+      [[ -n "${resolved}" ]] || resolved="${target}"
+      if [[ -n "${rest}" ]]; then
+        resolved="${resolved%/}/${rest}"
+      fi
+      MERGE_LIVE_LINK_REL="${prefix}"
+      MERGE_LIVE_LINK_TEXT="${resolved}"
+      return 0
+    fi
+    [[ -e "${MERGE_LIVE%/}/${prefix}" || -L "${MERGE_LIVE%/}/${prefix}" ]] || return 1
+  done
+  return 1
+}
+
+# Reproduce one entry at <dest> without following symlinks. A symlink stays a
+# symlink; a file is copied private (0600), because a conflict copy is evidence
+# rather than a restore. On failure MERGE_COPY_ERR says why.
+merge_copy_entry() {
+  local src="$1" dest="$2" target
+  MERGE_COPY_ERR=""
+  rm -f -- "${dest}" 2>/dev/null || true
+  if [[ -L "${src}" ]]; then
+    target="$(readlink -- "${src}" 2>/dev/null)" || {
+      MERGE_COPY_ERR="unreadable symlink"
+      return 1
+    }
+    ln -s -- "${target}" "${dest}" || {
+      MERGE_COPY_ERR="could not create a symlink"
+      return 1
+    }
+  elif [[ -f "${src}" ]]; then
+    cp -pP -- "${src}" "${dest}" || {
+      MERGE_COPY_ERR="could not copy the file"
+      return 1
+    }
+    chmod 600 -- "${dest}" || {
+      MERGE_COPY_ERR="could not restrict the copy mode"
+      rm -f -- "${dest}" 2>/dev/null || true
+      return 1
+    }
+  else
+    MERGE_COPY_ERR="not a regular file or symlink"
+    return 1
+  fi
+  return 0
+}
+
+# Write one symlink copy holding exactly the given target text. Used for a live
+# entry that is itself a symlink or is reached through one: the external target
+# is never read.
+merge_copy_symlink() {
+  local target="$1" dest="$2"
+  MERGE_COPY_ERR=""
+  rm -f -- "${dest}" 2>/dev/null || true
+  ln -s -- "${target}" "${dest}" || {
+    MERGE_COPY_ERR="could not create a symlink"
+    return 1
+  }
+}
+
+# Keep both versions of one conflict. Sets MERGE_COPY_STAGED and MERGE_COPY_LIVE
+# (empty when the live entry cannot be reproduced) and returns non-zero when
+# either copy could not be written, so the caller never resolves a conflict
+# whose evidence is incomplete.
+merge_write_copies() {
+  local rel="$1" staged_path="$2" live_path="$3" lk="$4" live_target="${5:-}" failed=0
+  MERGE_COPY_STAGED=""
+  MERGE_COPY_LIVE=""
+  if merge_conflict_path "${rel}" ".staged"; then
+    if merge_copy_entry "${staged_path}" "${MERGE_COPY_DEST}"; then
+      MERGE_COPY_STAGED="${MERGE_COPY_DEST}"
+    else
+      warn "could not copy the staged version of ${rel}: ${MERGE_COPY_ERR}"
+      failed=1
+    fi
+  else
+    failed=1
+  fi
+
+  case "${lk}" in
+    file)
+      if merge_conflict_path "${rel}" ".live"; then
+        if merge_copy_entry "${live_path}" "${MERGE_COPY_DEST}"; then
+          MERGE_COPY_LIVE="${MERGE_COPY_DEST}"
+        else
+          warn "could not copy the live version of ${rel}: ${MERGE_COPY_ERR}"
+          failed=1
+        fi
+      else
+        failed=1
+      fi
+      ;;
+    symlink)
+      if merge_conflict_path "${rel}" ".live"; then
+        if merge_copy_symlink "${live_target}" "${MERGE_COPY_DEST}"; then
+          MERGE_COPY_LIVE="${MERGE_COPY_DEST}"
+        else
+          warn "could not copy the live version of ${rel}: ${MERGE_COPY_ERR}"
+          failed=1
+        fi
+      else
+        failed=1
+      fi
+      ;;
+    directory)
+      warn "${rel}: the live path is a directory; only the staged version was copied"
+      ;;
+  esac
+  MERGE_COPY_ROWS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+  return "${failed}"
+}
+
+# Append one table row. '|' is folded out of every field so the table parses.
+merge_record() {
+  local path="$1" class="$2" rule="$3" action="$4" detail="$5"
+  path="${path//|//}"
+  rule="${rule//|//}"
+  action="${action//|//}"
+  detail="${detail//|//}"
+  detail="${detail//$'\n'/ }"
+  MERGE_ROWS+=("${path}|${class}|${rule}|${action}|${detail}")
+  MERGE_TOTAL=$((MERGE_TOTAL + 1))
+}
+
+# Classify one staged path against its live counterpart.
+merge_classify() {
+  local rel="$1" staged_path="$2" live_path="$3"
+  local sk lk reason staged_target live_target size_s size_l identical=0 resolved=0
+  local rule_col="-" copy_ok=1
+
+  MERGE_RULE_VALUE=""
+  MERGE_RULE_PATTERN=""
+  MERGE_LIVE_LINK_REL=""
+  MERGE_LIVE_LINK_TEXT=""
+
+  if reason="$(merge_protection_reason "${rel}")"; then
+    MERGE_LOCAL=$((MERGE_LOCAL + 1))
+    merge_record "${rel}" "LOCAL-STATE" "-" "protect" "never proposed: ${reason}"
+    return 0
+  fi
+
+  sk="$(merge_entry_kind "${staged_path}")"
+
+  if merge_live_symlink_ancestor "${rel}"; then
+    # A symlink somewhere above this live entry. Reading the entry would follow
+    # the link into its target, so it is classified from the link's target text
+    # alone and never dereferenced.
+    lk=symlink
+    live_target="${MERGE_LIVE_LINK_TEXT}"
+    if [[ "${sk}" == symlink ]]; then
+      staged_target="$(readlink -- "${staged_path}" 2>/dev/null)" || staged_target=""
+      if merge_same_target "${staged_target}" "${live_target}"; then
+        identical=1
+        reason="same symlink target behind ${MERGE_LIVE_LINK_REL}"
+      else
+        reason="symlink target differs behind ${MERGE_LIVE_LINK_REL}"
+      fi
+    else
+      reason="live path is reached through the symlink ${MERGE_LIVE_LINK_REL} -> ${live_target}; it was not dereferenced"
+    fi
+  else
+    lk="$(merge_entry_kind "${live_path}")"
+
+    if [[ "${lk}" == absent ]]; then
+      MERGE_NEW=$((MERGE_NEW + 1))
+      merge_record "${rel}" "NEW" "-" "would be added" "absent live (staged ${sk})"
+      return 0
+    fi
+
+    if [[ "${sk}" == symlink && "${lk}" == symlink ]]; then
+      staged_target="$(readlink -- "${staged_path}" 2>/dev/null)" || staged_target=""
+      live_target="$(readlink -- "${live_path}" 2>/dev/null)" || live_target=""
+      MERGE_LIVE_LINK_TEXT="${live_target}"
+      if merge_same_target "${staged_target}" "${live_target}"; then
+        identical=1
+        reason="same symlink target"
+      else
+        reason="symlink target differs"
+      fi
+    elif [[ "${sk}" == file && "${lk}" == file ]]; then
+      size_s="$(file_size "${staged_path}")"
+      size_l="$(file_size "${live_path}")"
+      if cmp -s -- "${staged_path}" "${live_path}"; then
+        identical=1
+        reason="same content (${size_s} bytes)"
+      elif [[ "${size_s}" == "${size_l}" ]]; then
+        reason="same size, different content (${size_s} bytes)"
+      else
+        reason="different content (${size_s} vs ${size_l} bytes)"
+      fi
+    else
+      reason="type mismatch: staged ${sk}, live ${lk}"
+    fi
+  fi
+
+  if (( identical )); then
+    MERGE_IDENTICAL=$((MERGE_IDENTICAL + 1))
+    merge_record "${rel}" "IDENTICAL" "-" "none" "${reason}"
+    return 0
+  fi
+
+  MERGE_CONFLICT=$((MERGE_CONFLICT + 1))
+  merge_write_copies "${rel}" "${staged_path}" "${live_path}" "${lk}" "${live_target:-}" || copy_ok=0
+
+  # A conflict with an incomplete copy is never reported as resolved, even when
+  # a rule names a direction: the evidence to compare is missing.
+  if (( copy_ok == 0 )); then
+    MERGE_COPY_FAILED=$((MERGE_COPY_FAILED + 1))
+    MERGE_UNRESOLVED=$((MERGE_UNRESOLVED + 1))
+    MERGE_FOLLOWUPS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+    merge_record "${rel}" "CONFLICT" "-" "copy failed" \
+      "${reason}; a conflict copy could not be written"
+    return 0
+  fi
+
+  # The default for a conflict is to preserve live and hand the decision back.
+  MERGE_ACTION="preserve live"
+  if merge_rule_for "${rel}"; then
+    rule_col="${MERGE_RULE_VALUE}"
+    case "${MERGE_RULE_VALUE}" in
+      identical)
+        MERGE_ACTION="treat as identical"
+        resolved=1
+        ;;
+      prefer-staged)
+        MERGE_ACTION="keep staged"
+        resolved=1
+        ;;
+      prefer-live)
+        MERGE_ACTION="keep live"
+        resolved=1
+        ;;
+      skip)
+        MERGE_ACTION="leave unresolved"
+        ;;
+    esac
+  fi
+
+  if (( resolved )); then
+    MERGE_RESOLVED=$((MERGE_RESOLVED + 1))
+    reason="${reason}; resolved by rule"
+    if [[ "${MERGE_RULE_PATTERN}" != "${rel}" ]]; then
+      reason="${reason} (glob ${MERGE_RULE_PATTERN})"
+    fi
+  else
+    MERGE_UNRESOLVED=$((MERGE_UNRESOLVED + 1))
+    MERGE_FOLLOWUPS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+  fi
+
+  merge_record "${rel}" "CONFLICT" "${rule_col}" "${MERGE_ACTION}" "${reason}"
+}
+
+# Count live-only paths. They are out of scope for the merge, but the count
+# tells the user how much of the live root the staged tree does not carry.
+merge_count_live_only() {
+  local staged_list="${MERGE_TMP}/staged-nondirs.txt"
+  local live_list="${MERGE_TMP}/live-nondirs.txt"
+  if [[ "${#MERGE_PATHS[@]}" -gt 0 ]]; then
+    printf '%s\n' "${MERGE_PATHS[@]}" > "${staged_list}"
+  else
+    : > "${staged_list}"
+  fi
+  if ! ( cd "${MERGE_LIVE}" && find . -mindepth 1 ! -type d -print ) 2>/dev/null \
+    | sed 's#^\./##' | LC_ALL=C sort > "${live_list}"; then
+    MERGE_LIVE_ONLY="unknown"
+    return 0
+  fi
+  MERGE_LIVE_ONLY="$(LC_ALL=C comm -13 "${staged_list}" "${live_list}" | wc -l | tr -d ' ')"
+}
+
+print_merge_table() {
+  local row path class rule action detail
+  log ""
+  printf '%-46s | %-11s | %-13s | %-21s | %s\n' "PATH" "CLASS" "RULE" "ACTION" "DETAIL"
+  printf '%s\n' "-----------------------------------------------+-------------+---------------+-----------------------+-------"
+  for row in ${MERGE_ROWS[@]+"${MERGE_ROWS[@]}"}; do
+    IFS='|' read -r path class rule action detail <<< "${row}"
+    printf '%-46s | %-11s | %-13s | %-21s | %s\n' "${path}" "${class}" "${rule}" "${action}" "${detail}"
+  done
+}
+
+print_merge_copies() {
+  local row rel staged_copy live_copy live_path printed=0
+  for row in ${MERGE_COPY_ROWS[@]+"${MERGE_COPY_ROWS[@]}"}; do
+    IFS='|' read -r rel staged_copy live_copy live_path <<< "${row}"
+    if (( printed == 0 )); then
+      log ""
+      log "Conflict copies (diff these; nothing was written to the live root):"
+      printed=1
+    fi
+    log "  ${rel}"
+    if [[ -n "${staged_copy}" ]]; then
+      log "    staged: ${staged_copy}"
+    else
+      log "    staged: not copied"
+    fi
+    if [[ -n "${live_copy}" ]]; then
+      log "    live:   ${live_copy}"
+    else
+      log "    live:   not copied (live path is a directory or unreadable: ${live_path})"
+    fi
+  done
+}
+
+print_merge_followups() {
+  local row rel staged_copy live_copy live_path
+  log ""
+  if [[ "${#MERGE_FOLLOWUPS[@]}" -eq 0 ]]; then
+    log "Manual follow-up: none"
+    return
+  fi
+  log "Manual follow-up:"
+  for row in "${MERGE_FOLLOWUPS[@]}"; do
+    IFS='|' read -r rel staged_copy live_copy live_path <<< "${row}"
+    log "  ${rel}"
+    if [[ -n "${staged_copy}" && -n "${live_copy}" ]]; then
+      log "    compare: diff -u ${staged_copy} ${live_copy}"
+    elif [[ -n "${staged_copy}" ]]; then
+      log "    staged copy: ${staged_copy}; live path: ${live_path} (not copied)"
+    else
+      log "    live path: ${live_path} (no staged copy either; inspect by hand)"
+    fi
+  done
+}
+
+cmd_merge_report() {
+  local staged="" live="" conflicts="" rules="" new_home="" protection=""
+  local rel staged_path live_path entry_file
+  local -a protect_raw=()
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --conflicts-dir)
+        [[ "$#" -ge 2 ]] || die 1 "--conflicts-dir requires a directory argument"
+        conflicts="$2"
+        shift
+        ;;
+      --conflicts-dir=*) conflicts="${1#*=}" ;;
+      --rules)
+        [[ "$#" -ge 2 ]] || die 1 "--rules requires a file argument"
+        rules="$2"
+        shift
+        ;;
+      --rules=*) rules="${1#*=}" ;;
+      --new-home)
+        [[ "$#" -ge 2 ]] || die 1 "--new-home requires a path argument"
+        new_home="$2"
+        shift
+        ;;
+      --new-home=*) new_home="${1#*=}" ;;
+      --protect)
+        [[ "$#" -ge 2 ]] || die 1 "--protect requires a directory argument"
+        protect_raw+=("$2")
+        shift
+        ;;
+      --protect=*) protect_raw+=("${1#*=}") ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          if [[ -z "${staged}" ]]; then
+            staged="$1"
+          elif [[ -z "${live}" ]]; then
+            live="$1"
+          else
+            die 1 "unexpected argument: $1"
+          fi
+          shift
+        done
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *)
+        if [[ -z "${staged}" ]]; then
+          staged="$1"
+        elif [[ -z "${live}" ]]; then
+          live="$1"
+        else
+          die 1 "unexpected argument: $1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${staged}" && -n "${live}" ]] \
+    || die 1 "usage: ${PROG} merge-report <staged> <live> [--conflicts-dir DIR] [--rules FILE] [--new-home PATH] [--protect DIR]..."
+  [[ -d "${staged}" ]] || die 1 "staged tree not found: ${staged}"
+  [[ -d "${live}" ]] || die 1 "live root not found: ${live}"
+
+  MERGE_STAGED="$(cd "${staged}" && pwd -P)" || die 1 "cannot resolve ${staged}"
+  MERGE_LIVE="$(cd "${live}" && pwd -P)" || die 1 "cannot resolve ${live}"
+  if [[ "${MERGE_STAGED}" == "${MERGE_LIVE}" ]]; then
+    die 2 "refusing to compare ${MERGE_STAGED} with itself"
+  fi
+
+  if [[ -n "${new_home}" ]]; then
+    [[ "${new_home}" == /* ]] || die 1 "--new-home must be an absolute path"
+    MERGE_NEW_HOME="$(norm_abs "${new_home}")" || die 1 "cannot normalize --new-home: ${new_home}"
+    [[ "${MERGE_NEW_HOME}" != / ]] || die 1 "--new-home cannot be the filesystem root"
+  else
+    MERGE_NEW_HOME="${MERGE_LIVE}"
+  fi
+
+  if [[ -z "${conflicts}" ]]; then
+    conflicts="$(dirname "${MERGE_STAGED}")/conflicts"
+  fi
+  merge_resolve_conflicts "${conflicts}"
+  if path_is_under "${MERGE_CONFLICTS}" "${MERGE_LIVE}"; then
+    die 2 "refusing to write conflict copies inside the live root (${MERGE_CONFLICTS}); pass --conflicts-dir with a path outside ${MERGE_LIVE}"
+  fi
+
+  # --protect arguments arrive as raw text; the protections are resolved once
+  # the live root and the new home are known.
+  for protection in ${protect_raw[@]+"${protect_raw[@]}"}; do
+    merge_normalize_protect "${protection}"
+  done
+
+  merge_load_rules "${rules}"
+
+  # Only now, with every argument validated, create the output directory. It
+  # must be new or empty, and it is never reused for a second run.
+  merge_prepare_conflicts
+
+  require_cmd find
+  require_cmd cmp
+  require_cmd sort
+  require_cmd comm
+
+  MERGE_TMP="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-merge.XXXXXX")" \
+    || die 1 "could not create a temporary directory"
+  CLEANUP_PATHS+=("${MERGE_TMP}")
+
+  log "Staged tree: ${MERGE_STAGED}"
+  log "Live root:   ${MERGE_LIVE}"
+  if [[ "${MERGE_NEW_HOME}" != "${MERGE_LIVE}" ]]; then
+    log "New home:    ${MERGE_NEW_HOME}"
+  fi
+  log "Conflicts:   ${MERGE_CONFLICTS}"
+
+  # Snapshot the entries before writing anything: the conflicts directory may
+  # sit inside the staged tree, and a live directory walk must not see the
+  # copies it is producing.
+  entry_file="${MERGE_TMP}/tree-entries.txt"
+  find "${MERGE_STAGED}" -mindepth 1 \( -type f -o -type l \) -print \
+    | LC_ALL=C sort > "${entry_file}" \
+    || die 1 "could not enumerate ${MERGE_STAGED}"
+
+  MERGE_PATHS=()
+  while IFS= read -r staged_path; do
+    [[ -n "${staged_path}" ]] || continue
+    if path_is_under "${staged_path}" "${MERGE_CONFLICTS}"; then
+      continue
+    fi
+    rel="${staged_path#"${MERGE_STAGED%/}/"}"
+    [[ -n "${rel}" && "${rel}" != "${staged_path}" ]] || continue
+    MERGE_PATHS+=("${rel}")
+    live_path="${MERGE_LIVE%/}/${rel}"
+    merge_classify "${rel}" "${staged_path}" "${live_path}"
+  done < "${entry_file}"
+
+  merge_count_live_only
+
+  print_merge_table
+  print_merge_copies
+
+  log ""
+  printf 'Summary: %d path(s): %d identical, %d new, %d conflict (%d resolved by rule, %d unresolved), %d local-state\n' \
+    "${MERGE_TOTAL}" "${MERGE_IDENTICAL}" "${MERGE_NEW}" "${MERGE_CONFLICT}" \
+    "${MERGE_RESOLVED}" "${MERGE_UNRESOLVED}" "${MERGE_LOCAL}"
+  printf 'Live-only paths (out of scope): %s\n' "${MERGE_LIVE_ONLY:-unknown}"
+  if (( MERGE_COPY_FAILED > 0 )); then
+    printf 'Conflict copies failed: %d\n' "${MERGE_COPY_FAILED}"
+  fi
+
+  print_merge_followups
+
+  log ""
+  if (( MERGE_COPY_FAILED > 0 )); then
+    log "Verdict: partial — ${MERGE_COPY_FAILED} conflict(s) could not be copied; those paths are not resolved (exit 3)"
+    exit 3
+  fi
+  if (( MERGE_UNRESOLVED > 0 )); then
+    log "Verdict: partial — ${MERGE_UNRESOLVED} unresolved conflict(s) need a decision (exit 3)"
+    exit 3
+  fi
+  log "Verdict: no unresolved conflict; nothing was written to the live root (exit 0)"
+}
+
+main() {
+  [[ "$#" -gt 0 ]] || {
+    usage >&2
+    exit 1
+  }
+
+  local command="$1"
+  shift
+
+  case "${command}" in
+    gpg-restore) cmd_gpg_restore "$@" ;;
+    verify) cmd_verify "$@" ;;
+    stage) cmd_stage "$@" ;;
+    rebase-links) cmd_rebase_links "$@" ;;
+    inventory) cmd_inventory "$@" ;;
+    merge-report) cmd_merge_report "$@" ;;
+    -h | --help | help) usage ;;
+    *)
+      usage >&2
+      die 1 "unknown command: ${command}"
+      ;;
+  esac
+}
+
+main "$@"

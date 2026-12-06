@@ -1,0 +1,535 @@
+#!/usr/bin/env bash
+# dotfiles-nvim-lock — keep Neovim's plugin lockfile under dotfiles ownership.
+#
+# dotfiles manages ~/.config/nvim/lazy-lock.json (source:
+# dot_config/nvim/lazy-lock.json) and Neovim startup is configured not to write
+# it (dot_config/nvim/lua/config/lazy.lua sets install.missing = false). This
+# helper is the supported way to change the live lockfile:
+#
+#   status   (default) compare live and managed lockfiles; exit 3 on drift
+#   restore  install missing plugins, then check out the managed commits
+#   sync     copy the live lockfile into the chezmoi source; never commits
+#
+# Exit codes: 0 identical/success, 1 usage or runtime error, 2 refused,
+# 3 drift (status saw a difference, or restore could not converge).
+set -euo pipefail
+
+readonly PROG="${0##*/}"
+
+# chezmoi applies to a fixed ~/.config/nvim target, so this path deliberately
+# does not follow XDG_CONFIG_HOME: it is the file chezmoi writes and the file
+# this helper must compare.
+LIVE_LOCK="${HOME}/.config/nvim/lazy-lock.json"
+
+# Bound for each headless nvim run. Cloning every plugin can be slow, but it
+# must never block a terminal indefinitely.
+readonly NVIM_TIMEOUT_SECONDS=1800
+
+TIMEOUT_BIN=""
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_BIN="$(command -v timeout)"
+fi
+
+WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-nvim-lock.XXXXXX")"
+# A rollback that fails must not destroy the only good copy of the live
+# lockfile. When that happens the snapshot is kept (and its path printed) and
+# this flag stops the exit trap from deleting the work directory.
+KEEP_WORK_DIR=0
+cleanup() {
+  if (( KEEP_WORK_DIR == 0 )); then
+    rm -rf -- "${WORK_DIR}"
+  fi
+}
+trap cleanup EXIT
+
+die() {
+  local code="$1"
+  shift
+  printf '%s: %s\n' "${PROG}" "$*" >&2
+  exit "${code}"
+}
+
+usage() {
+  cat <<EOF
+Usage: ${PROG} [status|restore|sync]
+
+Keep Neovim's plugin lockfile (${LIVE_LOCK}) aligned with the copy chezmoi
+manages. Ordinary Neovim startup no longer installs plugins, so it no longer
+writes that file; use this helper instead.
+
+Commands:
+  status    Compare live and managed lockfiles. Prints only differing plugin
+            names. Exit 0 when identical, 3 when they differ.
+  restore   Install missing plugins and check out the commits recorded in the
+            managed lockfile, using ~/.config/nvim only, then report. Refuses
+            without nvim. A failed nvim pass restores the live lockfile.
+  sync      Copy the live lockfile into the chezmoi source so a deliberate
+            :Lazy update can be committed. Never commits; prints the git
+            command to review and commit. Refuses unless the source lockfile
+            is inside a git work tree, and refuses over uncommitted source
+            changes.
+
+Options:
+  -h, --help    Show this help.
+
+Exit codes:
+  0  identical, or the requested change succeeded
+  1  usage error or a runtime failure
+  2  refused (no chezmoi, no source lockfile, no nvim, source not in a repo,
+             uncommitted source changes)
+  3  drift: status saw a difference, or restore did not converge
+EOF
+}
+
+# --- lockfile parsing -------------------------------------------------------
+
+# Validate the raw text of a lockfile before the line parser runs. The parser
+# strips a trailing comma before checking the closing brace, so a file ending
+# "}," used to pass: sync could then copy malformed text over a valid managed
+# lock and still exit 0. A comma directly before a closing brace, or a file that
+# does not end with "}", is refused here instead.
+lock_raw_validate() { # <file>
+  local file="$1" reason
+  reason="$(awk '
+    { text = text $0 "\n" }
+    END {
+      if (text ~ /,[[:space:]]*[}]/) {
+        print "trailing comma before }"
+        exit 0
+      }
+      sub(/[[:space:]]+$/, "", text)
+      if (substr(text, length(text), 1) != "}") {
+        print "not a JSON object (the raw text does not end with a closing brace)"
+      }
+    }
+  ' "${file}")" || true
+  if [[ -n "${reason}" ]]; then
+    die 1 "cannot parse ${file}: ${reason}"
+  fi
+}
+
+# Parse and validate a lazy.nvim lockfile, printing "name branch commit" for
+# every plugin entry, sorted. The grammar is checked strictly before anything is
+# compared, because a lenient read would silently drop entries and make a
+# malformed file look like drift or a match:
+#   - the first non-blank line is "{" and the last is "}";
+#   - every entry is one line: "name": { "branch": "...", "commit": "<hex>" };
+#   - entries are separated by commas, and the last entry has no trailing comma.
+# A structural problem exits 1 with the line number; a file with no entries is
+# reported separately. Nothing is written.
+lock_pairs() {
+  local file="$1" raw rc=0 detail
+  lock_raw_validate "${file}"
+  raw="$(awk '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function bad(msg) {
+      printf "#ERROR\tline %d: %s\n", NR, msg
+    }
+    {
+      line = trim($0)
+      if (line == "") next
+      comma = 0
+      if (line ~ /,$/) {
+        comma = 1
+        sub(/,$/, "", line)
+        line = trim(line)
+      }
+      if (state == 0) {
+        if (line != "{") { bad("not a JSON object"); failed = 1; exit }
+        state = 1
+        next
+      }
+      if (state != 1) { bad("content after the closing brace"); failed = 1; exit }
+      if (line == "}") {
+        if (last_entry_comma) { bad("trailing comma before }"); failed = 1; exit }
+        state = 2
+        next
+      }
+      if (pending_nocomma) { bad("missing comma between entries"); failed = 1; exit }
+      if (line !~ /^"[^"]+"[[:space:]]*:[[:space:]]*[{][[:space:]]*"branch"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,[[:space:]]*"commit"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"[[:space:]]*[}][[:space:]]*$/) {
+        bad("malformed plugin entry (want \"name\": { \"branch\": \"...\", \"commit\": \"...\" } on one line)")
+        failed = 1
+        exit
+      }
+      match(line, /^"[^"]+"/)
+      name = substr(line, 2, RLENGTH - 2)
+      branch = line
+      sub(/^.*"branch"[[:space:]]*:[[:space:]]*"/, "", branch)
+      sub(/".*$/, "", branch)
+      commit = line
+      sub(/^.*"commit"[[:space:]]*:[[:space:]]*"/, "", commit)
+      sub(/".*$/, "", commit)
+      printf "%s\t%s\t%s\n", name, branch, commit
+      entries++
+      pending_nocomma = !comma
+      last_entry_comma = comma
+      next
+    }
+    END {
+      if (failed) exit 3
+      if (state != 2) exit 3
+      if (entries == 0) exit 4
+    }
+  ' "${file}")" || rc=$?
+  if (( rc == 4 )); then
+    die 1 "cannot parse ${file}: no plugin entries with a commit"
+  fi
+  if (( rc != 0 )); then
+    detail="$(printf '%s\n' "${raw}" | awk -F'\t' '$1 == "#ERROR" { print $2 }' | tail -n 1)"
+    die 1 "cannot parse ${file}: ${detail:-malformed JSON}"
+  fi
+  printf '%s\n' "${raw}" | sed '/^$/d' | LC_ALL=C sort
+}
+
+build_pairs() { # build_pairs <lockfile> <outfile>
+  local file="$1" out="$2" pairs rc=0
+  pairs="$(lock_pairs "${file}")" || rc=$?
+  # A parse failure prints its own error from lock_pairs and must reach the
+  # caller: continuing with an empty pair list would turn an unparseable file
+  # into "drift" and let sync overwrite a valid lockfile.
+  (( rc == 0 )) || return "${rc}"
+  printf '%s\n' "${pairs}" | sed '/^$/d' >"${out}"
+}
+
+# One tab-separated row per difference:
+#   behind <name> <source commit>          entry missing from the live file
+#   ahead  <name> <live commit>            entry the repo does not record
+#   branch <name> <live branch> <src branch>
+#   diff   <name> <live commit> <src commit>
+# A plugin can produce both a branch and a commit row; each differing field is
+# named so a branch-only drift is never mistaken for a match.
+diff_rows() { # diff_rows <source pairs> <live pairs>
+  awk '
+    FNR == NR { src[$1] = $3; src_branch[$1] = $2; names[$1] = 1; next }
+    { live[$1] = $3; live_branch[$1] = $2; names[$1] = 1 }
+    END {
+      for (name in names) {
+        if (!(name in live)) {
+          printf "behind\t%s\t%s\n", name, src[name]
+        } else if (!(name in src)) {
+          printf "ahead\t%s\t%s\n", name, live[name]
+        } else {
+          if (live_branch[name] != src_branch[name]) {
+            printf "branch\t%s\t%s\t%s\n", name, live_branch[name], src_branch[name]
+          }
+          if (live[name] != src[name]) {
+            printf "diff\t%s\t%s\t%s\n", name, live[name], src[name]
+          }
+        }
+      }
+    }
+  ' "$1" "$2" | LC_ALL=C sort -k1,1 -k2,2
+}
+
+count_rows() { # count_rows <rows> <kind>
+  local rows="$1" kind="$2"
+  printf '%s\n' "${rows}" | awk -F'\t' -v kind="${kind}" '$1 == kind { n++ } END { print n + 0 }'
+}
+
+# --- shared resolution ------------------------------------------------------
+
+source_lock_path() {
+  local src
+  command -v chezmoi >/dev/null 2>&1 ||
+    die 2 'chezmoi is not on PATH; cannot resolve the managed lockfile'
+  if ! src="$(chezmoi source-path "${LIVE_LOCK}" 2>/dev/null)"; then
+    die 2 "chezmoi reports no source path for ${LIVE_LOCK} (run chezmoi apply first)"
+  fi
+  if [[ ! -f "${src}" ]]; then
+    die 2 "managed source lockfile not found: ${src}"
+  fi
+  printf '%s\n' "${src}"
+}
+
+run_bounded() {
+  if [[ -n "${TIMEOUT_BIN}" ]]; then
+    "${TIMEOUT_BIN}" "${NVIM_TIMEOUT_SECONDS}" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Run headless nvim against the config chezmoi manages. The caller's
+# XDG_CONFIG_HOME and NVIM_APPNAME are replaced so an inherited value cannot
+# point Neovim at a different config, and -u pins the entry point when one is
+# installed.
+run_managed_nvim() {
+  local init="${HOME}/.config/nvim/init.lua"
+  if [[ -f "${init}" ]]; then
+    run_bounded env XDG_CONFIG_HOME="${HOME}/.config" NVIM_APPNAME=nvim \
+      nvim -u "${init}" "$@"
+  else
+    run_bounded env XDG_CONFIG_HOME="${HOME}/.config" NVIM_APPNAME=nvim nvim "$@"
+  fi
+}
+
+# A failed restore must not discard a deliberate live update, so the live
+# lockfile is copied aside before nvim runs and put back when either pass fails.
+snapshot_live_lock() {
+  if [[ -f "${LIVE_LOCK}" ]]; then
+    cp -- "${LIVE_LOCK}" "${WORK_DIR}/live-lock.snapshot"
+  fi
+}
+
+# Put the pre-run lockfile back. Returns non-zero when it could not be restored,
+# so the caller keeps the snapshot instead of deleting the only good copy.
+restore_live_lock() {
+  if [[ -f "${WORK_DIR}/live-lock.snapshot" ]]; then
+    cp -- "${WORK_DIR}/live-lock.snapshot" "${LIVE_LOCK}"
+  else
+    rm -f -- "${LIVE_LOCK}"
+  fi
+}
+
+# Preserve the snapshot outside the work directory after a failed rollback and
+# print where it is. If even that copy fails, keep the work directory itself.
+keep_snapshot() {
+  local kept dir
+  if [[ ! -f "${WORK_DIR}/live-lock.snapshot" ]]; then
+    printf '%s: the live lockfile was absent before this run; there is no snapshot to keep\n' "${PROG}" >&2
+    return 0
+  fi
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-nvim-lock-recovery.XXXXXX" 2>/dev/null)" || dir=""
+  if [[ -n "${dir}" ]] && cp -- "${WORK_DIR}/live-lock.snapshot" "${dir}/lazy-lock.json" 2>/dev/null; then
+    kept="${dir}/lazy-lock.json"
+  else
+    KEEP_WORK_DIR=1
+    kept="${WORK_DIR}/live-lock.snapshot"
+  fi
+  printf '%s: the pre-run live lockfile could not be restored; kept at %s\n' "${PROG}" "${kept}" >&2
+}
+
+# Restore the snapshot, or keep and report it when restoring fails. Always
+# returns non-zero (the caller is already failing) and never claims the live
+# file was restored when it was not.
+rollback_failed() { # rollback_failed <exit-code> <message>
+  local code="$1" message="$2"
+  if restore_live_lock; then
+    die "${code}" "${message}; the live lockfile was restored unchanged"
+  fi
+  keep_snapshot
+  die "${code}" "${message}; restoring the pre-run live lockfile failed (the kept copy is reported above)"
+}
+
+# --- reporting --------------------------------------------------------------
+
+# report <source lockfile>; prints a header, the differing plugin names, and a
+# next step. Returns 0 when identical, 3 on any difference. Whole files are
+# never printed.
+report() {
+  local src="$1" rows behind ahead mismatch branch_diff
+  build_pairs "${src}" "${WORK_DIR}/source.pairs"
+  if [[ -f "${LIVE_LOCK}" ]]; then
+    build_pairs "${LIVE_LOCK}" "${WORK_DIR}/live.pairs"
+  else
+    : >"${WORK_DIR}/live.pairs"
+  fi
+  rows="$(diff_rows "${WORK_DIR}/source.pairs" "${WORK_DIR}/live.pairs")"
+  behind="$(count_rows "${rows}" behind)"
+  ahead="$(count_rows "${rows}" ahead)"
+  mismatch="$(count_rows "${rows}" diff)"
+  branch_diff="$(count_rows "${rows}" branch)"
+
+  printf '%s: live   %s\n' "${PROG}" "${LIVE_LOCK}"
+  printf '%s: source %s\n' "${PROG}" "${src}"
+
+  if [[ ! -f "${LIVE_LOCK}" ]]; then
+    printf 'DRIFT: the live lockfile is missing\n'
+    printf 'next: %s restore\n' "${PROG}"
+    return 3
+  fi
+
+  if ((behind == 0 && ahead == 0 && mismatch == 0 && branch_diff == 0)); then
+    printf 'MATCH: the live lockfile matches the managed source\n'
+    return 0
+  fi
+
+  if ((mismatch == 0 && ahead == 0 && branch_diff == 0)); then
+    printf 'DRIFT: live-behind (the repo records plugins the live file lacks)\n'
+  elif ((mismatch == 0 && behind == 0 && branch_diff == 0)); then
+    printf 'DRIFT: live-ahead (the live file records state the repo does not)\n'
+  elif ((mismatch == 0 && behind == 0 && ahead == 0)); then
+    printf 'DRIFT: branch-only (the commits match, the tracked branch differs)\n'
+  else
+    printf 'DRIFT: live and source disagree\n'
+  fi
+
+  local kind name live_value src_value
+  while IFS=$'\t' read -r kind name live_value src_value; do
+    [[ -n "${kind}" ]] || continue
+    case "${kind}" in
+      behind) printf '  missing in live: %s\n' "${name}" ;;
+      ahead) printf '  not in the repo: %s\n' "${name}" ;;
+      branch) printf '  branch differs: %s live=%s source=%s\n' "${name}" "${live_value}" "${src_value}" ;;
+      diff) printf '  commit differs: %s live=%s source=%s\n' "${name}" "${live_value:0:7}" "${src_value:0:7}" ;;
+    esac
+  done <<<"${rows}"
+
+  if ((mismatch == 0 && ahead == 0 && branch_diff == 0)); then
+    printf 'next: %s restore  (take the managed version)\n' "${PROG}"
+  elif ((mismatch == 0 && behind == 0 && branch_diff == 0)); then
+    printf 'next: %s sync  (adopt live, then review and commit the source lockfile)\n' "${PROG}"
+  else
+    printf 'next: %s restore to take the managed version, or %s sync to adopt live\n' "${PROG}" "${PROG}"
+  fi
+  return 3
+}
+
+# --- commands ---------------------------------------------------------------
+
+cmd_status() {
+  local src
+  src="$(source_lock_path)"
+  report "${src}"
+}
+
+cmd_restore() {
+  local src live_dir rc=0
+  command -v nvim >/dev/null 2>&1 ||
+    die 2 'nvim is not on PATH; install Neovim first, or run :Lazy restore inside Neovim'
+  src="$(source_lock_path)"
+  # Reject a malformed managed lockfile before nvim mutates anything.
+  build_pairs "${src}" "${WORK_DIR}/source-check.pairs"
+  live_dir="$(dirname -- "${LIVE_LOCK}")"
+  if [[ ! -d "${live_dir}" ]]; then
+    die 2 "the live config directory is missing: ${live_dir} (run chezmoi apply first)"
+  fi
+
+  # `Lazy restore` only touches plugins that are already installed, so install
+  # first (a no-op for an up-to-date machine). That install records whatever it
+  # found, so the managed file is copied back before restoring; `Lazy restore`
+  # then checks out exactly the managed commits and rewrites the same content.
+  snapshot_live_lock
+  printf '%s: installing any missing plugins\n' "${PROG}"
+  if ! run_managed_nvim --headless "+Lazy! install" +qa; then
+    rollback_failed 1 'nvim failed while installing plugins'
+  fi
+
+  if ! cp -- "${src}" "${LIVE_LOCK}"; then
+    rollback_failed 1 'could not install the managed lockfile before restoring plugins'
+  fi
+  printf '%s: restoring plugins to the managed commits\n' "${PROG}"
+  if ! run_managed_nvim --headless "+Lazy! restore" +qa; then
+    rollback_failed 1 'nvim failed while restoring plugin commits'
+  fi
+
+  # A zero exit from nvim is not proof: the lockfile can still differ (or be
+  # malformed). Compare in a subshell so a parse failure is caught instead of
+  # exiting before the snapshot is put back.
+  ( report "${src}" ) || rc=$?
+  if (( rc != 0 )); then
+    rollback_failed "${rc}" "restore did not converge"
+  fi
+  rm -f -- "${WORK_DIR}/live-lock.snapshot"
+}
+
+cmd_sync() {
+  local src report_rc=0 src_dir repo_root rel
+  src="$(source_lock_path)"
+  if [[ ! -f "${LIVE_LOCK}" ]]; then
+    die 2 "the live lockfile is missing: ${LIVE_LOCK}"
+  fi
+
+  # Parse both lockfiles before deciding anything. A malformed live file is not
+  # drift: copying it would replace a valid managed lock with unparseable text,
+  # and a malformed managed file must not be overwritten either. Either parse
+  # failure stops here with the parser's own error and nothing is copied.
+  build_pairs "${src}" "${WORK_DIR}/source-check.pairs" || exit 1
+  build_pairs "${LIVE_LOCK}" "${WORK_DIR}/live-check.pairs" || exit 1
+
+  report "${src}" || report_rc=$?
+  if ((report_rc == 0)); then
+    printf '%s: live and source already match; nothing to copy\n' "${PROG}"
+    return 0
+  fi
+
+  src_dir="$(dirname -- "${src}")"
+  if ! repo_root="$(git -C "${src_dir}" rev-parse --show-toplevel 2>/dev/null)"; then
+    die 2 "the managed lockfile is not inside a git work tree (${src_dir}); refusing to copy"
+  fi
+  repo_root="$(cd -- "${repo_root}" && pwd)"
+  case "${src}" in
+    "${repo_root}"/*) ;;
+    *) die 2 "the managed lockfile (${src}) is outside the git work tree (${repo_root}); refusing to copy" ;;
+  esac
+  rel="${src#"${repo_root}"/}"
+
+  # A committed symlink would make `cp` follow the link and overwrite whatever
+  # file it points at outside the repository, so the source must be a real file.
+  if [[ -L "${src}" || ! -f "${src}" ]]; then
+    die 2 "the managed lockfile (${src}) is not a regular file; refusing to copy"
+  fi
+  # An untracked file is not dotfiles-owned content: copying over it would edit
+  # local scratch state instead of a reviewed lockfile.
+  if ! git -C "${repo_root}" ls-files --error-unmatch -- "${rel}" >/dev/null 2>&1; then
+    die 2 "the managed lockfile is not tracked by git (${rel}); refusing to copy"
+  fi
+  # Even a regular tracked file can resolve elsewhere when a parent component is
+  # a symlink; only the path git tracks may receive the copy.
+  local src_dir_phys src_resolved repo_phys
+  if ! src_dir_phys="$(cd -- "$(dirname -- "${src}")" && pwd -P)"; then
+    die 2 "the managed lockfile (${src}) cannot be resolved; refusing to copy"
+  fi
+  src_resolved="${src_dir_phys%/}/$(basename -- "${src}")"
+  if ! repo_phys="$(cd -- "${repo_root}" && pwd -P)"; then
+    die 2 "the git work tree (${repo_root}) cannot be resolved; refusing to copy"
+  fi
+  if [[ "${src_resolved}" != "${repo_phys%/}/${rel}" ]]; then
+    die 2 "the managed lockfile (${src}) resolves to ${src_resolved}, not the repository path ${repo_phys%/}/${rel}; refusing to copy"
+  fi
+
+  # A copy over uncommitted source edits would hide work that was never
+  # reviewed. Only a successful, empty status means clean: a git failure with
+  # empty output would otherwise read as "no changes" and copy anyway.
+  local status_out="" status_rc=0
+  status_out="$(git -C "${repo_root}" status --porcelain -- "${rel}" 2>/dev/null)" || status_rc=$?
+  if (( status_rc != 0 )); then
+    die 2 'could not verify the source lockfile state with git; refusing to copy'
+  fi
+  if [[ -n "${status_out}" ]]; then
+    printf '%s: refusing: the source lockfile has uncommitted changes\n' "${PROG}" >&2
+    printf 'review: git -C %q diff -- %q\n' "${repo_root}" "${rel}" >&2
+    die 2 'commit or discard the source change, then re-run sync'
+  fi
+
+  cp -- "${LIVE_LOCK}" "${src}"
+  printf '%s: copied the live lockfile into the chezmoi source\n' "${PROG}"
+  printf 'review: git -C %q diff -- %q\n' "${repo_root}" "${rel}"
+  printf 'commit: git -C %q add %q && git -C %q commit -m %q\n' \
+    "${repo_root}" "${rel}" "${repo_root}" 'chore: update Neovim plugin lockfile'
+
+  report "${src}"
+}
+
+# --- entry point ------------------------------------------------------------
+
+subcommand="${1:-status}"
+if (($# > 0)); then
+  shift
+fi
+
+case "${subcommand}" in
+  -h | --help | help)
+    usage
+    ;;
+  status)
+    (($# == 0)) || die 1 "status takes no arguments"
+    cmd_status
+    ;;
+  restore)
+    (($# == 0)) || die 1 "restore takes no arguments"
+    cmd_restore
+    ;;
+  sync)
+    (($# == 0)) || die 1 "sync takes no arguments"
+    cmd_sync
+    ;;
+  *)
+    usage >&2
+    die 1 "unknown command: ${subcommand}"
+    ;;
+esac

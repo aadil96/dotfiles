@@ -5,11 +5,43 @@
 # config file changes. Mise binary must already exist at $HOME/.local/bin/mise
 # (placed by the chezmoi external) or on PATH.
 #
+# Bounded install, stalled-download recovery, and honest exit status (#81)
+#   A single slow or stalled package download used to hang the whole apply with
+#   no indication of which tool was stuck, and a failed install could still exit
+#   0 when `mise ls --missing` printed nothing. The install is now bounded,
+#   recoverable per tool, and never reports success after a failed install:
+#     - the whole `mise install` runs under a time bound;
+#     - on failure, `mise ls --missing` names the tools that are still absent,
+#       with its exit status and stderr kept; if that listing itself fails the
+#       hook stops at once instead of reading empty output as success;
+#     - each missing tool is retried individually (bounded, two attempts) with
+#       a "STALL/FAILED: <tool> (attempt N)" line so the stuck tool is visible;
+#     - npm-backed tools fall back to `npm install -g`, and the executable is
+#       verified at $(npm prefix -g)/bin/<binary> before the tool counts as
+#       recovered; an executable earlier on PATH does not count;
+#     - after the retries and fallbacks the hook runs `mise install` once more
+#       as the final authority: only a successful final run exits 0. A failed
+#       final run exits 1 and names what is still missing, or prints the final
+#       error when no tool is reported missing.
+#   Each tool is handled independently, so a re-run reuses the tools that
+#   already installed and only retries the remainder.
+#   Bounds use GNU `timeout` when it is installed; every other host (macOS ships
+#   none) gets a portable runner that polls the child pid (not the process group,
+#   which setsid has not created yet at launch), then escalates from leader to
+#   the whole group: TERM to the group, a short grace period watching both the
+#   leader and the group (a leader can exit on TERM while a descendant keeps the
+#   group alive), then KILL to the group and the leader. GNU runs use
+#   --kill-after so an ignored TERM still stops the attempt.
+#
 # Escape hatch: DOTFILES_TEST_SKIP_PACKAGES=1 skips this step entirely — used
 # by the sandbox test harness/CI for time-bounded lanes.
 set -euo pipefail
 
 log() { printf '[portable-install] %s\n' "$*"; }
+
+# Diagnostics from inside command substitutions (where `log` output would be
+# captured instead of shown) go to stderr.
+warn() { printf '[portable-install] %s\n' "$*" >&2; }
 
 if [ "${DOTFILES_TEST_SKIP_PACKAGES:-}" = "1" ]; then
   log "SKIP: mise install skipped (DOTFILES_TEST_SKIP_PACKAGES=1)"
@@ -33,9 +65,365 @@ if [ ! -f "$MISE_CONFIG" ]; then
   exit 1
 fi
 
+# stderr of the last `mise ls --missing` call, so a failing listing can be
+# reported instead of being mistaken for "nothing missing".
+MISSING_ERR="$(mktemp "${TMPDIR:-/tmp}/dotfiles-mise-missing.XXXXXX")"
+trap 'rm -f "$MISSING_ERR"' EXIT
+
+# Generous bounds: a slow but healthy download still completes. They only stop
+# an install that stopped making progress. Override for local diagnosis.
+INSTALL_TIMEOUT="${DOTFILES_MISE_INSTALL_TIMEOUT:-1800}"
+TOOL_TIMEOUT="${DOTFILES_MISE_TOOL_TIMEOUT:-900}"
+
+if command -v timeout >/dev/null 2>&1; then
+  TIMEOUT_CMD="$(command -v timeout)"
+else
+  TIMEOUT_CMD=""
+fi
+
+# Portable fallback bound for hosts without GNU `timeout` (macOS): run each
+# attempt in its own process group, poll until the deadline, send TERM to the
+# whole group, wait a short grace period, then KILL the group and reap. Killing
+# only the leader would leave download helpers running and let a retry overlap
+# the attempt it was meant to replace. Returns 124 when the bound stopped it.
+KILL_GRACE="${DOTFILES_MISE_KILL_GRACE:-5}"
+case "$KILL_GRACE" in
+  '' | *[!0-9]*) KILL_GRACE=5 ;;
+esac
+
+kill_group() { # kill_group <SIGNAL> <pgid>
+  local sig="$1" pgid="$2"
+  kill -"$sig" "-$pgid" 2>/dev/null || kill -"$sig" "$pgid" 2>/dev/null || true
+}
+
+# True while the leader or (once it exists) any member of its process group is
+# still alive. The leader can exit on TERM while a descendant ignores it, so the
+# grace loop and the KILL decision must look at both; checking only the leader
+# skipped KILL and left download helpers running for a retry to overlap.
+still_running() { # still_running <pgid>
+  kill -0 -- "$1" 2>/dev/null && return 0
+  kill -0 -- "-$1" 2>/dev/null
+}
+
+run_bounded_portable() { # run_bounded_portable <seconds> <label> <command> [args...]
+  local seconds="$1" label="$2"
+  shift 2
+  local pid rc started elapsed grace check had_m=0
+  case "$-" in *m*) had_m=1 ;; esac
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" &
+  else
+    [ "$had_m" -eq 1 ] || set -m
+    "$@" &
+    [ "$had_m" -eq 1 ] || set +m
+  fi
+  pid=$!
+  started=$SECONDS
+  # Poll the child pid, never the process group: under setsid the group does not
+  # exist until setsid has created it, so a group check can miss the whole run,
+  # leave the loop immediately, and then wait forever. The pid is valid from the
+  # moment the job was started.
+  while kill -0 "$pid" 2>/dev/null; do
+    elapsed=$((SECONDS - started))
+    if [ "$elapsed" -ge "$seconds" ]; then
+      log "BOUND: $label exceeded ${seconds}s; sending TERM"
+      # The group is signalled when it exists and the leader otherwise, so an
+      # attempt is killed through its group on both paths.
+      kill_group TERM "$pid"
+      grace=0
+      while still_running "$pid" && [ "$grace" -lt "$KILL_GRACE" ]; do
+        sleep 1
+        grace=$((grace + 1))
+      done
+      if still_running "$pid"; then
+        log "BOUND: $label ignored TERM; sending KILL"
+        kill_group KILL "$pid"
+      fi
+      # SIGKILL cannot be ignored. Reap the leader, then wait (bounded) until no
+      # group member remains, so 124 is only returned once the attempt is gone.
+      wait "$pid" 2>/dev/null || true
+      check=0
+      while kill -0 -- "-$pid" 2>/dev/null && [ "$check" -lt 5 ]; do
+        sleep 1
+        check=$((check + 1))
+      done
+      return 124
+    fi
+    sleep 1
+  done
+  wait "$pid" || { rc=$?; return "$rc"; }
+  return 0
+}
+
+run_bounded() { # run_bounded <seconds> <label> <command> [args...]
+  local seconds="$1" label="$2"
+  shift 2
+  if [ -n "$TIMEOUT_CMD" ]; then
+    "$TIMEOUT_CMD" --kill-after=10s --signal=TERM "$seconds" "$@"
+  else
+    run_bounded_portable "$seconds" "$label" "$@"
+  fi
+}
+
+# Prints one tool name per line for the tools mise reports as missing. Lazy
+# entries are installed on first use by design, so they are not failures here.
+# A listing that exits non-zero is a failure of its own: it must not be read as
+# "nothing is missing" (the reproduced false-success).
+missing_tools() {
+  local out rc line
+  set +e
+  out="$("$MISE" ls --missing 2>"$MISSING_ERR")"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    warn "ERROR: cannot list missing tools: $MISE ls --missing exited $rc"
+    if [ -s "$MISSING_ERR" ]; then
+      while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        warn "  $line"
+      done <"$MISSING_ERR"
+    fi
+    return 1
+  fi
+  printf '%s\n' "$out" | awk '
+    /^[[:space:]]*$/ { next }
+    /\(lazy\)/ { next }
+    /^Tool[[:space:]]/ { next }
+    /^No[[:space:]]/ { next }
+    { print $1 }
+  '
+}
+
+# True when a newline-separated list contains an exact line.
+in_list() { # in_list <list> <value>
+  [ -n "$1" ] && printf '%s' "$1" | grep -Fxq -- "$2"
+}
+
+# The npm package behind an `npm:` tool, empty for every other backend.
+npm_package() {
+  case "$1" in
+    npm:*) printf '%s\n' "${1#npm:}" ;;
+    *) return 0 ;;
+  esac
+}
+
+# The executable a package installs. Unknown packages return an empty string:
+# the fallback then reports that the executable cannot be verified rather than
+# assuming a name.
+npm_binary() {
+  case "$1" in
+    openclaw) printf 'openclaw\n' ;;
+    @opencode/cli) printf 'opencode\n' ;;
+    @agentmemory/mcp) printf 'agentmemory-mcp\n' ;;
+    @agentmemory/agentmemory) printf 'agentmemory\n' ;;
+    @google/gemini-cli) printf 'gemini\n' ;;
+    wrangler) printf 'wrangler\n' ;;
+    aicommits) printf 'aicommits\n' ;;
+    @juliusbrussee/caveman-code) printf 'caveman-code\n' ;;
+    *) return 0 ;;
+  esac
+}
+
+# The version requested in mise.toml for an npm package, empty when unset or a
+# floating "latest" (the npm fallback then installs the package unpinned).
+npm_requested_version() {
+  local pkg="$1" line version
+  [ -f "$MISE_CONFIG" ] || return 0
+  line="$(awk -v key="npm:$pkg" '
+    {
+      s = $0
+      sub(/^[[:space:]]+/, "", s)
+      k = "\"" key "\""
+      if (index(s, k) == 1 && substr(s, length(k) + 1) ~ /^[[:space:]]*=/) {
+        print
+        exit
+      }
+    }
+  ' "$MISE_CONFIG")"
+  [ -n "$line" ] || return 0
+  # Inline table: { version = "x", ... }; plain string: = "x"
+  version="$(printf '%s\n' "$line" | sed -n 's/.*[[:space:]]version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p')"
+  if [ -z "$version" ]; then
+    version="$(printf '%s\n' "$line" | sed -n 's/^[^=]*=[[:space:]]*"\([^"]*\)".*/\1/p')"
+  fi
+  case "$version" in
+    "" | latest) return 0 ;;
+  esac
+  printf '%s\n' "$version"
+}
+
+# Retries one missing tool twice under the tool bound. npm-backed tools then
+# fall back to a global npm install with executable verification at the npm
+# prefix. Sets RECOVER_METHOD to mise|npm on success.
+RECOVER_METHOD=""
+recover_tool() { # recover_tool <tool>
+  local tool="$1" attempt pkg version bin prefix bin_path
+  RECOVER_METHOD=""
+
+  attempt=1
+  while [ "$attempt" -le 2 ]; do
+    if run_bounded "$TOOL_TIMEOUT" "mise install $tool" "$MISE" install "$tool"; then
+      RECOVER_METHOD="mise"
+      log "RECOVERED: $tool (mise install succeeded on attempt $attempt)"
+      return 0
+    fi
+    log "STALL/FAILED: $tool (attempt $attempt)"
+    attempt=$((attempt + 1))
+  done
+
+  pkg="$(npm_package "$tool")"
+  if [ -z "$pkg" ]; then
+    log "ERROR: $tool is still missing after 2 bounded attempts"
+    return 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    log "ERROR: npm is not available, so $pkg cannot be installed directly"
+    log "Install Node/npm, then retry: $MISE install $tool"
+    return 1
+  fi
+
+  version="$(npm_requested_version "$pkg")"
+  if [ -n "$version" ]; then
+    log "FALLBACK: npm install -g $pkg  (requested $version)"
+  else
+    log "FALLBACK: npm install -g $pkg"
+  fi
+  log "NOTE: a global npm copy may differ from the mise pin and is not tracked by mise."
+
+  if [ -n "$version" ]; then
+    if ! run_bounded "$TOOL_TIMEOUT" "npm install -g $pkg@$version" npm install -g "$pkg@$version"; then
+      log "ERROR: npm fallback failed for $pkg"
+      log "Retry manually: npm install -g $pkg@$version"
+      return 1
+    fi
+  else
+    if ! run_bounded "$TOOL_TIMEOUT" "npm install -g $pkg" npm install -g "$pkg"; then
+      log "ERROR: npm fallback failed for $pkg"
+      log "Retry manually: npm install -g $pkg"
+      return 1
+    fi
+  fi
+
+  bin="$(npm_binary "$pkg")"
+  if [ -z "$bin" ]; then
+    log "ERROR: $pkg was installed but its executable is unknown; verify it manually"
+    return 1
+  fi
+  # `command -v` is not proof: a decoy earlier on PATH would satisfy it while
+  # the npm install wrote nothing. Only the binary under the npm prefix counts.
+  if ! prefix="$(npm prefix -g 2>/dev/null)" || [ -z "$prefix" ]; then
+    log "ERROR: cannot determine the npm global prefix (npm prefix -g failed)"
+    log "Reinstall it with: npm install -g $pkg"
+    return 1
+  fi
+  prefix="${prefix%/}"
+  bin_path="$prefix/bin/$bin"
+  if [ ! -x "$bin_path" ]; then
+    log "ERROR: $pkg installed but $bin_path is missing or not executable"
+    log "An executable earlier on PATH does not count; reinstall with: npm install -g $pkg"
+    return 1
+  fi
+  RECOVER_METHOD="npm"
+  log "VERIFIED: $bin_path is executable (npm fallback)"
+  log "SATISFIED: $tool is provided by the global npm fallback"
+  return 0
+}
+
+started=$SECONDS
+
 "$MISE" trust "$MISE_CONFIG"
-if ! "$MISE" install; then
-  log "ERROR: mise install failed for some tools — retry per tool with: $MISE install <tool>, or run $MISE install again"
+
+if run_bounded "$INSTALL_TIMEOUT" "mise install" "$MISE" install; then
+  log "mise install complete in $((SECONDS - started))s"
+  exit 0
+fi
+
+log "MISE: whole install did not finish cleanly; retrying the missing tools individually"
+
+if ! missing="$(missing_tools)"; then
+  log "Retry the install manually: $MISE install"
   exit 1
 fi
-log "mise install complete"
+
+failed_tools=""
+recovered_npm=""
+if [ -z "$missing" ]; then
+  log "MISE: the install failed but no tool is reported missing; confirming with a final install"
+else
+  while IFS= read -r tool; do
+    [ -n "$tool" ] || continue
+    log "MISSING: $tool"
+    if recover_tool "$tool"; then
+      if [ "$RECOVER_METHOD" = "npm" ]; then
+        recovered_npm="$recovered_npm$tool"$'\n'
+      fi
+    else
+      failed_tools="$failed_tools$tool"$'\n'
+    fi
+  done <<< "$missing"
+fi
+
+# Final authority: mise itself decides whether the install is complete. A tool
+# recovered by npm is not tracked by mise, so a successful per-tool recovery is
+# never enough on its own, and an empty `mise ls --missing` proves nothing.
+log "FINAL: re-running mise install as the final authority"
+if run_bounded "$INSTALL_TIMEOUT" "mise install (final)" "$MISE" install; then
+  log "mise install complete in $((SECONDS - started))s (final run succeeded)"
+  exit 0
+fi
+
+log "ERROR: mise install failed on the final run; the install did not complete"
+
+if ! remaining="$(missing_tools)"; then
+  log "ERROR: cannot list the remaining tools; see the mise output above"
+  exit 1
+fi
+
+blocking=""
+while IFS= read -r tool; do
+  [ -n "$tool" ] || continue
+  if in_list "$recovered_npm" "$tool"; then
+    log "  $tool  ->  provided by the global npm fallback; mise still reports it missing"
+    continue
+  fi
+  blocking="$blocking$tool"$'\n'
+done <<< "$remaining"
+
+# A tool whose recovery failed is normally also in `remaining`; list it once.
+failed_extra=""
+while IFS= read -r tool; do
+  [ -n "$tool" ] || continue
+  if in_list "$remaining" "$tool"; then
+    continue
+  fi
+  failed_extra="$failed_extra$tool"$'\n'
+done <<< "$failed_tools"
+
+if [ -n "$blocking" ]; then
+  log "ERROR: tools still missing after bounded retries:"
+  while IFS= read -r tool; do
+    [ -n "$tool" ] || continue
+    if [ -n "$(npm_package "$tool")" ]; then
+      log "  $tool  ->  $MISE install $tool  (or: npm install -g ${tool#npm:})"
+    else
+      log "  $tool  ->  $MISE install $tool"
+    fi
+  done <<< "$blocking"
+fi
+if [ -n "$failed_extra" ]; then
+  log "ERROR: tools whose recovery failed:"
+  while IFS= read -r tool; do
+    [ -n "$tool" ] || continue
+    if [ -n "$(npm_package "$tool")" ]; then
+      log "  $tool  ->  $MISE install $tool  (or: npm install -g ${tool#npm:})"
+    else
+      log "  $tool  ->  $MISE install $tool"
+    fi
+  done <<< "$failed_extra"
+fi
+if [ -z "$blocking" ] && [ -z "$failed_extra" ]; then
+  log "  mise reports no missing tool and no tool failed individually, but its"
+  log "  install command still exited non-zero. See the mise output above."
+  log "  Retry with: $MISE install"
+fi
+exit 1

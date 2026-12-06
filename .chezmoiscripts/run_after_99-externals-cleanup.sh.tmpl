@@ -1,0 +1,143 @@
+#!/bin/bash
+# chezmoi template: post-apply cleanup for git-repo externals (runs on EVERY
+# apply, after apply has finished).
+#
+# Why this hook exists (#80)
+#   run_before_01-externals creates an empty directory for a missing git-repo
+#   external so chezmoi's own `git clone` can land without the dirty-target
+#   prompt. When the external is not due for a refresh yet, chezmoi skips the
+#   clone and that empty directory stays behind. This hook removes exactly that
+#   leftover: a git-repo external target that is still empty after apply.
+#
+# What it never does
+#   - never removes a non-empty directory (any entry keeps it);
+#   - never removes anything containing .git, so a real checkout always stays;
+#   - never removes a symlink (the pre-apply hook refuses symlinked paths);
+#   - exits 0 even when nothing matched or a removal failed, because cleanup
+#     must not fail an otherwise successful apply.
+#   Idempotent: a second run finds nothing and changes nothing.
+set -uo pipefail
+
+log() { printf '[portable-install] %s\n' "$*"; }
+
+DEST="${CHEZMOI_DEST_DIR:-$HOME}"
+DEST="${DEST%/}"
+
+SRC="${CHEZMOI_SOURCE_DIR:-${CHEZMOI_WORKING_TREE:-}}"
+if [ -z "$SRC" ] || [ ! -d "$SRC" ]; then
+  exit 0
+fi
+
+# --- collect git-repo externals from .chezmoiexternal.toml + .chezmoiexternals/
+#
+# Emits one line per git-repo external: "<source file>\t<target>\t<url>".
+# Same parser as run_before_01-externals: a top-level section header
+# ["<target>"] opens a record, its type/url keys fill it in, sub-tables end it,
+# and Go template directives match nothing.
+read_externals() {
+  local files=() f
+  if [ -f "$SRC/.chezmoiexternal.toml" ]; then
+    files+=("$SRC/.chezmoiexternal.toml")
+  fi
+  for f in "$SRC"/.chezmoiexternals/*; do
+    if [ -f "$f" ]; then
+      files+=("$f")
+    fi
+  done
+  [ "${#files[@]}" -gt 0 ] || return 0
+
+  awk '
+    function value_of(line,   quote) {
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      if (substr(line, 1, 1) != "\"") return ""
+      line = substr(line, 2)
+      quote = index(line, "\"")
+      if (quote == 0) return ""
+      return substr(line, 1, quote - 1)
+    }
+    function flush() {
+      if (cur != "" && type == "git-repo") printf "%s\t%s\t%s\n", fname, cur, url
+      cur = ""
+      type = ""
+      url = ""
+      fname = ""
+    }
+    /^[[:space:]]*\[/ {
+      flush()
+      h = $0
+      sub(/^[[:space:]]*/, "", h)
+      if (h ~ /^\["[^"]*"\][[:space:]]*(#.*)?$/) {
+        sub(/^\["/, "", h)
+        sub(/"\][[:space:]]*(#.*)?$/, "", h)
+        cur = h
+        fname = FILENAME
+      }
+      next
+    }
+    /^[[:space:]]*type[[:space:]]*=/ {
+      if (cur != "" && type == "") type = value_of($0)
+      next
+    }
+    /^[[:space:]]*url[[:space:]]*=/ {
+      if (cur != "" && url == "") url = value_of($0)
+      next
+    }
+    END { flush() }
+  ' "${files[@]}"
+}
+
+externals="$(read_externals)"
+[ -n "$externals" ] || exit 0
+
+# Prints the first symlink component of "$DEST/<rel>" (the target itself is
+# included). Walks lexical components only and never follows a link. The guard
+# is repeated immediately before rmdir because the check above is not a
+# substitute: an ancestor can become a symlink between listing and removal.
+symlink_component() { # symlink_component <rel-target>
+  local rel="${1%/}" rest cur="$DEST" part
+  rest="$rel"
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then
+      rest=""
+    else
+      rest="${rest#*/}"
+    fi
+    [ -n "$part" ] || continue
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      printf '%s\n' "$cur"
+      return 0
+    fi
+  done
+  return 1
+}
+
+while IFS=$'\t' read -r src_file rel _url; do
+  [ -n "$rel" ] || continue
+  # Escaping or absolute targets are never touched here; the pre-apply hook
+  # already refuses them.
+  case "/$rel/" in
+    //* | */../*) continue ;;
+  esac
+  target="$DEST/$rel"
+
+  [ -L "$target" ] && continue
+  [ -d "$target" ] || continue
+  [ -e "$target/.git" ] && continue
+  # Any entry, hidden or not, keeps the directory.
+  [ -z "$(ls -A "$target" 2>/dev/null)" ] || continue
+
+  # Final lexical ancestor check before removing anything: rmdir through a
+  # symlinked parent would delete a directory outside the destination.
+  if link="$(symlink_component "$rel")"; then
+    log "SKIP: not removing $target: $link is a symlink (cleanup never writes through one)"
+    continue
+  fi
+
+  if rmdir "$target" 2>/dev/null; then
+    log "CLEANUP: removed empty external directory $target (from $src_file)"
+  fi
+done <<< "$externals"
+
+exit 0
