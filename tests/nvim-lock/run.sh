@@ -100,7 +100,28 @@ fi
 if [ "${NVIM_STUB_MODE:-noop}" = "drift" ]; then
   cp -- "${NVIM_STUB_DRIFT:?NVIM_STUB_DRIFT unset}" "${NVIM_STUB_LIVE:?NVIM_STUB_LIVE unset}"
 fi
+# Arm the pinned cp failure only on the named pass, so the earlier snapshot and
+# source-copy calls still behave normally.
+if [ -n "${NVIM_STUB_ARM_CP:-}" ]; then
+  arm_pass="${NVIM_STUB_ARM_PASS:-1}"
+  arm_file="${NVIM_STUB_LOG}.arms"
+  arm_count=0
+  [ ! -f "${arm_file}" ] || arm_count="$(cat "${arm_file}")"
+  arm_count=$((arm_count + 1))
+  printf '%s\n' "${arm_count}" >"${arm_file}"
+  [ "${arm_count}" != "${arm_pass}" ] || : >"${NVIM_STUB_ARM_CP}"
+fi
 exit 0
+STUB
+
+cat >"${STUB_BIN}/cp" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${CP_STUB_LOG:-/dev/null}"
+if [ -n "${CP_STUB_FAIL_DEST:-}" ] && [ -e "${CP_STUB_ARM:-/nonexistent}" ]; then
+  for last in "$@"; do :; done
+  [ "$last" = "${CP_STUB_FAIL_DEST}" ] && exit 1
+fi
+exec "${REAL_CP:?REAL_CP unset}" "$@"
 STUB
 
 cat >"${STUB_BIN}/timeout" <<'STUB'
@@ -110,7 +131,10 @@ shift
 exec "$@"
 STUB
 
-chmod +x "${STUB_BIN}/chezmoi" "${STUB_BIN}/git" "${STUB_BIN}/nvim" "${STUB_BIN}/timeout"
+chmod +x "${STUB_BIN}/chezmoi" "${STUB_BIN}/git" "${STUB_BIN}/nvim" "${STUB_BIN}/timeout" "${STUB_BIN}/cp"
+
+# Real cp, so the wrapper only intercepts the destination it is told to fail.
+REAL_CP="$(command -v cp)"
 
 # stage_bin <dir> <cmd>...; symlink only the named stubs so a case can omit one.
 stage_bin() {
@@ -123,7 +147,7 @@ stage_bin() {
 }
 
 ALL_BIN="${WORK}/bin-all"
-stage_bin "${ALL_BIN}" chezmoi git nvim timeout
+stage_bin "${ALL_BIN}" chezmoi git nvim timeout cp
 
 # make_restricted_bin <dir> <stub>...; only core utilities plus the named
 # stubs, so a refusal case proves the tool is absent instead of relying on the
@@ -163,6 +187,9 @@ new_case() { # new_case <name>
   CASE_NVIM_MODE=noop
   CASE_NVIM_FAIL_PASS=""
   CASE_NVIM_DRIFT=""
+  CASE_NVIM_ARM_CP=""
+  CASE_CP_ARM=""
+  CASE_CP_FAIL_DEST=""
   CASE_XDG="${CASE_HOME}/.config"
   CASE_NVIM_APPNAME=""
   CASE_OUT=""
@@ -212,11 +239,17 @@ run_lock() {
       NVIM_STUB_MODE="${CASE_NVIM_MODE}" \
       NVIM_STUB_FAIL_PASS="${CASE_NVIM_FAIL_PASS}" \
       NVIM_STUB_DRIFT="${CASE_NVIM_DRIFT}" \
+      NVIM_STUB_ARM_CP="${CASE_NVIM_ARM_CP}" \
+      NVIM_STUB_ARM_PASS="${CASE_NVIM_ARM_PASS:-2}" \
       NVIM_STUB_SOURCE="${SRC_LOCK}" \
       NVIM_STUB_LIVE="${LIVE}" \
       NVIM_STUB_LOG="${CASE_LOG}/nvim.log" \
       NVIM_ENV_STUB_LOG="${CASE_LOG}/nvim-env.log" \
       TIMEOUT_STUB_LOG="${CASE_LOG}/timeout.log" \
+      CP_STUB_LOG="${CASE_LOG}/cp.log" \
+      CP_STUB_ARM="${CASE_CP_ARM}" \
+      CP_STUB_FAIL_DEST="${CASE_CP_FAIL_DEST}" \
+      REAL_CP="${REAL_CP}" \
       bash "${SCRIPT}" "$@" 2>&1
   )"
   CASE_RC=$?
@@ -408,6 +441,8 @@ case_restore_converges() {
   fi
   [ "$(grep -c . "${CASE_LOG}/nvim.log" || true)" -eq 2 ] ||
     CASE_ERR+='; restore did not run exactly two headless nvim passes'
+  [ "$(ls -A "$(dirname "${LIVE}")")" = "lazy-lock.json" ] ||
+    CASE_ERR+='; a successful restore left a snapshot or recovery file behind'
 }
 
 case_restore_uses_managed_config() {
@@ -539,6 +574,70 @@ case_restore_without_nvim() {
   [ ! -s "${CASE_LOG}/nvim.log" ] || CASE_ERR+='; nvim was invoked without being on PATH'
 }
 
+# Malformed grammar is rejected before comparing, and a live file whose rollback
+# fails is never lost: the snapshot is kept and its path printed.
+case_parser_and_rollback_safety() {
+  # A trailing comma is not a valid lockfile. restore must reject it before
+  # touching the live file, and status must reject it too.
+  new_case trailing_comma
+  printf '{\n  "alpha.nvim": { "branch": "main", "commit": "%s" },\n}\n' "${SHA_A}" >"${SRC_LOCK}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+  local live_before
+  live_before="$(cksum <"${LIVE}")"
+
+  run_lock restore
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; trailing comma: exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'trailing comma before }' 'trailing comma not named (restore)'
+  [ "$(cksum <"${LIVE}")" = "${live_before}" ] ||
+    CASE_ERR+='; a malformed source lockfile changed the live lockfile'
+
+  run_lock status
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; trailing comma: status exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'trailing comma before }' 'trailing comma not named (status)'
+
+  # Normal drift: the post-restore comparison fails, the snapshot is put back,
+  # and no recovery file is left in the live config directory.
+  new_case normal_drift
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  live_before="$(cksum <"${LIVE}")"
+  write_lock "${CASE_DIR}/drift.json" "alpha.nvim:${SHA_C}"
+  CASE_NVIM_MODE=drift
+  CASE_NVIM_DRIFT="${CASE_DIR}/drift.json"
+
+  run_lock restore
+  [ "${CASE_RC}" -eq 3 ] || CASE_ERR+="; drift: exit ${CASE_RC} (want 3)"
+  [ "$(cksum <"${LIVE}")" = "${live_before}" ] ||
+    CASE_ERR+='; drift: the live lockfile was not restored'
+  [ "$(ls -A "$(dirname "${LIVE}")")" = "lazy-lock.json" ] ||
+    CASE_ERR+="; drift: a recovery file was left in the live config directory"
+
+  # The rollback itself fails: the snapshot must survive and its path be printed.
+  new_case rollback_failure
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  live_before="$(cksum <"${LIVE}")"
+  write_lock "${CASE_DIR}/drift.json" "alpha.nvim:${SHA_C}"
+  CASE_NVIM_MODE=drift
+  CASE_NVIM_DRIFT="${CASE_DIR}/drift.json"
+  CASE_CP_ARM="${CASE_DIR}/arm-cp"
+  CASE_NVIM_ARM_CP="${CASE_CP_ARM}"
+  CASE_CP_FAIL_DEST="${LIVE}"
+
+  run_lock restore
+  [ "${CASE_RC}" -ne 0 ] || CASE_ERR+='; rollback failure exited 0'
+  expect_contains "${CASE_OUT}" 'could not be restored' 'failed rollback not reported'
+  local kept
+  kept="$(printf '%s\n' "${CASE_OUT}" | sed -n 's/.*kept at //p' | tail -n 1)"
+  if [ -z "${kept}" ] || [ ! -f "${kept}" ]; then
+    CASE_ERR+="; the kept snapshot path was not printed or does not exist (${kept:-none})"
+  else
+    [ "$(cksum <"${kept}")" = "${live_before}" ] ||
+      CASE_ERR+='; the kept snapshot is not the pre-run live lockfile'
+    rm -rf "$(dirname "${kept}")"
+  fi
+}
+
 # --- runner -----------------------------------------------------------------
 run_case() { # run_case <function> <label>
   CASE_ERR=""
@@ -571,6 +670,7 @@ run_case case_restore_keeps_live_lock_on_failure 'a failed restore keeps the pre
 run_case case_restore_handles_missing_plugin 'restore converges when the live file lacks plugins'
 run_case case_restore_reports_nvim_failure 'a failing nvim run is reported as an error'
 run_case case_restore_without_nvim 'restore without nvim is refused'
+run_case case_parser_and_rollback_safety 'a malformed lockfile is rejected and a failed rollback keeps the snapshot'
 
 printf '\nSummary: %d passed, %d failed\n' "${PASS}" "${FAIL}"
 [ "${FAIL}" -eq 0 ]

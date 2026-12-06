@@ -235,21 +235,26 @@ Commands:
       it does not use --apply. Status, the archive digest, the manifest, and
       progress live in <dest>/.dotfiles-migrate.
       --resume  continue an interrupted stage whose recorded digest matches
-                this archive (status started, extracted, or failed).
+                this archive (status started, extracted, or failed) and whose
+                tree identity token matches the one recorded in the state
+                directory.
       --force   replace an existing stage, including a validated one or one
                 from a different archive. The existing tree (owned or foreign)
                 is never deleted: it is renamed to
                 <dest>/tree.replaced-<UTC time> before state is written.
       Any existing <dest>/tree entry (directory, file, symlink, or dangling
       symlink) is only replaced when .dotfiles-migrate/tree-owned records the
-      same archive digest. Anything else is refused (exit 2) and left untouched,
-      so unrelated content is never lost; the refusal creates no state. A corrupt
-      or unsafe archive fails before any existing tree is moved or deleted.
-      Everything written is private: state and tree directories 0700, staged
-      files 0600.
+      same archive digest and the tree carries the recorded identity token
+      (a random value stored in .dotfiles-migrate/tree-id and in
+      <dest>/tree/.dotfiles-migrate-tree-id). Anything else is refused (exit 2)
+      and left untouched, so unrelated content is never validated or lost; the
+      refusal creates no state. A corrupt or unsafe archive fails before any
+      existing tree is moved or deleted. Everything written is private: state
+      and tree directories 0700, staged files 0600.
       Refuses (exit 2) when <dest> is $HOME or a parent of $HOME, when the
-      archive is encrypted, when it contains unsafe entries, or when free
-      space is insufficient. Never writes outside <dest>.
+      archive is encrypted, when it contains unsafe entries, when status or
+      errors would be written through a symlinked .dotfiles-migrate, or when
+      free space is insufficient. Never writes outside <dest>.
 
   rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
       Classify every symlink in a staged tree and rewrite the ones that point
@@ -291,6 +296,10 @@ Commands:
         LOCAL-STATE machine-local state that must never be proposed for
                     overwrite; listed separately and never copied
       Live-only paths are out of scope and reported only as a count.
+      No live symlink is dereferenced: a live entry that is a symlink is
+      compared by its target text and reproduced as a symlink, and a live path
+      reached through a symlink component is classified from that link's target
+      text without reading the external target.
       --conflicts-dir DIR  Where both versions of a conflict are kept as
                     <relpath>.staged and <relpath>.live. Defaults to
                     <staged>/../conflicts. The directory must be new or empty
@@ -310,8 +319,9 @@ Commands:
                     Absolute paths are mapped under <live> or --new-home.
       Nothing under <live> is created, modified, or deleted.
       Exit codes: 0 no unresolved conflict, 2 refused (a conflicts directory
-      inside the live root, not new or empty, or reached through a symlink),
-      3 an unresolved conflict remains.
+      inside the live root, not new or empty, or reached through a symlink, or
+      a conflict copy that cannot be written at all), 3 an unresolved conflict
+      remains or a conflict copy could not be written.
 
 Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
 EOF
@@ -1436,6 +1446,13 @@ STAGE_REMAINING_ORIG=()
 STAGE_TAR_OPTS=()
 STAGE_INCLUDE_DIRS=0
 
+# Tree identity. The ownership marker proves the tree came from this archive,
+# but not that the directory now at <dest>/tree is the one this run created. A
+# random token is written into the state directory and into the tree itself at
+# creation; resume, validation, and permission tightening require the two to
+# match. A tree dropped at the path without that exact token is foreign.
+readonly STAGE_TREE_ID_NAME=".dotfiles-migrate-tree-id"
+
 stage_status() {
   if [[ -n "${STAGE_STATE}" && -f "${STAGE_STATE}/status" ]]; then
     tr -d '[:space:]' < "${STAGE_STATE}/status"
@@ -1449,17 +1466,55 @@ stage_write_status() {
 }
 
 # The ownership marker is written at the moment this tool creates the tree. A
-# tree is resumable, validatable, or safe to tighten only when the marker and
-# the recorded archive digest agree. Without the marker the tree is foreign,
-# whatever the status file says: a stale digest+status must never validate
-# files this tool did not write.
+# tree is resumable, validatable, or safe to tighten only when the marker, the
+# recorded archive digest, and the tree identity all agree. Without the marker
+# the tree is foreign, whatever the status file says: a stale digest+status must
+# never validate files this tool did not write. The identity is a random token
+# kept in the state directory and inside the tree, so a different directory
+# placed at the same path (an earlier partial tree moved aside, say) cannot be
+# mistaken for this run's tree.
 stage_tree_owned() {
-  local marker digest
+  local marker digest tree_id in_tree_id
+  [[ -d "${STAGE_TREE}" && ! -L "${STAGE_TREE}" ]] || return 1
   [[ -f "${STAGE_STATE}/tree-owned" ]] || return 1
   [[ -f "${STAGE_STATE}/archive.sha256" ]] || return 1
+  [[ -f "${STAGE_STATE}/tree-id" ]] || return 1
   marker="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-owned" 2>/dev/null)" || return 1
   digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256" 2>/dev/null)" || return 1
-  [[ -n "${marker}" && "${marker}" == "${digest}" ]]
+  tree_id="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-id" 2>/dev/null)" || return 1
+  [[ -n "${marker}" && "${marker}" == "${digest}" && -n "${tree_id}" ]] || return 1
+  [[ -f "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" ]] || return 1
+  in_tree_id="$(tr -d '[:space:]' < "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" 2>/dev/null)" || return 1
+  [[ "${in_tree_id}" == "${tree_id}" ]]
+}
+
+# A fresh random identity for one tree. Device randomness when it is readable,
+# and a time/pid/random fallback otherwise so the token is still unique enough
+# to prove "this directory is (not) the one this run created".
+stage_new_tree_id() {
+  local token=""
+  if [[ -r /dev/urandom ]]; then
+    token="$(LC_ALL=C tr -dc 'a-f0-9' < /dev/urandom 2>/dev/null | head -c 32 || true)"
+  fi
+  if [[ -z "${token}" ]]; then
+    token="$(printf '%s-%s-%s-%s' "$$" "${RANDOM}" "$(date +%s 2>/dev/null)" "${RANDOM}" \
+      | LC_ALL=C tr -dc 'a-zA-Z0-9-' || true)"
+  fi
+  printf '%s\n' "${token}"
+}
+
+# The state directory is where status and diagnostics are written. A symlink at
+# that path would redirect them outside <dest>, so it is refused before anything
+# is read or written through it. <dest> is already canonical, so a real
+# directory at this fixed path cannot escape it.
+stage_require_state_dir() {
+  local dir="$1"
+  if [[ -L "${dir}" ]]; then
+    die 2 "refusing staging state ${dir}: it is a symlink; status and errors would be written outside ${STAGE_DEST}"
+  fi
+  if [[ -e "${dir}" && ! -d "${dir}" ]]; then
+    die 2 "refusing staging state ${dir}: it is not a directory"
+  fi
 }
 
 # Write a failed status and error.txt into one state directory. The marker is
@@ -1470,6 +1525,9 @@ stage_write_failure() {
   local dir="$1" message="$2" line
   shift 2
   [[ -n "${dir}" ]] || return 0
+  # Never write through a symlinked state directory: the failure report is not
+  # worth redirecting a write outside <dest>.
+  [[ -L "${dir}" ]] && return 0
   if [[ ! -d "${dir}" ]]; then
     mkdir -p -- "${dir}" 2>/dev/null || return 0
     chmod 700 -- "${dir}" 2>/dev/null || true
@@ -1808,6 +1866,15 @@ stage_build_manifest() {
     norm="$(stage_normalize_name "${name}")"
     # "./" is the archive root marker, not an entry.
     [[ -z "${norm}" ]] && continue
+    # The root token is this tool's; an archive entry with that name would
+    # overwrite the tree identity and be hidden from the manifest comparison.
+    if [[ "${norm}" == "${STAGE_TREE_ID_NAME}" ]]; then
+      unsafe_count=$((unsafe_count + 1))
+      if (( unsafe_count <= 20 )); then
+        printf 'unsafe entry (reserved staging metadata name): %s\n' "${name}" >> "${unsafe_file}"
+      fi
+      continue
+    fi
     if reason="$(stage_unsafe_reason "${norm}")"; then
       unsafe_count=$((unsafe_count + 1))
       if (( unsafe_count <= 20 )); then
@@ -2083,12 +2150,14 @@ stage_verify() {
   local -a details=()
 
   ( cd "${STAGE_TREE}" && find . -mindepth 1 -print ) 2>/dev/null \
-    | sed 's#^\./##' | LC_ALL=C sort > "${actual_all}" || {
+    | sed 's#^\./##' | grep -v -x -- "${STAGE_TREE_ID_NAME}" \
+    | LC_ALL=C sort > "${actual_all}" || {
     stage_fail "could not enumerate ${STAGE_TREE}"
     exit 1
   }
   ( cd "${STAGE_TREE}" && find . -mindepth 1 ! -type d -print ) 2>/dev/null \
-    | sed 's#^\./##' | LC_ALL=C sort > "${actual_nondirs}" || true
+    | sed 's#^\./##' | grep -v -x -- "${STAGE_TREE_ID_NAME}" \
+    | LC_ALL=C sort > "${actual_nondirs}" || true
 
   missing="$(LC_ALL=C comm -23 "${manifest}" "${actual_all}")"
   extras="$(LC_ALL=C comm -13 "${manifest}" "${actual_nondirs}")"
@@ -2141,7 +2210,9 @@ stage_backup_tree() {
       "tree: ${STAGE_TREE}" "target: ${moved}"
     exit 1
   fi
-  chmod 700 -- "${moved}" 2>/dev/null || true
+  # The backup is foreign content, kept exactly as it was found. It is never
+  # chmod'ed (a chmod on a symlinked backup would change its target instead) and
+  # never tightened later.
   log "stage: preserved the existing tree at ${moved}"
 }
 
@@ -2164,11 +2235,15 @@ stage_tighten_existing() {
 }
 
 # Staged data stays private while it sits in <dest>. The modes a restored home
-# receives are decided when the tree is merged, not taken from the stage.
+# receives are decided when the tree is merged, not taken from the stage. Only
+# the tree this run created (proved by the identity token) is tightened, and the
+# walk never follows a symlink: a link leaf is not -type f/-type d, and a
+# symlinked ancestor cannot be entered from -P.
 stage_tighten_tree() {
-  [[ -d "${STAGE_TREE}" ]] || return 0
-  find "${STAGE_TREE}" -type d -exec chmod 700 {} + 2>/dev/null || true
-  find "${STAGE_TREE}" -type f -exec chmod 600 {} + 2>/dev/null || true
+  [[ -d "${STAGE_TREE}" && ! -L "${STAGE_TREE}" ]] || return 0
+  stage_tree_owned || return 0
+  find -P "${STAGE_TREE}" -type d -exec chmod 700 {} + 2>/dev/null || true
+  find -P "${STAGE_TREE}" -type f -exec chmod 600 {} + 2>/dev/null || true
 }
 
 cmd_stage() {
@@ -2239,6 +2314,9 @@ cmd_stage() {
   STAGE_DEST="${dest}"
   STAGE_PAYLOAD="${archive}"
   STAGE_FAIL_STATE=""
+  # Refuse a symlinked state directory before reading its status or writing any
+  # failure report through it.
+  stage_require_state_dir "${STAGE_STATE}"
   STAGE_KIND="$(stage_archive_kind "${archive}")"
   if [[ "${STAGE_KIND}" == unknown ]]; then
     die 1 "unsupported archive type: ${archive} (expected .tar, .tar.gz, .tar.zst, .zip, or .zip.zst)"
@@ -2402,8 +2480,19 @@ cmd_stage() {
 
   # The tool creates the tree here and records ownership in the same step, so a
   # later resume can only continue a tree that was written from this archive.
+  # The random identity is stored in both the state directory and the tree
+  # itself, so a different directory placed at this path later is refused.
   if (( reset )); then
+    local tree_id
     make_private_dir "${STAGE_TREE}"
+    tree_id="$(stage_new_tree_id)"
+    [[ -n "${tree_id}" ]] || {
+      stage_fail "could not create a tree identity token"
+      exit 1
+    }
+    printf '%s\n' "${tree_id}" > "${STAGE_STATE}/tree-id"
+    printf '%s\n' "${tree_id}" > "${STAGE_TREE}/${STAGE_TREE_ID_NAME}"
+    chmod 600 -- "${STAGE_STATE}/tree-id" "${STAGE_TREE}/${STAGE_TREE_ID_NAME}" 2>/dev/null || true
     printf '%s\n' "${digest}" > "${STAGE_STATE}/tree-owned"
   fi
 
@@ -2619,19 +2708,28 @@ rebase_record_members() {
 }
 
 # Replace a link without following it: create the new link beside it under a
-# temporary name, then rename that over the old name.
+# temporary name, then rename that over the old name. `mv` alone treats a
+# symlink that points at a directory as a destination directory and would move
+# the temporary link *inside* the old target. GNU mv -T renames over the link
+# itself; without -T the link is removed and recreated, with the temporary name
+# never used.
 rebase_write_link() {
   local link_abs="$1" new_target="$2" dir tmp
   dir="$(dirname "${link_abs}")"
-  tmp="${dir}/.dotfiles-migrate-link.$$"
-  while [[ -e "${tmp}" || -L "${tmp}" ]]; do
-    tmp="${tmp}.x"
-  done
-  ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
-  if ! mv -f -- "${tmp}" "${link_abs}"; then
-    rm -f -- "${tmp}"
-    die 1 "could not replace ${link_abs}"
+  if mv --help 2>&1 | grep -q -- ' -T'; then
+    tmp="${dir}/.dotfiles-migrate-link.$$"
+    while [[ -e "${tmp}" || -L "${tmp}" ]]; do
+      tmp="${tmp}.x"
+    done
+    ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
+    if ! mv -fT -- "${tmp}" "${link_abs}"; then
+      rm -f -- "${tmp}"
+      die 1 "could not replace ${link_abs}"
+    fi
+    return 0
   fi
+  rm -f -- "${link_abs}" || die 1 "could not remove ${link_abs}"
+  ln -s -- "${new_target}" "${link_abs}" || die 1 "could not replace ${link_abs}"
 }
 
 print_rebase_table() {
@@ -3143,6 +3241,10 @@ MERGE_ACTION=""
 MERGE_COPY_STAGED=""
 MERGE_COPY_LIVE=""
 MERGE_COPY_ERR=""
+MERGE_COPY_FAILED=0
+MERGE_COPY_DEST=""
+MERGE_LIVE_LINK_REL=""
+MERGE_LIVE_LINK_TEXT=""
 
 # Relative prefixes that are machine-local state. A path equal to, or under, one
 # of these is reported LOCAL-STATE and never copied or proposed for overwrite.
@@ -3377,13 +3479,14 @@ merge_same_target() {
   return 1
 }
 
-# Print the destination for one conflict copy, creating its directory tree one
-# level at a time with mode 0700 so a pre-existing symlink cannot be traversed.
+# Resolve the destination for one conflict copy. The directory tree is created
+# in this shell (not a subshell), so an unusable output location exits 2 instead
+# of being mistaken for an empty copy path.
 merge_conflict_path() {
   local rel="$1" suffix="$2" dest
   dest="${MERGE_CONFLICTS}/${rel}${suffix}"
   merge_make_private_dirs "$(dirname -- "${dest}")"
-  printf '%s\n' "${dest}"
+  MERGE_COPY_DEST="${dest}"
 }
 
 # Create every missing component of $1 (which must sit under MERGE_CONFLICTS)
@@ -3412,8 +3515,47 @@ merge_make_private_dirs() {
       [[ -d "${cur}" ]] || die 2 "refusing ${cur}: it exists and is not a directory"
       continue
     fi
-    mkdir -m 700 -- "${cur}" || die 1 "could not create ${cur}"
+    mkdir -m 700 -- "${cur}" || die 2 "could not create ${cur} in the conflict output directory"
   done
+}
+
+# Find the first symlink component of a live path below the live root. A staged
+# file under a live directory that is a symlink would otherwise be compared and
+# copied *through* that link, reading the external target's contents. On a hit,
+# sets MERGE_LIVE_LINK_REL and MERGE_LIVE_LINK_TEXT (the lexical target text of
+# the entry) and returns 0; the link itself is never followed and its target is
+# never read. A symlink at the entry itself is handled by merge_entry_kind.
+merge_live_symlink_ancestor() {
+  local rel="$1" prefix="" part target rest resolved old_ifs="${IFS}"
+  local -a parts=()
+  IFS='/'
+  read -r -a parts <<< "${rel}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    [[ -n "${part}" ]] || continue
+    prefix="${prefix:+${prefix}/}${part}"
+    [[ "${prefix}" == "${rel}" ]] && return 1
+    if [[ -L "${MERGE_LIVE%/}/${prefix}" ]]; then
+      target="$(readlink -- "${MERGE_LIVE%/}/${prefix}" 2>/dev/null)" || target=""
+      [[ -n "${target}" ]] || return 1
+      rest="${rel#"${prefix}"}"
+      rest="${rest#/}"
+      if [[ "${target}" == /* ]]; then
+        resolved="$(norm_abs "${target}" 2>/dev/null)" || resolved="${target}"
+      else
+        resolved="$(norm_abs "$(dirname -- "${MERGE_LIVE%/}/${prefix}")/${target}" 2>/dev/null)" || resolved=""
+      fi
+      [[ -n "${resolved}" ]] || resolved="${target}"
+      if [[ -n "${rest}" ]]; then
+        resolved="${resolved%/}/${rest}"
+      fi
+      MERGE_LIVE_LINK_REL="${prefix}"
+      MERGE_LIVE_LINK_TEXT="${resolved}"
+      return 0
+    fi
+    [[ -e "${MERGE_LIVE%/}/${prefix}" || -L "${MERGE_LIVE%/}/${prefix}" ]] || return 1
+  done
+  return 1
 }
 
 # Reproduce one entry at <dest> without following symlinks. A symlink stays a
@@ -3449,22 +3591,61 @@ merge_copy_entry() {
   return 0
 }
 
-# Keep both versions of one conflict. Sets MERGE_COPY_STAGED and
-# MERGE_COPY_LIVE (empty when the live entry cannot be reproduced).
+# Write one symlink copy holding exactly the given target text. Used for a live
+# entry that is itself a symlink or is reached through one: the external target
+# is never read.
+merge_copy_symlink() {
+  local target="$1" dest="$2"
+  MERGE_COPY_ERR=""
+  rm -f -- "${dest}" 2>/dev/null || true
+  ln -s -- "${target}" "${dest}" || {
+    MERGE_COPY_ERR="could not create a symlink"
+    return 1
+  }
+}
+
+# Keep both versions of one conflict. Sets MERGE_COPY_STAGED and MERGE_COPY_LIVE
+# (empty when the live entry cannot be reproduced) and returns non-zero when
+# either copy could not be written, so the caller never resolves a conflict
+# whose evidence is incomplete.
 merge_write_copies() {
-  local rel="$1" staged_path="$2" live_path="$3" lk="$4"
-  MERGE_COPY_STAGED="$(merge_conflict_path "${rel}" ".staged")" || return 1
-  if ! merge_copy_entry "${staged_path}" "${MERGE_COPY_STAGED}"; then
-    warn "could not copy the staged version of ${rel}: ${MERGE_COPY_ERR}"
-    MERGE_COPY_STAGED=""
-  fi
+  local rel="$1" staged_path="$2" live_path="$3" lk="$4" live_target="${5:-}" failed=0
+  MERGE_COPY_STAGED=""
   MERGE_COPY_LIVE=""
+  if merge_conflict_path "${rel}" ".staged"; then
+    if merge_copy_entry "${staged_path}" "${MERGE_COPY_DEST}"; then
+      MERGE_COPY_STAGED="${MERGE_COPY_DEST}"
+    else
+      warn "could not copy the staged version of ${rel}: ${MERGE_COPY_ERR}"
+      failed=1
+    fi
+  else
+    failed=1
+  fi
+
   case "${lk}" in
-    file | symlink)
-      MERGE_COPY_LIVE="$(merge_conflict_path "${rel}" ".live")" || return 1
-      if ! merge_copy_entry "${live_path}" "${MERGE_COPY_LIVE}"; then
-        warn "could not copy the live version of ${rel}: ${MERGE_COPY_ERR}"
-        MERGE_COPY_LIVE=""
+    file)
+      if merge_conflict_path "${rel}" ".live"; then
+        if merge_copy_entry "${live_path}" "${MERGE_COPY_DEST}"; then
+          MERGE_COPY_LIVE="${MERGE_COPY_DEST}"
+        else
+          warn "could not copy the live version of ${rel}: ${MERGE_COPY_ERR}"
+          failed=1
+        fi
+      else
+        failed=1
+      fi
+      ;;
+    symlink)
+      if merge_conflict_path "${rel}" ".live"; then
+        if merge_copy_symlink "${live_target}" "${MERGE_COPY_DEST}"; then
+          MERGE_COPY_LIVE="${MERGE_COPY_DEST}"
+        else
+          warn "could not copy the live version of ${rel}: ${MERGE_COPY_ERR}"
+          failed=1
+        fi
+      else
+        failed=1
       fi
       ;;
     directory)
@@ -3472,6 +3653,7 @@ merge_write_copies() {
       ;;
   esac
   MERGE_COPY_ROWS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+  return "${failed}"
 }
 
 # Append one table row. '|' is folded out of every field so the table parses.
@@ -3490,10 +3672,12 @@ merge_record() {
 merge_classify() {
   local rel="$1" staged_path="$2" live_path="$3"
   local sk lk reason staged_target live_target size_s size_l identical=0 resolved=0
-  local rule_col="-"
+  local rule_col="-" copy_ok=1
 
   MERGE_RULE_VALUE=""
   MERGE_RULE_PATTERN=""
+  MERGE_LIVE_LINK_REL=""
+  MERGE_LIVE_LINK_TEXT=""
 
   if reason="$(merge_protection_reason "${rel}")"; then
     MERGE_LOCAL=$((MERGE_LOCAL + 1))
@@ -3502,36 +3686,57 @@ merge_classify() {
   fi
 
   sk="$(merge_entry_kind "${staged_path}")"
-  lk="$(merge_entry_kind "${live_path}")"
 
-  if [[ "${lk}" == absent ]]; then
-    MERGE_NEW=$((MERGE_NEW + 1))
-    merge_record "${rel}" "NEW" "-" "would be added" "absent live (staged ${sk})"
-    return 0
-  fi
-
-  if [[ "${sk}" == symlink && "${lk}" == symlink ]]; then
-    staged_target="$(readlink -- "${staged_path}" 2>/dev/null)" || staged_target=""
-    live_target="$(readlink -- "${live_path}" 2>/dev/null)" || live_target=""
-    if merge_same_target "${staged_target}" "${live_target}"; then
-      identical=1
-      reason="same symlink target"
+  if merge_live_symlink_ancestor "${rel}"; then
+    # A symlink somewhere above this live entry. Reading the entry would follow
+    # the link into its target, so it is classified from the link's target text
+    # alone and never dereferenced.
+    lk=symlink
+    live_target="${MERGE_LIVE_LINK_TEXT}"
+    if [[ "${sk}" == symlink ]]; then
+      staged_target="$(readlink -- "${staged_path}" 2>/dev/null)" || staged_target=""
+      if merge_same_target "${staged_target}" "${live_target}"; then
+        identical=1
+        reason="same symlink target behind ${MERGE_LIVE_LINK_REL}"
+      else
+        reason="symlink target differs behind ${MERGE_LIVE_LINK_REL}"
+      fi
     else
-      reason="symlink target differs"
-    fi
-  elif [[ "${sk}" == file && "${lk}" == file ]]; then
-    size_s="$(file_size "${staged_path}")"
-    size_l="$(file_size "${live_path}")"
-    if cmp -s -- "${staged_path}" "${live_path}"; then
-      identical=1
-      reason="same content (${size_s} bytes)"
-    elif [[ "${size_s}" == "${size_l}" ]]; then
-      reason="same size, different content (${size_s} bytes)"
-    else
-      reason="different content (${size_s} vs ${size_l} bytes)"
+      reason="live path is reached through the symlink ${MERGE_LIVE_LINK_REL} -> ${live_target}; it was not dereferenced"
     fi
   else
-    reason="type mismatch: staged ${sk}, live ${lk}"
+    lk="$(merge_entry_kind "${live_path}")"
+
+    if [[ "${lk}" == absent ]]; then
+      MERGE_NEW=$((MERGE_NEW + 1))
+      merge_record "${rel}" "NEW" "-" "would be added" "absent live (staged ${sk})"
+      return 0
+    fi
+
+    if [[ "${sk}" == symlink && "${lk}" == symlink ]]; then
+      staged_target="$(readlink -- "${staged_path}" 2>/dev/null)" || staged_target=""
+      live_target="$(readlink -- "${live_path}" 2>/dev/null)" || live_target=""
+      MERGE_LIVE_LINK_TEXT="${live_target}"
+      if merge_same_target "${staged_target}" "${live_target}"; then
+        identical=1
+        reason="same symlink target"
+      else
+        reason="symlink target differs"
+      fi
+    elif [[ "${sk}" == file && "${lk}" == file ]]; then
+      size_s="$(file_size "${staged_path}")"
+      size_l="$(file_size "${live_path}")"
+      if cmp -s -- "${staged_path}" "${live_path}"; then
+        identical=1
+        reason="same content (${size_s} bytes)"
+      elif [[ "${size_s}" == "${size_l}" ]]; then
+        reason="same size, different content (${size_s} bytes)"
+      else
+        reason="different content (${size_s} vs ${size_l} bytes)"
+      fi
+    else
+      reason="type mismatch: staged ${sk}, live ${lk}"
+    fi
   fi
 
   if (( identical )); then
@@ -3541,7 +3746,18 @@ merge_classify() {
   fi
 
   MERGE_CONFLICT=$((MERGE_CONFLICT + 1))
-  merge_write_copies "${rel}" "${staged_path}" "${live_path}" "${lk}"
+  merge_write_copies "${rel}" "${staged_path}" "${live_path}" "${lk}" "${live_target:-}" || copy_ok=0
+
+  # A conflict with an incomplete copy is never reported as resolved, even when
+  # a rule names a direction: the evidence to compare is missing.
+  if (( copy_ok == 0 )); then
+    MERGE_COPY_FAILED=$((MERGE_COPY_FAILED + 1))
+    MERGE_UNRESOLVED=$((MERGE_UNRESOLVED + 1))
+    MERGE_FOLLOWUPS+=("${rel}|${MERGE_COPY_STAGED}|${MERGE_COPY_LIVE}|${live_path}")
+    merge_record "${rel}" "CONFLICT" "-" "copy failed" \
+      "${reason}; a conflict copy could not be written"
+    return 0
+  fi
 
   # The default for a conflict is to preserve live and hand the decision back.
   MERGE_ACTION="preserve live"
@@ -3802,10 +4018,17 @@ cmd_merge_report() {
     "${MERGE_TOTAL}" "${MERGE_IDENTICAL}" "${MERGE_NEW}" "${MERGE_CONFLICT}" \
     "${MERGE_RESOLVED}" "${MERGE_UNRESOLVED}" "${MERGE_LOCAL}"
   printf 'Live-only paths (out of scope): %s\n' "${MERGE_LIVE_ONLY:-unknown}"
+  if (( MERGE_COPY_FAILED > 0 )); then
+    printf 'Conflict copies failed: %d\n' "${MERGE_COPY_FAILED}"
+  fi
 
   print_merge_followups
 
   log ""
+  if (( MERGE_COPY_FAILED > 0 )); then
+    log "Verdict: partial — ${MERGE_COPY_FAILED} conflict(s) could not be copied; those paths are not resolved (exit 3)"
+    exit 3
+  fi
   if (( MERGE_UNRESOLVED > 0 )); then
     log "Verdict: partial — ${MERGE_UNRESOLVED} unresolved conflict(s) need a decision (exit 3)"
     exit 3

@@ -37,8 +37,16 @@ commits. Both passes run with `XDG_CONFIG_HOME=$HOME/.config` and
 `NVIM_APPNAME=nvim` fixed (and `-u ~/.config/nvim/init.lua` when it exists), so
 an inherited environment cannot point Neovim at another config. If either nvim
 pass fails, the live lockfile is restored to its pre-run content and the command
-exits 1: a failed restore never discards a deliberate update. Nothing is
-committed anywhere.
+exits 1: a failed restore never discards a deliberate update. If that restore
+itself fails, the pre-run copy is kept, its path is printed, and the command
+reports that the live file was not restored instead of claiming success.
+Nothing is committed anywhere.
+
+Both commands validate the lockfile grammar before comparing anything: it must be
+a JSON object whose entries are one per line, each `"name": { "branch": "...",
+"commit": "<hex>" }`, separated by commas with no trailing comma before `}`. A
+malformed file is rejected (exit 1, with the line number) rather than half-parsed
+and mistaken for drift or a match.
 
 `status` compares lockfiles only; it cannot see whether the plugin checkouts
 themselves exist. A fresh machine reports `MATCH` immediately after apply even

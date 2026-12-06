@@ -314,6 +314,33 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
   Read `<dest>/.dotfiles-migrate/status` and `error.txt` first. `started`, `extracted`, and `failed` are all safe to resume; `failed` means the tree is incomplete, so fix the reported cause before resuming. A different archive digest, or an already `validated` destination, is refused until you pass `--force`, which clears the staged tree and state. See [Staging the archive safely](operations/migration.md#staging-the-archive-safely).
 
+### Staging resume refuses a tree identity token
+
+- **Symptom**: `dotfiles-migrate stage <archive> <dest> --resume` exits 2 with
+  `refusing to replace ...: it already exists and is not a tree this tool owns`,
+  even though `.dotfiles-migrate/status` says `failed` and the archive digest matches.
+- **Cause**: the ownership marker records the archive, but the directory at
+  `<dest>/tree` is not the one this run created. A partial tree moved aside and a
+  different directory put in its place (or a copied state directory next to a fresh
+  tree) no longer carries the matching in-tree token
+  `<dest>/tree/.dotfiles-migrate-tree-id`, whose value must equal
+  `.dotfiles-migrate/tree-id`. The tool never validates or chmods such a tree.
+- **Fix**: keep the directory as it is and start again with `--force`, which moves
+  it to `<dest>/tree.replaced-<UTC-time>` without deleting it, or restore the tree
+  that belongs to this state. Nothing is repaired in place.
+
+### Merge-report conflict copies failed
+
+- **Symptom**: `merge-report` prints `could not copy the staged/live version of
+  <path>` and `copy failed`, and exits 3 even though every conflict has a rule.
+- **Cause**: both versions of a conflict are evidence, so a rule is not allowed to
+  resolve a path whose copy could not be written. A full or read-only conflicts
+  directory, or an unwritable path inside it, fails the copy. An output directory
+  that cannot be used at all is refused with exit 2 before any copy.
+- **Fix**: name a fresh, writable `--conflicts-dir` and re-run; the failed paths
+  stay in `Manual follow-up` until both copies exist. Re-check the copies with
+  `diff` before recording a rule.
+
 ### Keyring empty after a restore
 
 - **Symptom**: `git commit -S` fails with `gpg: signing failed: No secret key`, or `gpg --list-secret-keys` prints nothing after the dotfiles were restored.

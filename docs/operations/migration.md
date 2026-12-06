@@ -386,12 +386,21 @@ directory. Choose a subdirectory such as `$HOME/migration/staging`.
 
 Any existing `<dest>/tree` entry — a directory, a regular file, a symlink, or a
 dangling symlink — is foreign unless `.dotfiles-migrate/tree-owned` records the
-same archive digest and a status this tool wrote. A tree without that marker is
-refused (exit 2) and left exactly as it was, and the refusal creates no state.
-`--force` preserves such an entry by renaming it to
-`<dest>/tree.replaced-<UTC-time>` (a sibling of `tree`, outside `.dotfiles-migrate`),
-prints the new path, and only then writes state and extracts. A corrupt or unsafe
-archive fails before any existing tree is moved or deleted.
+same archive digest and the tree carries the identity token recorded in
+`.dotfiles-migrate/tree-id`. The token is written into both the state directory
+and `<dest>/tree/.dotfiles-migrate-tree-id` when the tree is created, so a
+different directory placed at the same path (an earlier partial tree moved aside,
+for example) can never be resumed, validated, or have its permissions tightened.
+A tree without the marker or the matching token is refused (exit 2) and left
+exactly as it was, and the refusal creates no state. `--force` preserves such an
+entry by renaming it to `<dest>/tree.replaced-<UTC-time>` (a sibling of `tree`,
+outside `.dotfiles-migrate`), prints the new path, and only then writes state and
+extracts. The backup keeps its original modes; the tool never chmods it. A corrupt
+or unsafe archive fails before any existing tree is moved or deleted.
+
+Status and failure reports are written only through a real `.dotfiles-migrate`
+directory. A symlink at that path is refused (exit 2) before anything is read or
+written, so a redirect cannot move status or diagnostics outside `<dest>`.
 
 Everything a stage writes is private: the script sets `umask 077`, creates the
 state and tree directories `0700`, and keeps staged files at `0600`. These are
@@ -406,6 +415,8 @@ are decided when the tree is merged, not copied from the stage.
 | `<dest>/.dotfiles-migrate/status`         | `started`, `extracted`, `validated`, or `failed`.          |
 | `<dest>/.dotfiles-migrate/archive.sha256` | Digest of the archive this tree came from.                 |
 | `<dest>/.dotfiles-migrate/tree-owned`     | Ownership marker; only this archive may resume the tree.   |
+| `<dest>/.dotfiles-migrate/tree-id`        | Random identity of this tree, mirrored inside the tree.    |
+| `<dest>/tree/.dotfiles-migrate-tree-id`   | In-tree copy of the identity token; must match `tree-id`.  |
 | `<dest>/.dotfiles-migrate/manifest.txt`   | Normalized archive listing, sorted.                        |
 | `<dest>/.dotfiles-migrate/progress.tsv`   | Per-entry progress for the current extraction attempt.     |
 | `<dest>/.dotfiles-migrate/error.txt`      | Failure detail, written whenever the status is `failed`.   |
@@ -460,10 +471,15 @@ dotfiles-migrate stage "$ARCHIVE" "$HOME/migration/staging" --resume
 
 Resume rules:
 
-- **Same archive, status `started`, `extracted`, or `failed`** — extraction
-  continues. Entries already present in `tree/` are skipped. Entries completed
-  before an interruption are recovered from the work area; a partially written
-  batch is discarded and re-extracted rather than promoted into the tree.
+- **Same archive, status `started`, `extracted`, or `failed`, with a matching
+  tree identity** — extraction continues. Entries already present in `tree/` are
+  skipped. Entries completed before an interruption are recovered from the work
+  area; a partially written batch is discarded and re-extracted rather than
+  promoted into the tree.
+- **Tree identity missing or different** — refused with exit 2. The state may
+  describe this archive while the directory at `tree/` is another one (a partial
+  tree moved aside, or foreign content placed there). Nothing is validated or
+  chmod'ed; use `--force` to move it aside and stage again.
 - **Different archive digest** — refused with exit 2. `--force` replaces the
   tree: the existing tree (owned or foreign) is renamed to
   `<dest>/tree.replaced-<UTC-time>` and preserved, never deleted.
@@ -492,8 +508,9 @@ scrolled. To recover from a failure:
   escape check failed; `error.txt` has the detail.
 - `2` — refused before extraction: unsafe destination, encrypted archive,
   unsafe entry, a symlink that is an ancestor of another entry, insufficient
-  disk space, a non-empty tree this tool did not create, or a resume against a
-  different or already validated archive.
+  disk space, a non-empty tree this tool did not create or whose identity token
+  does not match, a symlinked `.dotfiles-migrate` state directory, or a resume
+  against a different or already validated archive.
 - `3` — reserved for partial results; staging does not currently return it.
 
 The script contains test-only interruption seams used by
@@ -1091,8 +1108,12 @@ PATH                                           | CLASS       | RULE          | A
 | `LOCAL-STATE` | Machine-local state that must never be proposed for overwrite.      | No       |
 
 Files are compared with `cmp`, so identical content is proven, not assumed. Symlinks are
-compared by target text and are never followed. Live-only paths are out of scope; the
-summary reports how many exist so the coverage is not overstated.
+compared by target text and are never followed. A live path that sits *below* a symlink
+component (for example a staged `config/sample` where `live/config` is a symlink to an
+external directory) is not read through that link: it is classified from the link's target
+text and reported as a conflict, and its live copy is written as a symlink holding that
+target text. The external file's contents are never copied. Live-only paths are out of
+scope; the summary reports how many exist so the coverage is not overstated.
 
 `RULE` is the merge rule that matched the path, or `-`. `ACTION` is what the report
 decided: `none`, `would be added`, `protect`, `preserve live` for an unresolved conflict, or
@@ -1113,7 +1134,10 @@ diff -u "$CONFLICTS/.config/nvim/init.lua.live" "$CONFLICTS/.config/nvim/init.lu
 ```
 
 Both copies are written even when a rule resolves the conflict, so a decision recorded in
-a rules file can still be re-checked later.
+a rules file can still be re-checked later. If either copy cannot be written, the path is
+reported as `copy failed`, is never treated as resolved (even when a rule matches), is
+listed in the manual follow-up, and the command exits 3. An output directory that cannot
+be used at all is refused with exit 2 before any copies are attempted.
 
 ### Deciding with a rules file
 
@@ -1224,7 +1248,8 @@ compare. Resolved conflicts are absent from it, which makes the list the remaini
 - `2` — refused: the conflicts directory would be inside the live root, is not new or
   empty, or its path contains a symlink; or the staged tree and the live root are the
   same path.
-- `3` — partial: at least one conflict is unresolved.
+- `3` — partial: at least one conflict is unresolved, or a conflict copy could not be
+  written.
 
 A conflict is not a failure. It is the point of the report: the live file was preserved,
 both versions are available under the conflicts directory, and the decision is either a

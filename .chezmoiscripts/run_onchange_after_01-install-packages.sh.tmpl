@@ -26,9 +26,11 @@
 #   Each tool is handled independently, so a re-run reuses the tools that
 #   already installed and only retries the remainder.
 #   Bounds use GNU `timeout` when it is installed; every other host (macOS ships
-#   none) gets a portable runner that polls, sends TERM to the attempt's whole
-#   process group, then KILLs the group after a short grace period. GNU runs use
-#   --kill-after so an ignored TERM still stops the attempt.
+#   none) gets a portable runner that polls the child pid (not the process group,
+#   which setsid has not created yet at launch), sends TERM to the attempt's
+#   whole process group once it exists and to the leader otherwise, then KILLs
+#   after a short grace period. GNU runs use --kill-after so an ignored TERM
+#   still stops the attempt.
 #
 # Escape hatch: DOTFILES_TEST_SKIP_PACKAGES=1 skips this step entirely — used
 # by the sandbox test harness/CI for time-bounded lanes.
@@ -96,7 +98,7 @@ kill_group() { # kill_group <SIGNAL> <pgid>
 run_bounded_portable() { # run_bounded_portable <seconds> <label> <command> [args...]
   local seconds="$1" label="$2"
   shift 2
-  local pid rc waited=0 grace=0 pgid had_m=0
+  local pid rc started elapsed grace had_m=0
   case "$-" in *m*) had_m=1 ;; esac
   if command -v setsid >/dev/null 2>&1; then
     setsid "$@" &
@@ -106,25 +108,33 @@ run_bounded_portable() { # run_bounded_portable <seconds> <label> <command> [arg
     [ "$had_m" -eq 1 ] || set +m
   fi
   pid=$!
-  pgid="$pid"
-  while kill -0 "-$pgid" 2>/dev/null; do
-    if [ "$waited" -ge "$seconds" ]; then
+  started=$SECONDS
+  # Poll the child pid, never the process group: under setsid the group does not
+  # exist until setsid has created it, so a group check can miss the whole run,
+  # leave the loop immediately, and then wait forever. The pid is valid from the
+  # moment the job was started.
+  while kill -0 "$pid" 2>/dev/null; do
+    elapsed=$((SECONDS - started))
+    if [ "$elapsed" -ge "$seconds" ]; then
       log "BOUND: $label exceeded ${seconds}s; sending TERM"
-      kill_group TERM "$pgid"
+      # The group is signalled when it exists and the leader otherwise, so an
+      # attempt is killed through its group on both paths.
+      kill_group TERM "$pid"
       grace=0
-      while kill -0 "-$pgid" 2>/dev/null && [ "$grace" -lt "$KILL_GRACE" ]; do
+      while kill -0 "$pid" 2>/dev/null && [ "$grace" -lt "$KILL_GRACE" ]; do
         sleep 1
         grace=$((grace + 1))
       done
-      if kill -0 "-$pgid" 2>/dev/null; then
+      if kill -0 "$pid" 2>/dev/null; then
         log "BOUND: $label ignored TERM; sending KILL"
-        kill_group KILL "$pgid"
+        kill_group KILL "$pid"
       fi
+      # SIGKILL cannot be ignored, so this wait is a reap, not an unbounded
+      # wait on a live process. The exit status is irrelevant: the bound fired.
       wait "$pid" 2>/dev/null || true
       return 124
     fi
     sleep 1
-    waited=$((waited + 1))
   done
   wait "$pid" || { rc=$?; return "$rc"; }
   return 0

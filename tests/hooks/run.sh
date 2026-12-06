@@ -941,6 +941,56 @@ case_pkg_portable_kill_after_ignored_term() {
   fi
 }
 
+# --- case: setsid present -> the pid poll still enforces the bound ----------
+# The old runner checked the process group before setsid had created it, left
+# the loop at once, and waited forever. This drives the extracted function
+# directly with setsid on PATH.
+case_pkg_portable_setsid_pid_poll() {
+  new_pkg_case pkg_portable_setsid
+  local bin script out rc started elapsed b p
+  bin="$CASE_DIR/setsid-bin"
+  mkdir -p "$bin"
+  for b in bash sleep kill sed awk grep; do
+    p="$(command -v "$b" 2>/dev/null || true)"
+    [ -n "$p" ] && ln -sf "$p" "$bin/$b"
+  done
+  p="$(command -v setsid 2>/dev/null || true)"
+  if [ -z "$p" ]; then
+    CASE_ERR+="; setsid is not available, cannot exercise the regression"
+    return
+  fi
+  ln -sf "$p" "$bin/setsid"
+
+  script="$CASE_DIR/bound.sh"
+  {
+    sed -n '/^log() /,/^}/p' "$RENDERED_PKGS"
+    sed -n '/^kill_group() /,/^}/p' "$RENDERED_PKGS"
+    sed -n '/^run_bounded_portable() /,/^}/p' "$RENDERED_PKGS"
+    printf 'KILL_GRACE=1\n'
+    printf 'run_bounded_portable 1 budget bash -c %q\n' 'exec -a dotfiles-bound-child sleep 3'
+    printf 'printf "BOUND_RC=%%s\\n" "$?"\n'
+  } >"$script"
+  if ! bash -n "$script" 2>/dev/null; then
+    CASE_ERR+="; the extracted bound harness does not parse"
+    return
+  fi
+
+  started=$SECONDS
+  out="$(env -i HOME="$CASE_HOME" PATH="$bin" bash "$script" 2>&1)"
+  rc=$?
+  elapsed=$((SECONDS - started))
+
+  [ "$rc" -eq 0 ] || CASE_ERR+="; harness exit $rc"
+  expect_contains "$out" 'BOUND_RC=124' 'the bound did not return 124'
+  expect_contains "$out" 'sending TERM' 'the deadline was never reached'
+  [ "$elapsed" -lt 10 ] || CASE_ERR+="; the bound took ${elapsed}s (want about 1s)"
+  sleep 1
+  if pgrep -f -- 'dotfiles-bound-child' >/dev/null 2>&1; then
+    CASE_ERR+="; a child from the bounded command is still running"
+    pkill -KILL -f -- 'dotfiles-bound-child' 2>/dev/null || true
+  fi
+}
+
 # --- case: a symlinked parent is named as the cause, not the checkout ------
 case_symlink_parent_missing_target() {
   new_case symlink_parent
@@ -1155,6 +1205,7 @@ run_case case_pkg_portable_bound 'without GNU timeout the portable bound stops a
 run_case case_pkg_gnu_timeout_kill_after 'GNU timeout is given kill-after and an explicit TERM signal'
 run_case case_pkg_portable_kills_group 'the portable bound kills a sleeping child with the attempt group'
 run_case case_pkg_portable_kill_after_ignored_term 'an attempt that ignores TERM is KILLed after the grace period'
+run_case case_pkg_portable_setsid_pid_poll 'with setsid present the pid poll still enforces the bound'
 run_case case_symlink_ancestor 'a target reached through a symlink is refused'
 run_case case_symlink_parent_missing_target 'a missing target under a symlinked parent names the parent as the cause'
 run_case case_cleanup_empty_dir 'post-apply cleanup removes an empty external directory'

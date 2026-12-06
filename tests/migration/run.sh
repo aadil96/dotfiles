@@ -456,7 +456,7 @@ stage_status() {
 
 stage_files() {
   ( cd "$1/tree" 2>/dev/null && find . -mindepth 1 ! -type d -print ) \
-    | sed 's#^\./##' | LC_ALL=C sort
+    | sed 's#^\./##' | grep -v -x -- '.dotfiles-migrate-tree-id' | LC_ALL=C sort || true
 }
 
 # --- rebase-links and inventory fixtures -------------------------------------
@@ -2053,8 +2053,94 @@ case_stage_tightens_loose_state() {
   finish_case "${name}"
 }
 
-# --- rebase-links cases ------------------------------------------------------
+case_stage_resume_requires_tree_identity() {
+  local name="stage resume refuses a tree that does not carry this run's identity token"
+  local dest="${WORK}/stage-identity" out rc before partial
+  DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=2 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 || true
+  expect_eq "$(stage_status "${dest}")" failed "interrupted status"
+  if [[ ! -s "${dest}/.dotfiles-migrate/tree-id" ]]; then
+    CASE_ERR+="; the state directory has no tree identity token"
+  fi
 
+  # A different directory placed at the tree path is foreign even though the
+  # state still records this archive and an ownership marker. Its files carry
+  # the manifest's names but foreign content: name-only validation would have
+  # accepted it.
+  partial="${dest}/tree.partial"
+  mv "${dest}/tree" "${partial}"
+  mkdir -p "${dest}/tree/a/b"
+  printf 'foreign-1\n' > "${dest}/tree/a/f1"
+  printf 'foreign-2\n' > "${dest}/tree/a/b/f2"
+  printf 'foreign-3\n' > "${dest}/tree/f3"
+  before="$(merge_snapshot "${dest}/tree")"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "foreign tree exit status"
+  expect_contains "${out}" "not a tree this tool owns" "explains the refusal"
+  expect_eq "$(stage_status "${dest}")" failed "status is not validated"
+  expect_eq "$(merge_snapshot "${dest}/tree")" "${before}" "foreign tree untouched"
+  expect_eq "$(cat "${dest}/tree/a/f1" 2>/dev/null)" "foreign-1" "foreign content was not replaced"
+  if [[ ! -f "${partial}/.dotfiles-migrate-tree-id" ]]; then
+    CASE_ERR+="; the interrupted tree lost its in-tree identity token"
+  fi
+
+  # The right tree with a token that does not match the state is foreign too.
+  rm -rf "${dest}/tree"
+  mv "${partial}" "${dest}/tree"
+  printf 'not-the-state-token\n' > "${dest}/tree/.dotfiles-migrate-tree-id"
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "tampered token exit status"
+  expect_eq "$(stage_status "${dest}")" failed "a tampered tree is not validated"
+  finish_case "${name}"
+}
+
+case_stage_refuses_symlinked_state() {
+  local name="stage refuses a symlinked state directory and writes nothing through it"
+  local base="${WORK}/stage-state-link" dest fixture out rc before
+  dest="${base}/dest"
+  fixture="${base}/fixture"
+  mkdir -p "${dest}" "${fixture}"
+  printf 'sentinel\n' > "${fixture}/keep"
+  ln -s "${fixture}" "${dest}/.dotfiles-migrate"
+  head -c 100 "${STAGE}/archive.tar.gz" > "${base}/corrupt.tar.gz"
+  before="$(merge_snapshot "${fixture}")"
+
+  out="$("${SCRIPT}" stage "${base}/corrupt.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "symlink" "names the symlink state directory"
+  expect_eq "$(merge_snapshot "${fixture}")" "${before}" "fixture directory unchanged"
+  finish_case "${name}"
+}
+
+case_stage_force_does_not_chmod_symlinked_tree() {
+  local name="stage --force does not chmod through a replaced tree symlink"
+  local base="${WORK}/stage-symlink-chmod" dest external out rc moved
+  dest="${base}/dest"
+  external="${base}/external"
+  mkdir -p "${dest}"
+  printf 'external\n' > "${external}"
+  chmod 644 "${external}"
+  ln -s "${external}" "${dest}/tree"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(perm "${external}")" 644 "external target mode unchanged"
+  expect_eq "$(cat "${external}")" "external" "external target content unchanged"
+  moved="$(find "${dest}" -maxdepth 1 -type l -name 'tree.replaced-*' 2>/dev/null | head -n 1)"
+  if [[ -z "${moved}" ]]; then
+    CASE_ERR+="; the replaced symlink was not preserved as a symlink"
+  fi
+  finish_case "${name}"
+}
+
+# --- rebase-links cases ------------------------------------------------------
 case_rebase_account_rename() {
   local name="rebase-links rewrites an old-home link only on --apply"
   local base="${WORK}/rebase-rename" root old new out rc
@@ -2078,6 +2164,31 @@ case_rebase_account_rename() {
   expect_eq "${rc}" 0 "apply exit status"
   expect_contains "${out}" "rewrote .config/link" "reports the rewrite"
   expect_eq "$(readlink "${root}/.config/link")" "${new}/.config/x" "link was rewritten"
+  finish_case "${name}"
+}
+
+case_rebase_link_to_directory_replaced_in_place() {
+  local name="rebase-links replaces a link to a directory without writing inside the old target"
+  local base="${WORK}/rebase-dirlink" root old new out rc leftovers
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  mkdir -p "${old}/dir" "${new}/dir"
+  printf 'keep\n' > "${new}/dir/keep"
+  ln -s "${old}/dir" "${root}/.config/dirlink"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(readlink "${root}/.config/dirlink")" "${new}/dir" "the link itself was retargeted"
+  leftovers="$(find "${old}" -name '.dotfiles-migrate-link.*' -print 2>/dev/null)"
+  if [[ -n "${leftovers}" ]]; then
+    CASE_ERR+="; a replacement link was written inside the old target: ${leftovers}"
+  fi
+  expect_eq "$(find "${old}/dir" -mindepth 1 -print 2>/dev/null | wc -l | tr -d ' ')" 0 \
+    "the old target directory is untouched"
   finish_case "${name}"
 }
 
@@ -2401,6 +2512,64 @@ case_merge_symlinks() {
   else
     expect_eq "$(readlink "${base}/conflicts/.local/bin/diff-link.live")" "../share/two" \
       "live copy keeps the target text"
+  fi
+  finish_case "${name}"
+}
+
+case_merge_live_symlink_not_followed() {
+  local name="merge-report never reads or copies through a live symlink"
+  local base="${WORK}/merge-live-link" out rc live_copy foreign
+  new_merge_fixture "${base}"
+  mkdir -p "${base}/staged/config" "${base}/external"
+  printf 'SECRET\n' > "${base}/external/sample"
+  printf 'staged\n' > "${base}/staged/config/sample"
+  ln -s "${base}/external" "${base}/live/config"
+  foreign="$(cksum < "${base}/external/sample")"
+
+  out="$("${SCRIPT}" merge-report "${base}/staged" "${base}/live" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_row "${out}" "config/sample" "CONFLICT" "a path behind a live symlink is a conflict"
+  expect_contains "${out}" "not dereferenced" "names the symlink boundary"
+  live_copy="${base}/conflicts/config/sample.live"
+  if [[ ! -L "${live_copy}" ]]; then
+    CASE_ERR+="; the live copy is not a symlink"
+  else
+    expect_eq "$(readlink "${live_copy}")" "${base}/external/sample" \
+      "the live copy holds the target text"
+  fi
+  if [[ -n "$(find "${base}/conflicts" -type f -exec grep -l 'SECRET' {} + 2>/dev/null)" ]]; then
+    CASE_ERR+="; the external file's contents were copied"
+  fi
+  expect_eq "$(cksum < "${base}/external/sample")" "${foreign}" "the external file is untouched"
+  finish_case "${name}"
+}
+
+case_merge_copy_failure_is_not_resolved() {
+  local name="merge-report reports a conflict copy failure and never resolves it"
+  local base="${WORK}/merge-copy-fail" out rc
+  new_merge_fixture "${base}"
+  printf 'staged\n' > "${base}/staged/.config/differ"
+  printf 'live\n' > "${base}/live/.config/differ"
+  printf '.config/differ\tprefer-staged\n' > "${base}/rules.tsv"
+  mkdir -p "${base}/bin"
+  cat > "${base}/bin/cp" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+  chmod +x "${base}/bin/cp"
+
+  out="$(PATH="${base}/bin:${PATH}" "${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/conflicts" --rules "${base}/rules.tsv" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_row "${out}" ".config/differ" "CONFLICT" "the failed path stays a conflict"
+  expect_contains "${out}" "could not copy" "names the copy failure"
+  expect_contains "${out}" "copy failed" "marks the action as failed"
+  if printf '%s\n' "${out}" | grep -F '.config/differ' | grep -Fq 'resolved by rule'; then
+    CASE_ERR+="; a conflict with failed copies was reported as resolved"
   fi
   finish_case "${name}"
 }
@@ -2784,8 +2953,12 @@ case_stage_digest_mismatch_untouched
 case_stage_corrupt_keeps_occupied_tree
 case_stage_private_modes
 case_stage_tightens_loose_state
+case_stage_resume_requires_tree_identity
+case_stage_refuses_symlinked_state
+case_stage_force_does_not_chmod_symlinked_tree
 
 case_rebase_account_rename
+case_rebase_link_to_directory_replaced_in_place
 case_rebase_chain
 case_rebase_dangling
 case_rebase_escape
@@ -2803,6 +2976,8 @@ case_inventory_all_resolved
 case_merge_identical
 case_merge_conflict_copies
 case_merge_symlinks
+case_merge_live_symlink_not_followed
+case_merge_copy_failure_is_not_resolved
 case_merge_new_and_live_only
 case_merge_local_state
 case_merge_rules

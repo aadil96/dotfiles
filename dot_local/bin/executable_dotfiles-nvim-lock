@@ -31,7 +31,15 @@ if command -v timeout >/dev/null 2>&1; then
 fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-nvim-lock.XXXXXX")"
-cleanup() { rm -rf -- "${WORK_DIR}"; }
+# A rollback that fails must not destroy the only good copy of the live
+# lockfile. When that happens the snapshot is kept (and its path printed) and
+# this flag stops the exit trap from deleting the work directory.
+KEEP_WORK_DIR=0
+cleanup() {
+  if (( KEEP_WORK_DIR == 0 )); then
+    rm -rf -- "${WORK_DIR}"
+  fi
+}
 trap cleanup EXIT
 
 die() {
@@ -75,40 +83,85 @@ EOF
 
 # --- lockfile parsing -------------------------------------------------------
 
-# Print "name branch commit" for every plugin entry, sorted. lazy.nvim writes
-# one plugin per line; a hand-formatted multi-entry line is rejected by
-# verify_parsed rather than silently half-parsed. The branch is part of the
-# comparison because it decides which commit a later `:Lazy update` follows.
+# Parse and validate a lazy.nvim lockfile, printing "name branch commit" for
+# every plugin entry, sorted. The grammar is checked strictly before anything is
+# compared, because a lenient read would silently drop entries and make a
+# malformed file look like drift or a match:
+#   - the first non-blank line is "{" and the last is "}";
+#   - every entry is one line: "name": { "branch": "...", "commit": "<hex>" };
+#   - entries are separated by commas, and the last entry has no trailing comma.
+# A structural problem exits 1 with the line number; a file with no entries is
+# reported separately. Nothing is written.
 lock_pairs() {
-  local file="$1"
-  sed -nE 's/^[[:space:]]*"([^"]+)"[[:space:]]*:[[:space:]]*\{[^}]*"branch"[[:space:]]*:[[:space:]]*"([^"]*)".*"commit"[[:space:]]*:[[:space:]]*"([0-9a-fA-F]+)".*/\1 \2 \3/p' "${file}" |
-    LC_ALL=C sort
-}
-
-verify_parsed() { # verify_parsed <file> <pairs>
-  local file="$1" pairs="$2" expected branches actual shape first last
-  # Object shape: first and last non-whitespace characters must be { and }.
-  shape="$(awk '{ s = s $0 } END { gsub(/[[:space:]]/, "", s); if (length(s) == 0) { print "empty"; exit } print substr(s, 1, 1); print substr(s, length(s), 1) }' "${file}")"
-  first="$(printf '%s\n' "${shape}" | sed -n '1p')"
-  last="$(printf '%s\n' "${shape}" | sed -n '2p')"
-  if [[ "${first}" != "{" || "${last}" != "}" ]]; then
-    die 1 "cannot parse ${file}: not a JSON object"
-  fi
-  expected="$(grep -o '"commit"' "${file}" | grep -c . || true)"
-  branches="$(grep -o '"branch"' "${file}" | grep -c . || true)"
-  actual="$(printf '%s\n' "${pairs}" | grep -c . || true)"
-  if [[ "${expected}" -eq 0 ]]; then
+  local file="$1" raw rc=0 detail
+  raw="$(awk '
+    function trim(s) {
+      sub(/^[[:space:]]+/, "", s)
+      sub(/[[:space:]]+$/, "", s)
+      return s
+    }
+    function bad(msg) {
+      printf "#ERROR\tline %d: %s\n", NR, msg
+    }
+    {
+      line = trim($0)
+      if (line == "") next
+      comma = 0
+      if (line ~ /,$/) {
+        comma = 1
+        sub(/,$/, "", line)
+        line = trim(line)
+      }
+      if (state == 0) {
+        if (line != "{") { bad("not a JSON object"); failed = 1; exit }
+        state = 1
+        next
+      }
+      if (state != 1) { bad("content after the closing brace"); failed = 1; exit }
+      if (line == "}") {
+        if (last_entry_comma) { bad("trailing comma before }"); failed = 1; exit }
+        state = 2
+        next
+      }
+      if (pending_nocomma) { bad("missing comma between entries"); failed = 1; exit }
+      if (line !~ /^"[^"]+"[[:space:]]*:[[:space:]]*[{][[:space:]]*"branch"[[:space:]]*:[[:space:]]*"[^"]*"[[:space:]]*,[[:space:]]*"commit"[[:space:]]*:[[:space:]]*"[0-9a-fA-F]+"[[:space:]]*[}][[:space:]]*$/) {
+        bad("malformed plugin entry (want \"name\": { \"branch\": \"...\", \"commit\": \"...\" } on one line)")
+        failed = 1
+        exit
+      }
+      match(line, /^"[^"]+"/)
+      name = substr(line, 2, RLENGTH - 2)
+      branch = line
+      sub(/^.*"branch"[[:space:]]*:[[:space:]]*"/, "", branch)
+      sub(/".*$/, "", branch)
+      commit = line
+      sub(/^.*"commit"[[:space:]]*:[[:space:]]*"/, "", commit)
+      sub(/".*$/, "", commit)
+      printf "%s\t%s\t%s\n", name, branch, commit
+      entries++
+      pending_nocomma = !comma
+      last_entry_comma = comma
+      next
+    }
+    END {
+      if (failed) exit 3
+      if (state != 2) exit 3
+      if (entries == 0) exit 4
+    }
+  ' "${file}")" || rc=$?
+  if (( rc == 4 )); then
     die 1 "cannot parse ${file}: no plugin entries with a commit"
   fi
-  if [[ "${expected}" -ne "${actual}" || "${branches}" -ne "${actual}" ]]; then
-    die 1 "cannot parse ${file}: read ${actual} plugin entries, ${expected} commit fields, ${branches} branch fields"
+  if (( rc != 0 )); then
+    detail="$(printf '%s\n' "${raw}" | awk -F'\t' '$1 == "#ERROR" { print $2 }' | tail -n 1)"
+    die 1 "cannot parse ${file}: ${detail:-malformed JSON}"
   fi
+  printf '%s\n' "${raw}" | sed '/^$/d' | LC_ALL=C sort
 }
 
 build_pairs() { # build_pairs <lockfile> <outfile>
   local file="$1" out="$2" pairs
   pairs="$(lock_pairs "${file}")"
-  verify_parsed "${file}" "${pairs}"
   printf '%s\n' "${pairs}" | sed '/^$/d' >"${out}"
 }
 
@@ -192,12 +245,44 @@ snapshot_live_lock() {
   fi
 }
 
+# Put the pre-run lockfile back. Returns non-zero when it could not be restored,
+# so the caller keeps the snapshot instead of deleting the only good copy.
 restore_live_lock() {
   if [[ -f "${WORK_DIR}/live-lock.snapshot" ]]; then
     cp -- "${WORK_DIR}/live-lock.snapshot" "${LIVE_LOCK}"
   else
     rm -f -- "${LIVE_LOCK}"
   fi
+}
+
+# Preserve the snapshot outside the work directory after a failed rollback and
+# print where it is. If even that copy fails, keep the work directory itself.
+keep_snapshot() {
+  local kept dir
+  if [[ ! -f "${WORK_DIR}/live-lock.snapshot" ]]; then
+    printf '%s: the live lockfile was absent before this run; there is no snapshot to keep\n' "${PROG}" >&2
+    return 0
+  fi
+  dir="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-nvim-lock-recovery.XXXXXX" 2>/dev/null)" || dir=""
+  if [[ -n "${dir}" ]] && cp -- "${WORK_DIR}/live-lock.snapshot" "${dir}/lazy-lock.json" 2>/dev/null; then
+    kept="${dir}/lazy-lock.json"
+  else
+    KEEP_WORK_DIR=1
+    kept="${WORK_DIR}/live-lock.snapshot"
+  fi
+  printf '%s: the pre-run live lockfile could not be restored; kept at %s\n' "${PROG}" "${kept}" >&2
+}
+
+# Restore the snapshot, or keep and report it when restoring fails. Always
+# returns non-zero (the caller is already failing) and never claims the live
+# file was restored when it was not.
+rollback_failed() { # rollback_failed <exit-code> <message>
+  local code="$1" message="$2"
+  if restore_live_lock; then
+    die "${code}" "${message}; the live lockfile was restored unchanged"
+  fi
+  keep_snapshot
+  die "${code}" "${message}; restoring the pre-run live lockfile failed (the kept copy is reported above)"
 }
 
 # --- reporting --------------------------------------------------------------
@@ -291,15 +376,13 @@ cmd_restore() {
   snapshot_live_lock
   printf '%s: installing any missing plugins\n' "${PROG}"
   if ! run_managed_nvim --headless "+Lazy! install" +qa; then
-    restore_live_lock
-    die 1 'nvim failed while installing plugins; the live lockfile was restored unchanged'
+    rollback_failed 1 'nvim failed while installing plugins'
   fi
 
   cp -- "${src}" "${LIVE_LOCK}"
   printf '%s: restoring plugins to the managed commits\n' "${PROG}"
   if ! run_managed_nvim --headless "+Lazy! restore" +qa; then
-    restore_live_lock
-    die 1 'nvim failed while restoring plugin commits; the live lockfile was restored unchanged'
+    rollback_failed 1 'nvim failed while restoring plugin commits'
   fi
 
   # A zero exit from nvim is not proof: the lockfile can still differ (or be
@@ -307,8 +390,7 @@ cmd_restore() {
   # exiting before the snapshot is put back.
   ( report "${src}" ) || rc=$?
   if (( rc != 0 )); then
-    restore_live_lock
-    die "${rc}" "restore did not converge; the live lockfile was restored unchanged"
+    rollback_failed "${rc}" "restore did not converge"
   fi
   rm -f -- "${WORK_DIR}/live-lock.snapshot"
 }
