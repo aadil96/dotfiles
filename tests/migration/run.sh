@@ -240,6 +240,18 @@ stage_files() {
     | sed 's#^\./##' | LC_ALL=C sort
 }
 
+# --- rebase-links and inventory fixtures -------------------------------------
+#
+# <base>/tree is the staged tree (its root holds the new home's contents),
+# <base>/new-home is the target home path, and <base>/old-home/me is the home
+# path recorded in the archive. None of them is the real $HOME.
+
+new_rebase_fixture() {
+  local base="$1"
+  mkdir -p "${base}/tree/.config" "${base}/new-home"
+  printf 'x\n' > "${base}/tree/.config/x"
+}
+
 # --- cases -------------------------------------------------------------------
 
 case_dry_run() {
@@ -776,6 +788,147 @@ case_stage_refuses_home() {
   finish_case "${name}"
 }
 
+# --- rebase-links cases ------------------------------------------------------
+
+case_rebase_account_rename() {
+  local name="rebase-links rewrites an old-home link only on --apply"
+  local base="${WORK}/rebase-rename" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  ln -s "${old}/.config/x" "${root}/.config/link"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "dry-run exit status"
+  expect_contains "${out}" "LINK" "prints the table header"
+  expect_contains "${out}" "| rewrite " "classifies the link as rewrite"
+  expect_contains "${out}" "DRY-RUN" "labels the dry run"
+  expect_eq "$(readlink "${root}/.config/link")" "${old}/.config/x" \
+    "dry run left the link unchanged"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "apply exit status"
+  expect_contains "${out}" "rewrote .config/link" "reports the rewrite"
+  expect_eq "$(readlink "${root}/.config/link")" "${new}/.config/x" "link was rewritten"
+  finish_case "${name}"
+}
+
+case_rebase_chain() {
+  local name="rebase-links reports a chain and rewrites only its first link"
+  local base="${WORK}/rebase-chain" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  ln -s b "${root}/a"
+  ln -s "${old}/.config/x" "${root}/b"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "chain:" "reports the chain"
+  expect_contains "${out}" "-> ${old}/.config/x" "reports the chain's final target"
+  expect_contains "${out}" "chain member of a" "explains the intermediate link"
+  expect_eq "$(readlink "${root}/a")" "${new}/.config/x" "first link was rewritten"
+  expect_eq "$(readlink "${root}/b")" "${old}/.config/x" "intermediate link was left alone"
+  finish_case "${name}"
+}
+
+case_rebase_dangling() {
+  local name="rebase-links skips a link that is dangling after rebase (exit 3)"
+  local base="${WORK}/rebase-dangling" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  ln -s "${old}/.config/missing" "${root}/.config/link"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "dangling after rebase" "names the reason"
+  expect_eq "$(readlink "${root}/.config/link")" "${old}/.config/missing" \
+    "link was not rewritten"
+  finish_case "${name}"
+}
+
+case_rebase_escape() {
+  local name="rebase-links never rewrites a target that escapes the tree"
+  local base="${WORK}/rebase-escape" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  ln -s '../../../../../../../../../../etc/passwd' "${root}/.config/escape"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "escapes the staged tree" "names the reason"
+  expect_eq "$(readlink "${root}/.config/escape")" '../../../../../../../../../../etc/passwd' \
+    "escaping link was not rewritten"
+  finish_case "${name}"
+}
+
+case_rebase_preserved() {
+  local name="rebase-links preserves a relative in-tree link and a link already under the new home"
+  local base="${WORK}/rebase-preserved" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  ln -s x "${root}/.config/relative"
+  ln -s "${new}/.config/x" "${root}/.config/already-new"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "relative link inside the staged tree" "explains the relative link"
+  expect_contains "${out}" "already under the new home" "explains the new-home link"
+  expect_eq "$(readlink "${root}/.config/relative")" "x" "relative link is unchanged"
+  expect_eq "$(readlink "${root}/.config/already-new")" "${new}/.config/x" \
+    "new-home link is unchanged"
+  finish_case "${name}"
+}
+
+case_rebase_cycle() {
+  local name="rebase-links skips a symlink cycle with a reason"
+  local base="${WORK}/rebase-cycle" root old new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  old="${base}/old-home/me"
+  new="${base}/new-home"
+  ln -s loop-b "${root}/loop-a"
+  ln -s loop-a "${root}/loop-b"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --old-home "${old}" --new-home "${new}" --apply 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "symlink cycle" "names the cycle"
+  expect_eq "$(readlink "${root}/loop-a")" "loop-b" "cyclic link is unchanged"
+  finish_case "${name}"
+}
+
+case_rebase_needs_old_home() {
+  local name="rebase-links reports absolute links outside the new home as undecided without --old-home"
+  local base="${WORK}/rebase-undecided" root new out rc
+  new_rebase_fixture "${base}"
+  root="${base}/tree"
+  new="${base}/new-home"
+  ln -s "/previous/home/.config/x" "${root}/.config/link"
+
+  out="$("${SCRIPT}" rebase-links "${root}" --new-home "${new}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "pass --old-home" "asks for the decision"
+  expect_eq "$(readlink "${root}/.config/link")" "/previous/home/.config/x" \
+    "link was not rewritten"
+  finish_case "${name}"
+}
+
 # --- main --------------------------------------------------------------------
 
 if ! command -v gpg >/dev/null 2>&1; then
@@ -834,6 +987,14 @@ case_stage_zip
 case_stage_zstd
 case_stage_zst_zip
 case_stage_refuses_home
+
+case_rebase_account_rename
+case_rebase_chain
+case_rebase_dangling
+case_rebase_escape
+case_rebase_preserved
+case_rebase_cycle
+case_rebase_needs_old_home
 
 printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
 [[ "${FAIL}" -eq 0 ]]

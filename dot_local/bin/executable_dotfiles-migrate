@@ -2,9 +2,10 @@
 # dotfiles-migrate — offline helpers for the dotfiles migration runbook.
 #
 # This build implements `stage` (resumable validated archive extraction),
+# `rebase-links` (rewrite symlinks that point at a previous home directory),
 # `gpg-restore`, and `verify` (credential health and AgentMemory health). The
-# remaining subcommands (rebase-links, inventory, merge-report) are dispatched
-# as placeholders so later changes can fill them in without reshaping the CLI.
+# remaining subcommands (inventory, merge-report) are dispatched as
+# placeholders so later changes can fill them in without reshaping the CLI.
 #
 # Rules:
 #   - anything that changes files defaults to a dry run; --apply opts in.
@@ -81,6 +82,68 @@ path_within() {
   [[ "${child}/$(basename "$2")" == "${parent}/"* ]]
 }
 
+# Textual absolute-path normalization. Collapses //, . and .., never touches
+# the filesystem, and never follows a symlink. Returns 1 when a '..' would climb
+# above / and 2 when the input is not absolute.
+norm_abs() {
+  local input="$1" out="" part old_ifs="${IFS}"
+  local -a parts=() stack=()
+  [[ "${input}" == /* ]] || return 2
+  IFS='/'
+  read -r -a parts <<< "${input}"
+  IFS="${old_ifs}"
+  for part in ${parts[@]+"${parts[@]}"}; do
+    case "${part}" in
+      '' | .) ;;
+      ..)
+        [[ "${#stack[@]}" -gt 0 ]] || return 1
+        unset "stack[$(( ${#stack[@]} - 1 ))]"
+        ;;
+      *) stack+=("${part}") ;;
+    esac
+  done
+  if [[ "${#stack[@]}" -gt 0 ]]; then
+    for part in "${stack[@]}"; do
+      out+="/${part}"
+    done
+  fi
+  printf '%s\n' "${out:-/}"
+}
+
+# True when absolute path $1 is $2 or sits under it. Textual: no symlink is
+# followed, so this answers "does the string agree with the layout".
+path_is_under() {
+  local path="$1" base="$2"
+  [[ -n "${base}" ]] || return 1
+  [[ "${path}" == "${base%/}" || "${path}" == "${base%/}/"* ]]
+}
+
+# Print the part of $1 below $2 ("" when they are equal).
+path_suffix() {
+  local path="$1" base="$2" stem
+  stem="${base%/}"
+  if [[ -z "${stem}" ]]; then
+    printf '%s\n' "${path#/}"
+  elif [[ "${path}" == "${stem}" ]]; then
+    printf '\n'
+  else
+    printf '%s\n' "${path#"${stem}/"}"
+  fi
+}
+
+# Map an absolute path under a home directory onto its place in a staged tree,
+# whose root holds the home directory's contents.
+home_to_tree() {
+  local root="$1" home="$2" abs="$3" suffix
+  path_is_under "${abs}" "${home}" || return 1
+  suffix="$(path_suffix "${abs}" "${home}")"
+  if [[ -z "${suffix}" ]]; then
+    printf '%s\n' "${root}"
+  else
+    printf '%s/%s\n' "${root%/}" "${suffix}"
+  fi
+}
+
 usage() {
   cat <<'EOF'
 Usage: dotfiles-migrate <command> [options]
@@ -128,7 +191,24 @@ Commands:
       space is insufficient. Never writes outside <dest>.
 
   rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
-                                                               (planned)
+      Classify every symlink in a staged tree and rewrite the ones that point
+      into a previous home directory. <root> is the tree produced by `stage`;
+      --new-home defaults to $HOME. Each link is classified textually, without
+      following it, and prints as LINK | OLD TARGET | ACTION | REASON:
+        preserve  a relative link inside the tree, a target already under the
+                  new home that exists, or an absolute target outside both
+                  homes that exists on this host
+        rewrite   a target under --old-home whose rewritten path exists in the
+                  staged tree or on this host
+        skip      an escaping, dangling, cyclic, or undecided target, with the
+                  reason printed
+      --old-home is required when absolute targets outside the new home are
+      present; without it they are reported as needing a decision. Dry run by
+      default; --apply replaces only rewritten links, creating the new link
+      under a temporary name in the same directory and renaming it over the
+      old one. Refuses (exit 2) when <root> is $HOME or a parent of it.
+      Exit codes: 0 every link classified, 3 a link was skipped or undecided.
+
   inventory <root>                                            (planned)
   merge-report <staged> <live> [--conflicts-dir DIR]           (planned)
 
@@ -1590,6 +1670,350 @@ cmd_stage() {
   stage_verify
 }
 
+# --- rebase-links ------------------------------------------------------------
+#
+# An archive made under a different account (or home path) stores absolute
+# symlinks that point at the old home. A link may be rewritten only when the
+# result is provably reachable, so every link is classified textually first and
+# every row carries the reason it was kept or skipped. Nothing is followed and
+# no target is read or executed.
+
+REBASE_ROOT=""
+REBASE_OLD_HOME=""
+REBASE_NEW_HOME=""
+REBASE_ROWS=()
+REBASE_MEMBERS=""
+REBASE_TOTAL=0
+REBASE_PRESERVE=0
+REBASE_REWRITE=0
+REBASE_SKIP=0
+
+REBASE_CHAIN=""
+REBASE_CHAIN_HOPS=0
+REBASE_FINAL=""
+REBASE_CYCLE=0
+REBASE_ESCAPE=0
+REBASE_TOO_DEEP=0
+REBASE_SEEN=()
+REBASE_CHAIN_LINKS=()
+
+REBASE_ACTION=""
+REBASE_REASON=""
+REBASE_NEW_TARGET=""
+REBASE_MEMBER_HEAD=""
+REBASE_CHAIN_DEPTH=8
+
+rebase_seen() {
+  local needle="$1" item
+  for item in ${REBASE_SEEN[@]+"${REBASE_SEEN[@]}"}; do
+    [[ "${item}" == "${needle}" ]] && return 0
+  done
+  return 1
+}
+
+# Resolve the chain a link starts, following only symlinks that live inside the
+# staged tree. Fills REBASE_CHAIN (text chain), REBASE_FINAL (textual absolute
+# final target), REBASE_CHAIN_LINKS (in-tree links visited after the head), and
+# the cycle/escape/depth flags.
+rebase_resolve_chain() {
+  local link_abs="$1" cur target next
+  REBASE_CHAIN=""
+  REBASE_CHAIN_HOPS=0
+  REBASE_CYCLE=0
+  REBASE_ESCAPE=0
+  REBASE_TOO_DEEP=0
+  REBASE_SEEN=("${link_abs}")
+  REBASE_CHAIN_LINKS=()
+  cur="${link_abs}"
+  REBASE_CHAIN="${link_abs}"
+
+  while target="$(readlink -- "${cur}" 2>/dev/null)"; do
+    if [[ "${target}" == /* ]]; then
+      if ! next="$(norm_abs "${target}")"; then
+        REBASE_ESCAPE=1
+        REBASE_CHAIN+=" -> ${target}"
+        break
+      fi
+    elif ! next="$(norm_abs "$(dirname "${cur}")/${target}")"; then
+      REBASE_ESCAPE=1
+      REBASE_CHAIN+=" -> ${target}"
+      break
+    fi
+    REBASE_CHAIN+=" -> ${next}"
+    REBASE_CHAIN_HOPS=$((REBASE_CHAIN_HOPS + 1))
+    cur="${next}"
+    if path_is_under "${cur}" "${REBASE_ROOT}" && [[ -L "${cur}" ]]; then
+      if rebase_seen "${cur}"; then
+        REBASE_CYCLE=1
+        break
+      fi
+      REBASE_CHAIN_LINKS+=("${cur}")
+      REBASE_SEEN+=("${cur}")
+      if (( REBASE_CHAIN_HOPS >= REBASE_CHAIN_DEPTH )); then
+        REBASE_TOO_DEEP=1
+        break
+      fi
+      continue
+    fi
+    break
+  done
+  REBASE_FINAL="${cur}"
+}
+
+# True when an absolute path is present in the staged tree (as the new home's
+# content) or on this host.
+rebase_path_exists() {
+  local abs="$1" candidate
+  [[ -e "${abs}" || -L "${abs}" ]] && return 0
+  if candidate="$(home_to_tree "${REBASE_ROOT}" "${REBASE_NEW_HOME}" "${abs}")"; then
+    [[ -e "${candidate}" || -L "${candidate}" ]] && return 0
+  fi
+  return 1
+}
+
+# Decide what to do with one link. Sets REBASE_ACTION (preserve|rewrite|skip),
+# REBASE_REASON, and REBASE_NEW_TARGET for a rewrite.
+rebase_classify() {
+  local suffix rewritten
+  REBASE_ACTION=preserve
+  REBASE_REASON=""
+  REBASE_NEW_TARGET=""
+
+  if (( REBASE_CYCLE )); then
+    REBASE_ACTION=skip
+    REBASE_REASON="symlink cycle"
+    return
+  fi
+  if (( REBASE_ESCAPE )); then
+    REBASE_ACTION=skip
+    REBASE_REASON="target escapes the staged tree via .."
+    return
+  fi
+  if (( REBASE_TOO_DEEP )); then
+    REBASE_ACTION=skip
+    REBASE_REASON="chain deeper than ${REBASE_CHAIN_DEPTH} links"
+    return
+  fi
+
+  if path_is_under "${REBASE_FINAL}" "${REBASE_ROOT}"; then
+    REBASE_REASON="relative link inside the staged tree"
+    return
+  fi
+
+  if path_is_under "${REBASE_FINAL}" "${REBASE_NEW_HOME}"; then
+    if rebase_path_exists "${REBASE_FINAL}"; then
+      REBASE_REASON="already under the new home"
+    else
+      REBASE_ACTION=skip
+      REBASE_REASON="dangling under the new home: ${REBASE_FINAL}"
+    fi
+    return
+  fi
+
+  if [[ -n "${REBASE_OLD_HOME}" ]] && path_is_under "${REBASE_FINAL}" "${REBASE_OLD_HOME}"; then
+    suffix="$(path_suffix "${REBASE_FINAL}" "${REBASE_OLD_HOME}")"
+    rewritten="${REBASE_NEW_HOME%/}${suffix:+/${suffix}}"
+    if rebase_path_exists "${rewritten}"; then
+      REBASE_ACTION=rewrite
+      REBASE_NEW_TARGET="${rewritten}"
+      REBASE_REASON="rebased from the old home"
+    else
+      REBASE_ACTION=skip
+      REBASE_REASON="dangling after rebase: ${rewritten} is not in the staged tree or on this host"
+    fi
+    return
+  fi
+
+  if [[ -z "${REBASE_OLD_HOME}" ]]; then
+    REBASE_ACTION=skip
+    REBASE_REASON="absolute target outside the new home; pass --old-home to classify it"
+    return
+  fi
+
+  if [[ -e "${REBASE_FINAL}" || -L "${REBASE_FINAL}" ]]; then
+    REBASE_REASON="outside the old and new home; exists on this host"
+  else
+    REBASE_ACTION=skip
+    REBASE_REASON="absolute target outside the old and new home and missing"
+  fi
+}
+
+rebase_record() {
+  local link_rel="$1" target_text="$2" reason chain=""
+  reason="${REBASE_REASON//|//}"
+  reason="${reason//$'\n'/ }"
+  if (( REBASE_CHAIN_HOPS > 1 )); then
+    chain="; chain: ${REBASE_CHAIN}"
+  fi
+  REBASE_ROWS+=("${link_rel}|${target_text}|${REBASE_ACTION}|${reason}${chain}")
+  REBASE_TOTAL=$((REBASE_TOTAL + 1))
+  case "${REBASE_ACTION}" in
+    rewrite) REBASE_REWRITE=$((REBASE_REWRITE + 1)) ;;
+    preserve) REBASE_PRESERVE=$((REBASE_PRESERVE + 1)) ;;
+    skip) REBASE_SKIP=$((REBASE_SKIP + 1)) ;;
+  esac
+}
+
+# True when $1 was reached through a chain whose head was rewritten. Sets
+# REBASE_MEMBER_HEAD to that head.
+rebase_member_head() {
+  local want="$1" stored_link stored_head
+  REBASE_MEMBER_HEAD=""
+  [[ -n "${REBASE_MEMBERS}" ]] || return 1
+  while IFS='|' read -r stored_link stored_head; do
+    [[ "${stored_link}" == "${want}" ]] || continue
+    REBASE_MEMBER_HEAD="${stored_head}"
+    return 0
+  done <<< "${REBASE_MEMBERS}"
+  return 1
+}
+
+rebase_record_members() {
+  local head="$1" member
+  for member in ${REBASE_CHAIN_LINKS[@]+"${REBASE_CHAIN_LINKS[@]}"}; do
+    REBASE_MEMBERS+="${member}|${head}"$'\n'
+  done
+}
+
+# Replace a link without following it: create the new link beside it under a
+# temporary name, then rename that over the old name.
+rebase_write_link() {
+  local link_abs="$1" new_target="$2" dir tmp
+  dir="$(dirname "${link_abs}")"
+  tmp="${dir}/.dotfiles-migrate-link.$$"
+  while [[ -e "${tmp}" || -L "${tmp}" ]]; do
+    tmp="${tmp}.x"
+  done
+  ln -s -- "${new_target}" "${tmp}" || die 1 "could not create a replacement link in ${dir}"
+  if ! mv -f -- "${tmp}" "${link_abs}"; then
+    rm -f -- "${tmp}"
+    die 1 "could not replace ${link_abs}"
+  fi
+}
+
+print_rebase_table() {
+  local row link raw action reason
+  log ""
+  printf '%-38s | %-46s | %-8s | %s\n' "LINK" "OLD TARGET" "ACTION" "REASON"
+  printf '%s\n' "---------------------------------------+------------------------------------------------+----------+-------"
+  for row in ${REBASE_ROWS[@]+"${REBASE_ROWS[@]}"}; do
+    IFS='|' read -r link raw action reason <<< "${row}"
+    printf '%-38s | %-46s | %-8s | %s\n' "${link}" "${raw}" "${action}" "${reason}"
+  done
+}
+
+cmd_rebase_links() {
+  local root="" old_home="" new_home="" apply=0
+  local link_abs rel raw member_rel home_real
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --apply) apply=1 ;;
+      --old-home)
+        [[ "$#" -ge 2 ]] || die 1 "--old-home requires a path argument"
+        old_home="$2"
+        shift
+        ;;
+      --old-home=*) old_home="${1#*=}" ;;
+      --new-home)
+        [[ "$#" -ge 2 ]] || die 1 "--new-home requires a path argument"
+        new_home="$2"
+        shift
+        ;;
+      --new-home=*) new_home="${1#*=}" ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+          root="$1"
+          shift
+        done
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *)
+        [[ -z "${root}" ]] || die 1 "unexpected argument: $1"
+        root="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${root}" ]] || die 1 "usage: ${PROG} rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]"
+  [[ -d "${root}" ]] || die 1 "staged tree not found: ${root}"
+  [[ -n "${new_home}" ]] || new_home="${HOME}"
+  [[ "${new_home}" == /* ]] || die 1 "--new-home must be an absolute path"
+  if [[ -n "${old_home}" && "${old_home}" != /* ]]; then
+    die 1 "--old-home must be an absolute path"
+  fi
+
+  REBASE_ROOT="$(cd "${root}" && pwd -P)" || die 1 "cannot resolve ${root}"
+  REBASE_NEW_HOME="$(norm_abs "${new_home}")" || die 1 "cannot normalize --new-home: ${new_home}"
+  REBASE_OLD_HOME=""
+  if [[ -n "${old_home}" ]]; then
+    REBASE_OLD_HOME="$(norm_abs "${old_home}")" || die 1 "cannot normalize --old-home: ${old_home}"
+    [[ "${REBASE_OLD_HOME}" != / ]] || die 1 "--old-home cannot be the filesystem root"
+  fi
+  [[ "${REBASE_NEW_HOME}" != / ]] || die 1 "--new-home cannot be the filesystem root"
+
+  home_real="$(cd "${HOME}" && pwd -P)" || die 1 "cannot resolve \$HOME"
+  if [[ "${REBASE_ROOT}" == "${home_real}" || "${home_real}" == "${REBASE_ROOT%/}/"* ]]; then
+    die 2 "refusing to rebase links in ${REBASE_ROOT}: it is \$HOME or a parent of \$HOME"
+  fi
+
+  log "Root: ${REBASE_ROOT}"
+  log "New home: ${REBASE_NEW_HOME}"
+  if [[ -n "${REBASE_OLD_HOME}" ]]; then
+    log "Old home: ${REBASE_OLD_HOME}"
+  fi
+
+  while IFS= read -r link_abs; do
+    [[ -n "${link_abs}" ]] || continue
+    rel="${link_abs#"${REBASE_ROOT%/}/"}"
+    raw="$(readlink -- "${link_abs}" 2>/dev/null)" || raw=""
+    rebase_resolve_chain "${link_abs}"
+
+    if rebase_member_head "${link_abs}"; then
+      member_rel="${REBASE_MEMBER_HEAD#"${REBASE_ROOT%/}/"}"
+      REBASE_ACTION=preserve
+      REBASE_REASON="chain member of ${member_rel}; rewritten with that head"
+      rebase_record "${rel}" "${raw}"
+      continue
+    fi
+
+    rebase_classify "${raw}"
+    if [[ "${REBASE_ACTION}" == rewrite ]]; then
+      # A rewritten chain head collapses the chain: the intermediate links are
+      # reported once, with the head, instead of being rewritten twice.
+      rebase_record_members "${link_abs}"
+      if (( apply )); then
+        rebase_write_link "${link_abs}" "${REBASE_NEW_TARGET}"
+        log "rewrote ${rel} -> ${REBASE_NEW_TARGET}"
+      fi
+    fi
+    rebase_record "${rel}" "${raw}"
+  done < <(find "${REBASE_ROOT}" -mindepth 1 -type l -print | LC_ALL=C sort)
+
+  print_rebase_table
+
+  log ""
+  printf 'Summary: %d link(s): %d preserved, %d rewritten, %d skipped\n' \
+    "${REBASE_TOTAL}" "${REBASE_PRESERVE}" "${REBASE_REWRITE}" "${REBASE_SKIP}"
+
+  if (( apply == 0 && REBASE_REWRITE > 0 )); then
+    log "DRY-RUN: no changes made. Re-run with --apply to rewrite ${REBASE_REWRITE} link(s)."
+  fi
+  if (( REBASE_SKIP > 0 )); then
+    log "Verdict: partial — ${REBASE_SKIP} link(s) skipped or undecided (exit 3)"
+    exit 3
+  fi
+  log "Verdict: every symlink is classified (exit 0)"
+}
+
 main() {
   [[ "$#" -gt 0 ]] || {
     usage >&2
@@ -1603,7 +2027,8 @@ main() {
     gpg-restore) cmd_gpg_restore "$@" ;;
     verify) cmd_verify "$@" ;;
     stage) cmd_stage "$@" ;;
-    rebase-links | inventory | merge-report)
+    rebase-links) cmd_rebase_links "$@" ;;
+    inventory | merge-report)
       warn "${command}: not implemented in this build"
       exit 3
       ;;

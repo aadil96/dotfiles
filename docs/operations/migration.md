@@ -27,7 +27,7 @@ Rules that apply to every section:
 - [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock)
 - [Staging the archive safely](#staging-the-archive-safely)
 - Inventory (planned)
-- Symlink and path rebase (planned)
+- [Symlink and path rebase](#symlink-and-path-rebase)
 - [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
 - [Credential health after restore](#credential-health-after-restore)
 - [AgentMemory health after restore](#agentmemory-health-after-restore)
@@ -716,3 +716,107 @@ An explicit probe is available when the client command is known:
 ```sh
 dotfiles-migrate verify --agentmemory --mcp-cmd "$(mise which agentmemory-mcp)"
 ```
+
+## Symlink and path rebase
+
+A backup made under another account, or under a home path that differs on the
+target machine, stores absolute symlinks that point at the old home. Extraction
+keeps them; they are not broken files, they are absolute paths that only made
+sense on the old machine. `dotfiles-migrate rebase-links` classifies every link
+in a staged tree and rewrites the ones whose target provably exists.
+
+Run it after [staging](#staging-the-archive-safely) and before the dependency
+inventory or copying anything into the live home.
+
+```sh
+dotfiles-migrate rebase-links "$HOME/migration/staging/tree" \
+  --old-home "/home/<old-user>" \
+  --new-home "$HOME"
+```
+
+`--new-home` defaults to `$HOME`. `--old-home` is the home path recorded in the
+archive: the account name, or the whole path when only the parent directory
+changed. It is required whenever absolute links outside the new home are
+present; without it those links are reported as undecided and the command exits
+3 instead of guessing.
+
+### Dry run first
+
+The command is dry-run by default and writes nothing. Read the table before
+repeating it with `--apply`:
+
+```text
+LINK                 | OLD TARGET                          | ACTION   | REASON
+---------------------+-------------------------------------+----------+-------------------
+.config/tool/config  | /home/old-me/.config/tool/config    | rewrite  | rebased from the old home
+.local/bin/editor    | ../../../usr/local/bin/editor       | preserve | relative link inside the staged tree
+.config/gone         | /home/old-me/.config/gone           | skip     | dangling after rebase: ...
+```
+
+Each row is one symlink. `LINK` is its path inside the tree, `OLD TARGET` is the
+target as stored, `ACTION` is what the run would do, and `REASON` explains it.
+
+### What is rewritten, and what is only reported
+
+| Situation                                                         | Action     | Why                                             |
+| ----------------------------------------------------------------- | ---------- | ----------------------------------------------- |
+| Relative target that resolves inside the tree                     | `preserve` | Already correct after the copy.                 |
+| Absolute target under the new home that exists                    | `preserve` | Already points at the right place.              |
+| Absolute target outside both homes that exists on this host       | `preserve` | A live system path; nothing to change.          |
+| Absolute target under the old home whose rewritten path exists    | `rewrite`  | The only case `--apply` changes.                |
+| Absolute target under the old home that does not exist afterwards | `skip`     | `dangling after rebase`; never guessed.         |
+| Target escaping the tree through `..`, or a symlink cycle         | `skip`     | Unsafe or unresolvable; the reason names which. |
+| Absolute target outside the new home with no `--old-home`         | `skip`     | Needs a decision; re-run with `--old-home`.     |
+
+Existence is checked in two places: the staged tree (the tree root holds the new
+home's contents, so `<new-home>/.config/x` maps to `tree/.config/x`) and the live
+filesystem. Every target is resolved textually. A link is never followed to read
+what it points at, and target contents are never read or executed.
+
+### How a rewrite is applied
+
+`--apply` replaces only the links classified `rewrite`. For each one it creates
+the new link under a temporary name in the same directory and renames that over
+the old name, so a failure cannot leave a half-written link. Nothing outside the
+staged tree is touched, and the command refuses (exit 2) when the tree is
+`$HOME` or a parent of it.
+
+### Chains
+
+A link that points at another link in the tree is resolved up to eight hops and
+the chain is printed with the final target. When the chain's final target needs
+rebasing, the **first** link is rewritten and the intermediate links are
+reported as `chain member of <link>`. Re-run the command once more to rebase any
+intermediate link that is still pointed at the old home on its own; the second
+run converges.
+
+### Account rename example
+
+A backup from `/home/alex` restored as `/home/alexandra`:
+
+```sh
+# 1. See what would change. Nothing is written.
+dotfiles-migrate rebase-links "$HOME/migration/staging/tree" \
+  --old-home "/home/alex" --new-home "$HOME"
+
+# 2. Apply only when every row is preserve or rewrite.
+dotfiles-migrate rebase-links "$HOME/migration/staging/tree" \
+  --old-home "/home/alex" --new-home "$HOME" --apply
+
+# 3. Confirm nothing is left pointing at the old home.
+dotfiles-migrate rebase-links "$HOME/migration/staging/tree" \
+  --old-home "/home/alex" --new-home "$HOME"
+```
+
+A skipped link is not a failure of the tool: it is a target the backup did not
+carry, or one that would leave the tree if rewritten. Decide on each one
+explicitly (restore the missing file, or delete the link) before copying the
+tree into the live home.
+
+### Rebase exit codes
+
+- `0` — every symlink is classified; rewrites were applied when `--apply` was
+  given.
+- `1` — usage error, or the tree does not exist.
+- `2` — refused: the tree is `$HOME` or a parent of it.
+- `3` — partial: at least one link was skipped or left undecided.

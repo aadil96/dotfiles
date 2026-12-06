@@ -296,3 +296,16 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
   The table separates the causes: `not active` is the service, `connection refused` with an active unit is the daemon or its startup, and `no agentmemory MCP entry` or `no recall response ... may predate` means the host registration or the session, not the service. `HTTP 401` on `/agentmemory/livez` is a healthy, protected service, not a failure.
 - **Note**: the unit is `Type=forking` with a 180-second start timeout, so re-check `status` before restarting it in a loop. Full steps are in [AgentMemory health after restore](operations/migration.md#agentmemory-health-after-restore).
+
+### Extraction rejected absolute symlinks
+
+- **Symptom**: staging stops on archive entries that are absolute symlinks, or the links land in the tree pointing at `/home/<old-user>/...` and break once the tree is copied to the new home.
+- **Cause**: the archive was made under a different account or home path. The links are absolute, so they still name the old home; they are not corrupt files.
+- **Fix**: rebase them in the staged tree, dry run first:
+
+  ```sh
+  dotfiles-migrate rebase-links "$HOME/migration/staging/tree" --old-home "/home/<old-user>"
+  dotfiles-migrate rebase-links "$HOME/migration/staging/tree" --old-home "/home/<old-user>" --apply
+  ```
+
+  Only links whose old-home target exists after the rewrite are changed; escaping, dangling, and cyclic targets are listed with a reason and left alone. Full rules are in [Symlink and path rebase](operations/migration.md#symlink-and-path-rebase).
