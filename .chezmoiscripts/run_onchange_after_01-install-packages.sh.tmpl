@@ -26,7 +26,9 @@
 #   Each tool is handled independently, so a re-run reuses the tools that
 #   already installed and only retries the remainder.
 #   Bounds use GNU `timeout` when it is installed; every other host (macOS ships
-#   none) gets a portable runner that polls, sends TERM, then KILL.
+#   none) gets a portable runner that polls, sends TERM to the attempt's whole
+#   process group, then KILLs the group after a short grace period. GNU runs use
+#   --kill-after so an ignored TERM still stops the attempt.
 #
 # Escape hatch: DOTFILES_TEST_SKIP_PACKAGES=1 skips this step entirely — used
 # by the sandbox test harness/CI for time-bounded lanes.
@@ -76,27 +78,47 @@ else
   TIMEOUT_CMD=""
 fi
 
-# Portable fallback bound for hosts without GNU `timeout` (macOS): run in the
-# background, poll until the deadline, send TERM, wait briefly, then KILL.
-# Returns 124 when the bound stopped the command, matching `timeout`.
+# Portable fallback bound for hosts without GNU `timeout` (macOS): run each
+# attempt in its own process group, poll until the deadline, send TERM to the
+# whole group, wait a short grace period, then KILL the group and reap. Killing
+# only the leader would leave download helpers running and let a retry overlap
+# the attempt it was meant to replace. Returns 124 when the bound stopped it.
+KILL_GRACE="${DOTFILES_MISE_KILL_GRACE:-5}"
+case "$KILL_GRACE" in
+  '' | *[!0-9]*) KILL_GRACE=5 ;;
+esac
+
+kill_group() { # kill_group <SIGNAL> <pgid>
+  local sig="$1" pgid="$2"
+  kill -"$sig" "-$pgid" 2>/dev/null || kill -"$sig" "$pgid" 2>/dev/null || true
+}
+
 run_bounded_portable() { # run_bounded_portable <seconds> <label> <command> [args...]
   local seconds="$1" label="$2"
   shift 2
-  local pid rc waited=0 grace=0
-  "$@" &
+  local pid rc waited=0 grace=0 pgid had_m=0
+  case "$-" in *m*) had_m=1 ;; esac
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" &
+  else
+    [ "$had_m" -eq 1 ] || set -m
+    "$@" &
+    [ "$had_m" -eq 1 ] || set +m
+  fi
   pid=$!
-  while kill -0 "$pid" 2>/dev/null; do
+  pgid="$pid"
+  while kill -0 "-$pgid" 2>/dev/null; do
     if [ "$waited" -ge "$seconds" ]; then
       log "BOUND: $label exceeded ${seconds}s; sending TERM"
-      kill -TERM "$pid" 2>/dev/null || true
+      kill_group TERM "$pgid"
       grace=0
-      while kill -0 "$pid" 2>/dev/null && [ "$grace" -lt 5 ]; do
+      while kill -0 "-$pgid" 2>/dev/null && [ "$grace" -lt "$KILL_GRACE" ]; do
         sleep 1
         grace=$((grace + 1))
       done
-      if kill -0 "$pid" 2>/dev/null; then
+      if kill -0 "-$pgid" 2>/dev/null; then
         log "BOUND: $label ignored TERM; sending KILL"
-        kill -KILL "$pid" 2>/dev/null || true
+        kill_group KILL "$pgid"
       fi
       wait "$pid" 2>/dev/null || true
       return 124
@@ -112,7 +134,7 @@ run_bounded() { # run_bounded <seconds> <label> <command> [args...]
   local seconds="$1" label="$2"
   shift 2
   if [ -n "$TIMEOUT_CMD" ]; then
-    "$TIMEOUT_CMD" "$seconds" "$@"
+    "$TIMEOUT_CMD" --kill-after=10s --signal=TERM "$seconds" "$@"
   else
     run_bounded_portable "$seconds" "$label" "$@"
   fi

@@ -97,6 +97,9 @@ fi
 if [ "${NVIM_STUB_MODE:-noop}" = "copy" ]; then
   cp -- "${NVIM_STUB_SOURCE:?NVIM_STUB_SOURCE unset}" "${NVIM_STUB_LIVE:?NVIM_STUB_LIVE unset}"
 fi
+if [ "${NVIM_STUB_MODE:-noop}" = "drift" ]; then
+  cp -- "${NVIM_STUB_DRIFT:?NVIM_STUB_DRIFT unset}" "${NVIM_STUB_LIVE:?NVIM_STUB_LIVE unset}"
+fi
 exit 0
 STUB
 
@@ -159,6 +162,7 @@ new_case() { # new_case <name>
   CASE_GIT_STATUS=""
   CASE_NVIM_MODE=noop
   CASE_NVIM_FAIL_PASS=""
+  CASE_NVIM_DRIFT=""
   CASE_XDG="${CASE_HOME}/.config"
   CASE_NVIM_APPNAME=""
   CASE_OUT=""
@@ -207,6 +211,7 @@ run_lock() {
       GIT_STUB_LOG="${CASE_LOG}/git.log" \
       NVIM_STUB_MODE="${CASE_NVIM_MODE}" \
       NVIM_STUB_FAIL_PASS="${CASE_NVIM_FAIL_PASS}" \
+      NVIM_STUB_DRIFT="${CASE_NVIM_DRIFT}" \
       NVIM_STUB_SOURCE="${SRC_LOCK}" \
       NVIM_STUB_LIVE="${LIVE}" \
       NVIM_STUB_LOG="${CASE_LOG}/nvim.log" \
@@ -454,6 +459,46 @@ case_restore_keeps_live_lock_on_failure() {
 }
 
 
+case_restore_final_drift_restores_snapshot() {
+  new_case restore_final_drift
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_D}"
+  local live_before drift="${CASE_DIR}/drift-lock.json"
+  live_before="$(cksum <"${LIVE}")"
+  write_lock "${drift}" "alpha.nvim:${SHA_C}"
+  CASE_NVIM_MODE=drift
+  CASE_NVIM_DRIFT="${drift}"
+
+  run_lock restore
+
+  [ "${CASE_RC}" -eq 3 ] || CASE_ERR+="; exit ${CASE_RC} (want 3)"
+  expect_contains "${CASE_OUT}" 'did not converge' 'convergence failure not reported'
+  [ "$(cksum <"${LIVE}")" = "${live_before}" ] ||
+    CASE_ERR+='; a drifted post-restore lockfile was not restored to the snapshot'
+}
+
+case_status_rejects_malformed_json() {
+  new_case malformed_json
+  printf 'this is not a lockfile\n' >"${SRC_LOCK}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+
+  run_lock status
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'not a JSON object' 'malformed object not rejected'
+}
+
+case_status_rejects_zero_commits() {
+  new_case zero_commits
+  printf '{\n}\n' >"${SRC_LOCK}"
+  write_lock "${LIVE}" "alpha.nvim:${SHA_A}"
+
+  run_lock status
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'no plugin entries with a commit' 'empty lockfile not rejected'
+}
+
 case_restore_handles_missing_plugin() {
   new_case restore_missing_plugin
   write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}" "gamma.nvim:${SHA_C}"
@@ -518,6 +563,9 @@ run_case case_sync_copies_without_committing 'sync copies live to source and nev
 run_case case_sync_refuses_dirty_source 'sync refuses over uncommitted source changes'
 run_case case_sync_refuses_outside_work_tree 'sync outside a git work tree is refused'
 run_case case_restore_converges 'restore converges the live lockfile to the managed one'
+run_case case_restore_final_drift_restores_snapshot 'a post-restore drift exits 3 and restores the pre-run snapshot'
+run_case case_status_rejects_malformed_json 'a malformed lockfile is rejected, not treated as empty'
+run_case case_status_rejects_zero_commits 'a lockfile with zero commit fields is rejected'
 run_case case_restore_uses_managed_config 'restore pins the managed config despite a hostile environment'
 run_case case_restore_keeps_live_lock_on_failure 'a failed restore keeps the pre-run live lockfile'
 run_case case_restore_handles_missing_plugin 'restore converges when the live file lacks plugins'

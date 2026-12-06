@@ -152,6 +152,9 @@ STUB
 cat >"$STUB_BIN/timeout" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"${TIMEOUT_STUB_LOG:?TIMEOUT_STUB_LOG unset}"
+while [ "${1:-}" = "--kill-after=10s" ] || [ "${1:-}" = "--signal=TERM" ]; do
+  shift
+done
 shift
 exec "$@"
 STUB
@@ -175,6 +178,18 @@ case "${1:-}" in
         ok) exit 0 ;;
         fail) exit 1 ;;
         hang) exec sleep 30 ;;
+        spawn-hang)
+          mark="${MISE_STUB_MARKER:?MISE_STUB_MARKER unset}"
+          printf '%s\n' "$$" >"$mark.pid"
+          ( bash -c 'exec -a "$0" sleep 30' "$mark" ) &
+          wait
+          ;;
+        ignore-term)
+          mark="${MISE_STUB_MARKER:?MISE_STUB_MARKER unset}"
+          trap '' TERM
+          ( bash -c 'trap "" TERM; exec -a "$0" sleep 30' "$mark" ) &
+          while :; do sleep 1; done
+          ;;
         fail-then-ok)
           counter="${MISE_STUB_WHOLE_COUNTER:?MISE_STUB_WHOLE_COUNTER unset}"
           n="$(cat "$counter" 2>/dev/null || echo 0)"
@@ -558,6 +573,8 @@ new_pkg_case() { # new_pkg_case <name>; sets CASE_DIR CASE_HOME CASE_BIN CASE_LO
   CASE_TOOL_TIMEOUT=900
   CASE_PATH="$CASE_BIN:$STUB_BIN:/usr/bin:/bin"
   CASE_SKIP=""
+  CASE_KILL_GRACE=""
+  CASE_MARKER=""
   CASE_HOOK_RC=0
   CASE_OUT=""
 }
@@ -590,6 +607,8 @@ run_pkg_hook() {
       DOTFILES_TEST_SKIP_PACKAGES="$CASE_SKIP" \
       DOTFILES_MISE_INSTALL_TIMEOUT="$CASE_INSTALL_TIMEOUT" \
       DOTFILES_MISE_TOOL_TIMEOUT="$CASE_TOOL_TIMEOUT" \
+      DOTFILES_MISE_KILL_GRACE="$CASE_KILL_GRACE" \
+      MISE_STUB_MARKER="$CASE_MARKER" \
       MISE_STUB_LOG="$CASE_LOG/mise.log" \
       MISE_STUB_MISSING="$CASE_LOG/missing.txt" \
       MISE_STUB_WHOLE="$CASE_WHOLE" \
@@ -633,7 +652,7 @@ case_pkg_clean_first_pass() {
       CASE_ERR+="; clean install produced recovery output"
       ;;
   esac
-  expect_log "$CASE_LOG/timeout.log" '^1800 .* install$' 'whole install was not timeout-bounded'
+  expect_log "$CASE_LOG/timeout.log" '^--kill-after=10s --signal=TERM 1800 .* install$' 'whole install was not timeout-bounded'
   [ "$(count_matching "$CASE_LOG/mise.log" '^ls --missing$')" -eq 0 ] ||
     CASE_ERR+="; clean install queried missing tools"
   [ "$(count_calls "$CASE_LOG/npm.log")" -eq 0 ] || CASE_ERR+="; npm was invoked during a clean install"
@@ -653,7 +672,7 @@ case_pkg_non_npm_stall() {
   expect_contains "$CASE_OUT" 'STALL/FAILED: bat (attempt 1)' 'first attempt not reported'
   expect_contains "$CASE_OUT" 'STALL/FAILED: bat (attempt 2)' 'retry attempt not reported'
   expect_contains "$CASE_OUT" 'install bat' 'manual install command missing'
-  [ "$(count_matching "$CASE_LOG/timeout.log" '^900 .* install bat$')" -eq 2 ] ||
+  [ "$(count_matching "$CASE_LOG/timeout.log" '^--kill-after=10s --signal=TERM 900 .* install bat$')" -eq 2 ] ||
     CASE_ERR+="; per-tool attempts were not both timeout-bounded"
   [ "$(count_calls "$CASE_LOG/npm.log")" -eq 0 ] || CASE_ERR+="; npm fallback was used for a non-npm tool"
 }
@@ -678,7 +697,7 @@ case_pkg_npm_fallback() {
   expect_contains "$CASE_OUT" 'FINAL: re-running mise install' 'final authority was not run'
   expect_contains "$CASE_OUT" 'final run succeeded' 'final run success not reported'
   expect_log "$CASE_LOG/npm.log" '^install -g openclaw@1\.2\.3$' 'npm fallback used the wrong package/version'
-  expect_log "$CASE_LOG/timeout.log" '^900 npm install -g openclaw@1\.2\.3$' 'npm fallback was not timeout-bounded'
+  expect_log "$CASE_LOG/timeout.log" '^--kill-after=10s --signal=TERM 900 npm install -g openclaw@1\.2\.3$' 'npm fallback was not timeout-bounded'
   [ -x "$CASE_NPM_PREFIX/bin/openclaw" ] || CASE_ERR+="; fallback executable was not created"
 }
 
@@ -731,9 +750,9 @@ case_pkg_leftover_missing() {
   expect_contains "$CASE_OUT" 'MISSING: fd' 'fd not named'
   expect_contains "$CASE_OUT" 'install bat' 'bat manual command missing'
   expect_contains "$CASE_OUT" 'install fd' 'fd manual command missing'
-  [ "$(count_matching "$CASE_LOG/timeout.log" '^900 .* install bat$')" -eq 2 ] ||
+  [ "$(count_matching "$CASE_LOG/timeout.log" '^--kill-after=10s --signal=TERM 900 .* install bat$')" -eq 2 ] ||
     CASE_ERR+="; bat was not retried twice"
-  [ "$(count_matching "$CASE_LOG/timeout.log" '^900 .* install fd$')" -eq 2 ] ||
+  [ "$(count_matching "$CASE_LOG/timeout.log" '^--kill-after=10s --signal=TERM 900 .* install fd$')" -eq 2 ] ||
     CASE_ERR+="; fd was not retried twice"
 }
 
@@ -866,7 +885,82 @@ case_pkg_portable_bound() {
   [ ! -s "$CASE_LOG/timeout.log" ] || CASE_ERR+="; GNU timeout was used although it is absent"
 }
 
-# --- case: a target reached through a symlink is refused -------------------
+# --- case: GNU timeout gets kill-after so an ignored TERM still stops -------
+case_pkg_gnu_timeout_kill_after() {
+  new_pkg_case pkg_gnu_kill_after
+  write_pkg_config 'bat = "0.26.1"'
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_log "$CASE_LOG/timeout.log" '^--kill-after=10s --signal=TERM 1800 .* install$' \
+    'GNU timeout was not given kill-after/signal'
+}
+
+# --- case: portable bound kills the whole attempt's process group ----------
+case_pkg_portable_kills_group() {
+  new_pkg_case pkg_portable_group
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing
+  CASE_WHOLE=spawn-hang
+  CASE_INSTALL_TIMEOUT=1
+  CASE_MARKER="$CASE_LOG/attempt-marker"
+  CASE_PATH="$CASE_BIN:$(minimal_bin_path)"
+  local started=$SECONDS
+  run_pkg_hook
+  local elapsed=$((SECONDS - started))
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'sending TERM' 'bound did not fire'
+  [ "$elapsed" -lt 25 ] || CASE_ERR+="; the hung attempt was not terminated (${elapsed}s)"
+  if pgrep -f -- "$CASE_MARKER" >/dev/null 2>&1; then
+    CASE_ERR+="; a process from the bounded attempt is still running"
+    pkill -KILL -f -- "$CASE_MARKER" 2>/dev/null || true
+  fi
+}
+
+# --- case: an attempt that ignores TERM is KILLed after the grace period ---
+case_pkg_portable_kill_after_ignored_term() {
+  new_pkg_case pkg_portable_ignore_term
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing
+  CASE_WHOLE=ignore-term
+  CASE_INSTALL_TIMEOUT=1
+  CASE_KILL_GRACE=1
+  CASE_MARKER="$CASE_LOG/attempt-marker"
+  CASE_PATH="$CASE_BIN:$(minimal_bin_path)"
+  local started=$SECONDS
+  run_pkg_hook
+  local elapsed=$((SECONDS - started))
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'ignored TERM; sending KILL' 'ignored TERM was not escalated'
+  [ "$elapsed" -lt 25 ] || CASE_ERR+="; the TERM-ignoring attempt was not killed (${elapsed}s)"
+  if pgrep -f -- "$CASE_MARKER" >/dev/null 2>&1; then
+    CASE_ERR+="; a process from the TERM-ignoring attempt is still running"
+    pkill -KILL -f -- "$CASE_MARKER" 2>/dev/null || true
+  fi
+}
+
+# --- case: a symlinked parent is named as the cause, not the checkout ------
+case_symlink_parent_missing_target() {
+  new_case symlink_parent
+  write_external 'linked/opencode' 'https://example.invalid/opencode.git'
+  local real link target
+  real="$CASE_DIR/real"
+  link="$CASE_HOME/linked"
+  target="$link/opencode"
+  mkdir -p "$real"
+  ln -s "$real" "$link"
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'PARENT is the problem' 'symlinked parent not named'
+  expect_contains "$CASE_OUT" 'moving the checkout aside cannot fix it' 'recovery limitation not stated'
+  expect_contains "$CASE_OUT" "$link" 'symlink component not named'
+  [ -z "$(ls -A "$real")" ] || CASE_ERR+="; the hook wrote through the symlink"
+  [ "$(git_calls)" -eq 0 ] || CASE_ERR+="; git was invoked $(git_calls) time(s)"
+}
 case_symlink_ancestor() {
   new_case symlink_ancestor
   write_external 'linked/opencode' 'https://example.invalid/opencode.git'
@@ -1002,6 +1096,27 @@ case_cleanup_refresh_not_due() {
   [ "$(git_calls)" -eq 0 ] || CASE_ERR+="; git was invoked $(git_calls) time(s)"
 }
 
+# --- case: cleanup refuses to rmdir through a symlinked ancestor -----------
+case_cleanup_symlink_ancestor() {
+  new_case cleanup_symlink
+  write_external 'linked/opencode' 'https://example.invalid/opencode-config.git'
+  local real link target
+  real="$CASE_DIR/real"
+  link="$CASE_HOME/linked"
+  target="$link/opencode"
+  mkdir -p "$real/opencode"
+  ln -s "$real" "$link"
+
+  run_cleanup_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'is a symlink' 'symlinked ancestor not reported'
+  case "$CASE_OUT" in
+    *'CLEANUP: removed'*) CASE_ERR+="; cleanup removed a directory through a symlink" ;;
+  esac
+  [ -d "$real/opencode" ] || CASE_ERR+="; cleanup deleted the real directory through the symlink"
+}
+
 # --- runner -----------------------------------------------------------------
 run_case() { # run_case <function> <label>
   CASE_ERR=""
@@ -1037,11 +1152,16 @@ run_case case_pkg_npm_decoy_binary 'a decoy binary earlier on PATH does not sati
 run_case case_pkg_npm_prefix_binary 'the binary under the npm prefix satisfies the fallback'
 run_case case_pkg_npm_final_failure 'an npm-satisfied tool still fails when the final install fails'
 run_case case_pkg_portable_bound 'without GNU timeout the portable bound stops a sleeping install'
+run_case case_pkg_gnu_timeout_kill_after 'GNU timeout is given kill-after and an explicit TERM signal'
+run_case case_pkg_portable_kills_group 'the portable bound kills a sleeping child with the attempt group'
+run_case case_pkg_portable_kill_after_ignored_term 'an attempt that ignores TERM is KILLed after the grace period'
 run_case case_symlink_ancestor 'a target reached through a symlink is refused'
+run_case case_symlink_parent_missing_target 'a missing target under a symlinked parent names the parent as the cause'
 run_case case_cleanup_empty_dir 'post-apply cleanup removes an empty external directory'
 run_case case_cleanup_preserves 'post-apply cleanup preserves content and checkouts'
 run_case case_cleanup_idempotent 'post-apply cleanup is idempotent'
 run_case case_cleanup_refresh_not_due 'pre-hook directory is removed when the refresh is not due'
+run_case case_cleanup_symlink_ancestor 'post-apply cleanup refuses to remove through a symlinked ancestor'
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

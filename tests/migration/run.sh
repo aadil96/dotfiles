@@ -1798,7 +1798,7 @@ case_stage_refuses_foreign_tree() {
   rc=$?
 
   expect_eq "${rc}" 2 "exit status"
-  expect_contains "${out}" "not empty" "explains the refusal"
+  expect_contains "${out}" "not a tree this tool owns" "explains the refusal"
   expect_eq "$(cat "${dest}/tree/important.txt" 2>/dev/null)" "keep me" "unrelated file intact"
   if [[ -e "${dest}/.dotfiles-migrate" ]]; then
     CASE_ERR+="; a refused run created staging state"
@@ -1807,7 +1807,7 @@ case_stage_refuses_foreign_tree() {
 }
 
 case_stage_force_preserves_foreign_tree() {
-  local name="stage --force preserves a foreign tree under tree-replaced-* and validates the new tree"
+  local name="stage --force preserves a foreign tree under tree.replaced-* and validates the new tree"
   local dest="${WORK}/stage-foreign-force" out rc moved
   mkdir -p "${dest}/tree"
   printf 'keep me\n' > "${dest}/tree/important.txt"
@@ -1818,13 +1818,164 @@ case_stage_force_preserves_foreign_tree() {
   expect_eq "${rc}" 0 "exit status"
   expect_eq "$(stage_status "${dest}")" validated "status"
   expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "new tree file set"
-  moved="$(find "${dest}/.dotfiles-migrate" -maxdepth 1 -type d -name 'tree-replaced-*' 2>/dev/null | head -n 1)"
+  # The backup is a sibling of tree, outside .dotfiles-migrate, so a state
+  # reset cannot delete it.
+  moved="$(find "${dest}" -maxdepth 1 -type d -name 'tree.replaced-*' 2>/dev/null | head -n 1)"
   if [[ -z "${moved}" ]]; then
     CASE_ERR+="; the replaced tree was not preserved"
   else
     expect_eq "$(cat "${moved}/important.txt" 2>/dev/null)" "keep me" "preserved file content"
     expect_contains "${out}" "${moved}" "prints the preserved path"
   fi
+  finish_case "${name}"
+}
+
+case_stage_force_interrupted_resume_uses_archive() {
+  local name="forced stage interrupted before extraction resumes from the archive, never the foreign tree"
+  local dest="${WORK}/stage-force-resume" out rc files
+  mkdir -p "${dest}/tree"
+  printf 'foreign\n' > "${dest}/tree/foreign.txt"
+
+  out="$(DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION=1 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "interrupted exit status"
+  expect_eq "$(stage_status "${dest}")" failed "interrupted status"
+  if [[ -e "${dest}/tree" ]]; then
+    CASE_ERR+="; the foreign tree was left at the staging path"
+  fi
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "resume exit status"
+  expect_eq "$(stage_status "${dest}")" validated "resume status"
+  files="$(stage_files "${dest}")"
+  expect_eq "${files}" $'a/b/f2\na/f1\nf3' "resume produced the archive tree"
+  expect_eq "$(cat "${dest}/tree/a/f1" 2>/dev/null)" "one" "resume used archive content"
+  if [[ -e "${dest}/tree/foreign.txt" ]]; then
+    CASE_ERR+="; resume validated the foreign tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_interrupted_after_replace_starts_fresh() {
+  local name="interruption between moving the tree aside and writing state starts fresh next run"
+  local dest="${WORK}/stage-after-replace" out rc before moved
+  mkdir -p "${dest}/tree"
+  printf 'foreign\n' > "${dest}/tree/foreign.txt"
+
+  out="$(DOTFILES_MIGRATE_TEST_STOP_AFTER_REPLACE=1 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "interrupted exit status"
+  if [[ -e "${dest}/tree" ]]; then
+    CASE_ERR+="; the tree was still at the staging path after the rename"
+  fi
+  if [[ -e "${dest}/.dotfiles-migrate" ]]; then
+    CASE_ERR+="; state was written before the replacement finished"
+  fi
+  moved="$(find "${dest}" -maxdepth 1 -type d -name 'tree.replaced-*' 2>/dev/null | head -n 1)"
+  if [[ -z "${moved}" ]]; then
+    CASE_ERR+="; the replaced tree was not preserved"
+  else
+    expect_eq "$(cat "${moved}/foreign.txt" 2>/dev/null)" "foreign" "backup content"
+  fi
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "next run exit status"
+  expect_eq "$(stage_status "${dest}")" validated "next run status"
+  expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "next run file set"
+  finish_case "${name}"
+}
+
+case_stage_tree_regular_file_refused() {
+  local name="stage refuses a regular file at tree/ and preserves it"
+  local dest="${WORK}/stage-tree-file" out rc
+  mkdir -p "${dest}"
+  printf 'keep me\n' > "${dest}/tree"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "not a tree this tool owns" "explains the refusal"
+  expect_eq "$(cat "${dest}/tree" 2>/dev/null)" "keep me" "regular file preserved"
+  if [[ -e "${dest}/.dotfiles-migrate" ]]; then
+    CASE_ERR+="; a refused run created staging state"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_tree_dangling_symlink_refused() {
+  local name="stage refuses a dangling symlink at tree/ and preserves it"
+  local dest="${WORK}/stage-tree-link" out rc
+  mkdir -p "${dest}"
+  ln -s "${dest}/missing-target" "${dest}/tree"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "not a tree this tool owns" "explains the refusal"
+  if [[ ! -L "${dest}/tree" ]]; then
+    CASE_ERR+="; the dangling symlink was removed"
+  else
+    expect_eq "$(readlink "${dest}/tree")" "${dest}/missing-target" "symlink target unchanged"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_force_regular_file_preserved() {
+  local name="stage --force moves a regular file at tree/ aside and preserves its content"
+  local dest="${WORK}/stage-tree-file-force" out rc moved
+  mkdir -p "${dest}"
+  printf 'keep me\n' > "${dest}/tree"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(stage_status "${dest}")" validated "status"
+  if [[ ! -d "${dest}/tree" ]]; then
+    CASE_ERR+="; the new tree is not a directory"
+  fi
+  moved="$(find "${dest}" -maxdepth 1 -type f -name 'tree.replaced-*' 2>/dev/null | head -n 1)"
+  if [[ -z "${moved}" ]]; then
+    CASE_ERR+="; the replaced file was not preserved"
+  else
+    expect_eq "$(cat "${moved}" 2>/dev/null)" "keep me" "preserved file content"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_double_force_keeps_two_backups() {
+  local name="two consecutive --force runs keep both replaced trees"
+  local dest="${WORK}/stage-double-force" out rc count
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)" || true
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "first force exit status"
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "second force exit status"
+  count="$(find "${dest}" -maxdepth 1 -type d -name 'tree.replaced-*' 2>/dev/null | wc -l | tr -d ' ')"
+  expect_eq "${count}" 2 "two preserved trees"
+  finish_case "${name}"
+}
+
+case_stage_marker_required_for_resume() {
+  local name="a tree without the ownership marker is foreign even with status started"
+  local dest="${WORK}/stage-marker" out rc before
+  "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 \
+    || fail "${name} (could not stage)"
+  before="$(merge_snapshot "${dest}/tree")"
+  rm -f "${dest}/.dotfiles-migrate/tree-owned"
+  printf 'started\n' > "${dest}/.dotfiles-migrate/status"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "not a tree this tool owns" "marker requirement reported"
+  expect_eq "$(merge_snapshot "${dest}/tree")" "${before}" "tree unchanged"
   finish_case "${name}"
 }
 
@@ -1861,7 +2012,7 @@ case_stage_corrupt_keeps_occupied_tree() {
     CASE_ERR+="; a corrupt archive exited 0"
   fi
   expect_eq "$(merge_snapshot "${dest}/tree")" "${before}" "tree untouched"
-  moved="$(find "${dest}" -maxdepth 2 -name 'tree-replaced-*' 2>/dev/null | head -n 1)"
+  moved="$(find "${dest}" -maxdepth 2 -name 'tree*replaced-*' 2>/dev/null | head -n 1)"
   if [[ -n "${moved}" ]]; then
     CASE_ERR+="; a corrupt archive moved the tree aside (${moved})"
   fi
@@ -2444,6 +2595,32 @@ case_merge_conflicts_dir_empty_ok() {
   finish_case "${name}"
 }
 
+case_merge_conflicts_dir_unsecurable() {
+  local name="merge-report aborts before copying when an empty conflicts directory cannot be made 0700"
+  local base="${WORK}/merge-unsecurable" out rc
+  new_merge_fixture "${base}"
+  printf 'staged\n' > "${base}/staged/.config/differ"
+  printf 'live\n' > "${base}/live/.config/differ"
+  mkdir -p "${base}/conflicts" "${base}/bin"
+  chmod 755 "${base}/conflicts"
+  cat >"${base}/bin/chmod" <<'STUB'
+#!/bin/bash
+exit 1
+STUB
+  chmod +x "${base}/bin/chmod"
+
+  out="$(PATH="${base}/bin:${PATH}" "${SCRIPT}" merge-report "${base}/staged" "${base}/live" \
+    --conflicts-dir "${base}/conflicts" 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "cannot set its mode to 0700" "names the unsecurable directory"
+  if [[ -n "$(find "${base}/conflicts" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
+    CASE_ERR+="; a conflict copy was written before the abort"
+  fi
+  finish_case "${name}"
+}
+
 case_merge_conflicts_dir_private() {
   local name="merge-report creates a fresh conflicts directory 0700 and writes 0600 copies"
   local base="${WORK}/merge-private" out rc
@@ -2596,6 +2773,13 @@ case_stage_symlink_ancestor_refused
 case_stage_post_extract_no_escape
 case_stage_refuses_foreign_tree
 case_stage_force_preserves_foreign_tree
+case_stage_force_interrupted_resume_uses_archive
+case_stage_interrupted_after_replace_starts_fresh
+case_stage_tree_regular_file_refused
+case_stage_tree_dangling_symlink_refused
+case_stage_force_regular_file_preserved
+case_stage_double_force_keeps_two_backups
+case_stage_marker_required_for_resume
 case_stage_digest_mismatch_untouched
 case_stage_corrupt_keeps_occupied_tree
 case_stage_private_modes
@@ -2627,6 +2811,7 @@ case_merge_new_home_rebase
 case_merge_conflicts_dir_symlink_parent
 case_merge_conflicts_dir_nonempty
 case_merge_conflicts_dir_empty_ok
+case_merge_conflicts_dir_unsecurable
 case_merge_conflicts_dir_private
 case_merge_conflicts_dir_relative
 

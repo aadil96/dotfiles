@@ -310,8 +310,9 @@ extraction **and** validation both succeed:
 7z t -p "$ARCHIVE"
 
 # Shape D: re-test the unwrapped ZIP, then remove only the unwrapped copy.
-unzip -tqq "$WORK/archive.zip"
-rm -f "$WORK/archive.zip"
+# Chain removal to the successful test so a failed test leaves the file for
+# inspection.
+unzip -tqq "$WORK/archive.zip" && rm -f "$WORK/archive.zip"
 
 # Shapes C and D: zstd stream checksum.
 zstd -t "$ARCHIVE"
@@ -383,13 +384,14 @@ The command refuses (exit 2) when `<dest>` is `$HOME` itself or a parent of
 `$HOME`, so a mistyped destination cannot scatter a restore over the live home
 directory. Choose a subdirectory such as `$HOME/migration/staging`.
 
-A non-empty `<dest>/tree` is replaced only when `.dotfiles-migrate` records the
-same archive digest and a status this tool wrote. A tree without that state is
+Any existing `<dest>/tree` entry — a directory, a regular file, a symlink, or a
+dangling symlink — is foreign unless `.dotfiles-migrate/tree-owned` records the
+same archive digest and a status this tool wrote. A tree without that marker is
 refused (exit 2) and left exactly as it was, and the refusal creates no state.
-`--force` preserves such a tree by renaming it to
-`<dest>/.dotfiles-migrate/tree-replaced-<UTC-time>`, prints the new path, and
-only then extracts. A corrupt or unsafe archive fails before any existing tree
-is moved or deleted.
+`--force` preserves such an entry by renaming it to
+`<dest>/tree.replaced-<UTC-time>` (a sibling of `tree`, outside `.dotfiles-migrate`),
+prints the new path, and only then writes state and extracts. A corrupt or unsafe
+archive fails before any existing tree is moved or deleted.
 
 Everything a stage writes is private: the script sets `umask 077`, creates the
 state and tree directories `0700`, and keeps staged files at `0600`. These are
@@ -403,6 +405,7 @@ are decided when the tree is merged, not copied from the stage.
 | `<dest>/tree/`                            | The extracted files. Nothing outside this tree is written. |
 | `<dest>/.dotfiles-migrate/status`         | `started`, `extracted`, `validated`, or `failed`.          |
 | `<dest>/.dotfiles-migrate/archive.sha256` | Digest of the archive this tree came from.                 |
+| `<dest>/.dotfiles-migrate/tree-owned`     | Ownership marker; only this archive may resume the tree.   |
 | `<dest>/.dotfiles-migrate/manifest.txt`   | Normalized archive listing, sorted.                        |
 | `<dest>/.dotfiles-migrate/progress.tsv`   | Per-entry progress for the current extraction attempt.     |
 | `<dest>/.dotfiles-migrate/error.txt`      | Failure detail, written whenever the status is `failed`.   |
@@ -462,10 +465,14 @@ Resume rules:
   before an interruption are recovered from the work area; a partially written
   batch is discarded and re-extracted rather than promoted into the tree.
 - **Different archive digest** — refused with exit 2. `--force` replaces the
-  tree: an owned tree is cleared, and a tree without matching state is renamed
-  to `.dotfiles-migrate/tree-replaced-<UTC-time>` and preserved, never deleted.
+  tree: the existing tree (owned or foreign) is renamed to
+  `<dest>/tree.replaced-<UTC-time>` and preserved, never deleted.
 - **Status `validated`** — refused with exit 2 unless `--force` is given.
-- **No state directory** — treated as a fresh stage.
+- **No ownership marker** — the tree is always foreign, whatever the status says;
+  fix or move it, or pass `--force`.
+- **No state directory** — treated as a fresh stage. A matching digest with no
+  marker and no tree also starts fresh, including after an interruption between
+  moving the old tree aside and writing state.
 
 Progress is written per entry (or per ZIP chunk) to stderr, with a final
 summary. `progress.tsv` and `error.txt` keep the detail after the terminal has

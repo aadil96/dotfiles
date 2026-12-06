@@ -237,15 +237,16 @@ Commands:
       --resume  continue an interrupted stage whose recorded digest matches
                 this archive (status started, extracted, or failed).
       --force   replace an existing stage, including a validated one or one
-                from a different archive. An owned tree is cleared; a tree this
-                tool did not create is never deleted, only renamed to
-                <dest>/.dotfiles-migrate/tree-replaced-<UTC time> first.
-      A non-empty <dest>/tree is only replaced when .dotfiles-migrate records the
-      same archive digest and a status this tool wrote. Anything else is refused
-      (exit 2) and left untouched, so an unrelated directory is never lost; the
-      refusal creates no state. A corrupt or unsafe archive fails before any
-      existing tree is moved or deleted. Everything written is private: state
-      and tree directories 0700, staged files 0600.
+                from a different archive. The existing tree (owned or foreign)
+                is never deleted: it is renamed to
+                <dest>/tree.replaced-<UTC time> before state is written.
+      Any existing <dest>/tree entry (directory, file, symlink, or dangling
+      symlink) is only replaced when .dotfiles-migrate/tree-owned records the
+      same archive digest. Anything else is refused (exit 2) and left untouched,
+      so unrelated content is never lost; the refusal creates no state. A corrupt
+      or unsafe archive fails before any existing tree is moved or deleted.
+      Everything written is private: state and tree directories 0700, staged
+      files 0600.
       Refuses (exit 2) when <dest> is $HOME or a parent of $HOME, when the
       archive is encrypted, when it contains unsafe entries, or when free
       space is insufficient. Never writes outside <dest>.
@@ -1422,6 +1423,8 @@ cmd_verify() {
 #       escape check can be exercised on its own.
 
 STAGE_STATE=""
+STAGE_FAIL_STATE=""
+STAGE_DIGEST=""
 STAGE_TREE=""
 STAGE_WORK=""
 STAGE_ARCHIVE=""
@@ -1445,19 +1448,55 @@ stage_write_status() {
   printf '%s\n' "$1" > "${STAGE_STATE}/status"
 }
 
+# The ownership marker is written at the moment this tool creates the tree. A
+# tree is resumable, validatable, or safe to tighten only when the marker and
+# the recorded archive digest agree. Without the marker the tree is foreign,
+# whatever the status file says: a stale digest+status must never validate
+# files this tool did not write.
+stage_tree_owned() {
+  local marker digest
+  [[ -f "${STAGE_STATE}/tree-owned" ]] || return 1
+  [[ -f "${STAGE_STATE}/archive.sha256" ]] || return 1
+  marker="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-owned" 2>/dev/null)" || return 1
+  digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256" 2>/dev/null)" || return 1
+  [[ -n "${marker}" && "${marker}" == "${digest}" ]]
+}
+
+# Write a failed status and error.txt into one state directory. The marker is
+# deliberately left alone: a resume failure keeps ownership so --resume can
+# continue. The caller that publishes to a different (canonical) state clears
+# the marker there.
+stage_write_failure() {
+  local dir="$1" message="$2" line
+  shift 2
+  [[ -n "${dir}" ]] || return 0
+  if [[ ! -d "${dir}" ]]; then
+    mkdir -p -- "${dir}" 2>/dev/null || return 0
+    chmod 700 -- "${dir}" 2>/dev/null || true
+  fi
+  {
+    printf '%s\n' "${message}"
+    for line in "$@"; do
+      printf '%s\n' "${line}"
+    done
+  } > "${dir}/error.txt" 2>/dev/null || true
+  printf 'failed\n' > "${dir}/status" 2>/dev/null || true
+  if [[ -n "${STAGE_DIGEST}" ]]; then
+    printf '%s\n' "${STAGE_DIGEST}" > "${dir}/archive.sha256" 2>/dev/null || true
+  fi
+}
+
 # Record a failure: message on stderr, full detail in error.txt, status=failed.
-# Extra arguments become detail lines in error.txt and on stderr.
+# Extra arguments become detail lines in error.txt and on stderr. When the run
+# validates in a temporary state directory, the canonical state also receives
+# the failure (without an ownership marker) so the next invocation sees it.
 stage_fail() {
   local message="$1" line
   shift
-  if [[ -n "${STAGE_STATE}" && -d "${STAGE_STATE}" ]]; then
-    {
-      printf '%s\n' "${message}"
-      for line in "$@"; do
-        printf '%s\n' "${line}"
-      done
-    } > "${STAGE_STATE}/error.txt"
-    stage_write_status failed
+  stage_write_failure "${STAGE_STATE}" "${message}" "$@"
+  if [[ -n "${STAGE_FAIL_STATE}" && "${STAGE_FAIL_STATE}" != "${STAGE_STATE}" ]]; then
+    stage_write_failure "${STAGE_FAIL_STATE}" "${message}" "$@"
+    rm -f -- "${STAGE_FAIL_STATE}/tree-owned" 2>/dev/null || true
   fi
   printf '%s: error: %s\n' "${PROG}" "${message}" >&2
   for line in "$@"; do
@@ -2076,18 +2115,47 @@ stage_verify() {
   fi
 
   rm -f "${STAGE_STATE}/error.txt"
+  if ! stage_tree_owned; then
+    stage_fail "refusing to validate ${STAGE_TREE}: it has no ownership marker for this archive"
+    exit 1
+  fi
   stage_write_status validated
   log "stage: validated ${total} entries in ${STAGE_TREE}"
   log "stage: status=validated (state: ${STAGE_STATE})"
 }
 
+# Move the existing tree aside before replacing it. The backup is a sibling of
+# tree (outside .dotfiles-migrate) so a later state reset can never delete it.
+# The rename is finished before any canonical state is written.
+stage_backup_tree() {
+  local stamp collision=1 moved
+  stamp="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null)" || stamp=""
+  [[ -n "${stamp}" ]] || stamp="$(date -u +%Y%m%dT%H%M%S)"
+  moved="${STAGE_DEST}/tree.replaced-${stamp}"
+  while [[ -e "${moved}" || -L "${moved}" ]]; do
+    moved="${STAGE_DEST}/tree.replaced-${stamp}-${collision}"
+    collision=$((collision + 1))
+  done
+  if ! mv -- "${STAGE_TREE}" "${moved}"; then
+    stage_fail "could not move the existing tree aside; nothing was replaced" \
+      "tree: ${STAGE_TREE}" "target: ${moved}"
+    exit 1
+  fi
+  chmod 700 -- "${moved}" 2>/dev/null || true
+  log "stage: preserved the existing tree at ${moved}"
+}
+
 # A destination written by an older run (or a looser umask) may carry modes that
 # expose the staged data. Tighten only the two directories this tool owns; the
-# user's archive and any foreign tree are never touched.
+# user's archive and any foreign tree are never touched. The tree is tightened
+# only when the ownership marker proves this tool created it.
 stage_tighten_existing() {
   local dir mode
   for dir in "${STAGE_STATE}" "${STAGE_TREE}"; do
     [[ -d "${dir}" && ! -L "${dir}" ]] || continue
+    if [[ "${dir}" == "${STAGE_TREE}" ]] && ! stage_tree_owned; then
+      continue
+    fi
     mode="$(file_mode "${dir}")"
     [[ -n "${mode}" && "${mode}" != 700 ]] || continue
     warn "${dir} was mode ${mode}; tightening it to 0700"
@@ -2106,7 +2174,7 @@ stage_tighten_tree() {
 cmd_stage() {
   local archive="" dest="" resume=0 force=0
   local status existing_digest digest reset=0 home_real dest_prefix dest_real
-  local owned=0 tree_occupied=0 replace_tree=0 stamp moved collision
+  local owned=0 tree_present=0 marker_digest="" canonical_state="" validate_state=""
 
   while [[ "$#" -gt 0 ]]; do
     case "$1" in
@@ -2170,18 +2238,22 @@ cmd_stage() {
   STAGE_ARCHIVE="${archive}"
   STAGE_DEST="${dest}"
   STAGE_PAYLOAD="${archive}"
+  STAGE_FAIL_STATE=""
   STAGE_KIND="$(stage_archive_kind "${archive}")"
   if [[ "${STAGE_KIND}" == unknown ]]; then
     die 1 "unsupported archive type: ${archive} (expected .tar, .tar.gz, .tar.zst, .zip, or .zip.zst)"
   fi
 
   digest="$(stage_sha256 "${archive}")"
+  STAGE_DIGEST="${digest}"
+  canonical_state="${STAGE_STATE}"
 
-  # Ownership is decided before anything under <dest> is written. A tree this
-  # tool did not create is never modified, and a refused run leaves no trace.
-  tree_occupied=0
-  if dir_has_entries "${STAGE_TREE}"; then
-    tree_occupied=1
+  # Occupancy is decided before anything under <dest> is written. Any existing
+  # entry counts, including a regular file, a symlink and a dangling symlink,
+  # so it cannot be deleted and replaced by the directory-only check.
+  tree_present=0
+  if [[ -e "${STAGE_TREE}" || -L "${STAGE_TREE}" ]]; then
+    tree_present=1
   fi
 
   status="$(stage_status)"
@@ -2189,35 +2261,23 @@ cmd_stage() {
   if [[ -d "${STAGE_STATE}" && -f "${STAGE_STATE}/archive.sha256" ]]; then
     existing_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256")"
   fi
-  if [[ -n "${existing_digest}" && "${existing_digest}" == "${digest}" ]]; then
-    case "${status}" in
-      started | extracted | validated | failed) owned=1 ;;
-    esac
+  marker_digest=""
+  if [[ -f "${STAGE_STATE}/tree-owned" ]]; then
+    marker_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/tree-owned" 2>/dev/null || true)"
+  fi
+  # Ownership requires an existing tree, the marker, and a digest that matches
+  # both the marker and the archive being staged. Status alone proves nothing.
+  if (( tree_present )) && stage_tree_owned \
+    && [[ -n "${existing_digest}" && "${existing_digest}" == "${digest}" ]] \
+    && [[ "${marker_digest}" == "${digest}" ]]; then
+    owned=1
   fi
 
-  if (( ! owned )); then
-    if [[ -d "${STAGE_STATE}" ]]; then
-      if [[ -z "${existing_digest}" ]]; then
-        (( force )) || die 2 "destination has staging state without an archive digest; pass --force to reset"
-      elif [[ "${existing_digest}" != "${digest}" ]]; then
-        (( force )) || die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
-      else
-        # A matching digest with an unrecognized status is not proof of ownership.
-        (( force )) || die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
-      fi
-    elif (( tree_occupied && ! force )); then
-      die 2 "refusing to replace ${STAGE_TREE}: it is not empty and has no staging state from this tool; move it aside or pass --force"
-    fi
-    (( tree_occupied )) && replace_tree=1
-    reset=1
-  else
+  if (( owned )); then
     case "${status}" in
       validated)
-        if (( force )); then
-          reset=1
-        else
-          die 2 "destination is already validated; pass --force to stage again"
-        fi
+        (( force )) || die 2 "destination is already validated; pass --force to stage again"
+        reset=1
         ;;
       started | extracted | failed)
         if (( force )); then
@@ -2232,28 +2292,46 @@ cmd_stage() {
         reset=1
         ;;
       *)
-        if (( force )); then
-          reset=1
-        else
-          die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
-        fi
+        (( force )) || die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
+        reset=1
         ;;
     esac
+  elif (( tree_present )); then
+    # Any existing entry without the ownership marker is foreign, whatever the
+    # status file says. It is never deleted: --force moves it aside first.
+    if [[ -n "${existing_digest}" && "${existing_digest}" != "${digest}" ]]; then
+      (( force )) || die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
+    else
+      (( force )) || die 2 "refusing to replace ${STAGE_TREE}: it already exists and is not a tree this tool owns for this archive (no ownership marker); move it aside or pass --force"
+    fi
+    reset=1
+  elif [[ -d "${STAGE_STATE}" ]]; then
+    if [[ -z "${existing_digest}" ]]; then
+      (( force )) || die 2 "destination has staging state without an archive digest; pass --force to reset"
+    elif [[ "${existing_digest}" != "${digest}" ]]; then
+      (( force )) || die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
+    else
+      # Matching digest but no marker and no tree: an earlier run was interrupted
+      # after moving the old tree aside. There is nothing to resume; start fresh.
+      reset=1
+    fi
+  else
+    reset=1
   fi
 
   if (( reset )); then
-    # State is this tool's own namespace. The tree is not touched here: an
-    # invalid archive must fail before an existing tree is moved or deleted.
-    for moved in "${STAGE_STATE}"/tree-replaced-*; do
-      [[ -e "${moved}" ]] || continue
-      warn "removing the preserved tree from an earlier run: ${moved}"
-    done
-    rm -rf -- "${STAGE_STATE}" 2>/dev/null || true
-    make_private_dir "${STAGE_STATE}"
-    make_private_dir "${STAGE_STATE}/tmp"
-    printf '%s\n' "${digest}" > "${STAGE_STATE}/archive.sha256"
-    stage_write_status started
+    # Validate in a temporary state directory. The canonical state (digest,
+    # status, marker) is not written until the existing tree, if any, has been
+    # moved aside completely.
+    validate_state="${STAGE_DEST}/.dotfiles-migrate.validate.$$"
+    rm -rf -- "${validate_state}" 2>/dev/null || true
+    make_private_dir "${validate_state}"
+    make_private_dir "${validate_state}/tmp"
+    CLEANUP_PATHS+=("${validate_state}")
+    STAGE_FAIL_STATE="${canonical_state}"
+    STAGE_STATE="${validate_state}"
   else
+    # Resume: the tree is owned (marker plus matching digest) and is kept.
     stage_tighten_existing
     rm -rf "${STAGE_STATE}/tmp"
     make_private_dir "${STAGE_STATE}/tmp"
@@ -2263,6 +2341,54 @@ cmd_stage() {
 
   printf 'stage: archive=%s\n' "${archive}" >&2
   printf 'stage: destination=%s\n' "${dest}" >&2
+
+  require_cmd tar
+  case "${STAGE_KIND}" in
+    zst_zip | tar_zst) require_cmd zstd ;;
+    zip) require_cmd unzip ;;
+    tgz) require_cmd gzip ;;
+    txz) require_cmd xz ;;
+    tbz) require_cmd bzip2 ;;
+  esac
+
+  # Validate the archive before any tree change. A validation failure is
+  # published to the canonical state without an ownership marker.
+  stage_prepare_payload
+  stage_detect_tar_options
+  stage_build_manifest
+  stage_check_space
+
+  if (( reset )); then
+    # (b) Finish the replacement before writing any canonical state. A regular
+    # file, directory, symlink or dangling symlink is renamed to a sibling
+    # backup outside .dotfiles-migrate, never deleted.
+    if (( tree_present )); then
+      stage_backup_tree
+      case "${DOTFILES_MIGRATE_TEST_STOP_AFTER_REPLACE:-}" in
+        '' | 0) ;;
+        *)
+          printf 'stage: interrupted after moving the existing tree aside (test seam)\n' >&2
+          exit 1
+          ;;
+      esac
+    fi
+
+    # (c) Only now create the canonical state/status=started.
+    STAGE_FAIL_STATE=""
+    rm -rf -- "${canonical_state}" 2>/dev/null || true
+    mv -- "${validate_state}" "${canonical_state}" || {
+      printf '%s: error: could not publish the staging state\n' "${PROG}" >&2
+      exit 1
+    }
+    STAGE_STATE="${canonical_state}"
+    case "${STAGE_KIND}" in
+      zst_zip) STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.zip" ;;
+      tar_zst) STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.tar" ;;
+      *) STAGE_PAYLOAD="${STAGE_ARCHIVE}" ;;
+    esac
+    printf '%s\n' "${digest}" > "${STAGE_STATE}/archive.sha256"
+    stage_write_status started
+  fi
 
   # Test-only seam: inert unless DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION
   # is set. It records the same failure state a real interruption would.
@@ -2274,41 +2400,11 @@ cmd_stage() {
       ;;
   esac
 
-  require_cmd tar
-  case "${STAGE_KIND}" in
-    zst_zip | tar_zst) require_cmd zstd ;;
-    zip) require_cmd unzip ;;
-    tgz) require_cmd gzip ;;
-    txz) require_cmd xz ;;
-    tbz) require_cmd bzip2 ;;
-  esac
-
-  stage_prepare_payload
-  stage_detect_tar_options
-  stage_build_manifest
-  stage_check_space
-
-  # The archive is valid. Only now may the tree change: an owned tree is
-  # cleared, and a foreign tree is renamed aside (same filesystem) instead of
-  # being deleted, so nothing the user put there is lost.
-  if (( replace_tree )); then
-    stamp="$(date -u +%Y%m%dT%H%M%SZ 2>/dev/null)" || stamp=""
-    [[ -n "${stamp}" ]] || stamp="$(date -u +%Y%m%dT%H%M%S)"
-    moved="${STAGE_STATE}/tree-replaced-${stamp}"
-    collision=1
-    while [[ -e "${moved}" || -L "${moved}" ]]; do
-      moved="${STAGE_STATE}/tree-replaced-${stamp}-${collision}"
-      collision=$((collision + 1))
-    done
-    if ! mv -- "${STAGE_TREE}" "${moved}"; then
-      stage_fail "could not move the existing tree aside; nothing was replaced" \
-        "tree: ${STAGE_TREE}" "target: ${moved}"
-      exit 1
-    fi
-    chmod 700 -- "${moved}" 2>/dev/null || true
-    log "stage: preserved the existing tree at ${moved}"
-  elif (( reset )); then
-    rm -rf -- "${STAGE_TREE}" 2>/dev/null || true
+  # The tool creates the tree here and records ownership in the same step, so a
+  # later resume can only continue a tree that was written from this archive.
+  if (( reset )); then
+    make_private_dir "${STAGE_TREE}"
+    printf '%s\n' "${digest}" > "${STAGE_STATE}/tree-owned"
   fi
 
   stage_extract
@@ -3130,9 +3226,10 @@ merge_resolve_conflicts() {
 # Require a conflicts directory that is new or empty, and create it 0700. The
 # resolver above already refused a symlink in the path, so this mkdir cannot be
 # redirected outside the named directory. An existing directory with content is
-# refused instead of being mixed with this run's copies.
+# refused instead of being mixed with this run's copies. A directory that
+# cannot be read or cannot be tightened to 0700 is refused before any copy.
 merge_prepare_conflicts() {
-  local dir="${MERGE_CONFLICTS}"
+  local dir="${MERGE_CONFLICTS}" listing
   if [[ -L "${dir}" ]]; then
     die 2 "refusing --conflicts-dir ${dir}: it is a symlink"
   fi
@@ -3140,10 +3237,15 @@ merge_prepare_conflicts() {
     if [[ ! -d "${dir}" ]]; then
       die 2 "refusing --conflicts-dir ${dir}: it exists and is not a directory"
     fi
-    if dir_has_entries "${dir}"; then
+    if ! listing="$(ls -A -- "${dir}" 2>/dev/null)"; then
+      die 2 "refusing --conflicts-dir ${dir}: cannot read it"
+    fi
+    if [[ -n "${listing}" ]]; then
       die 2 "refusing --conflicts-dir ${dir}: it is not empty; use a new or empty directory"
     fi
-    chmod 700 -- "${dir}" 2>/dev/null || warn "could not tighten ${dir} to 0700"
+    if ! chmod 700 -- "${dir}" 2>/dev/null; then
+      die 2 "refusing --conflicts-dir ${dir}: cannot set its mode to 0700"
+    fi
     return 0
   fi
   make_private_dir "${dir}"

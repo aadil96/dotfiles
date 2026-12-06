@@ -86,11 +86,22 @@ lock_pairs() {
 }
 
 verify_parsed() { # verify_parsed <file> <pairs>
-  local file="$1" pairs="$2" expected actual
+  local file="$1" pairs="$2" expected branches actual shape first last
+  # Object shape: first and last non-whitespace characters must be { and }.
+  shape="$(awk '{ s = s $0 } END { gsub(/[[:space:]]/, "", s); if (length(s) == 0) { print "empty"; exit } print substr(s, 1, 1); print substr(s, length(s), 1) }' "${file}")"
+  first="$(printf '%s\n' "${shape}" | sed -n '1p')"
+  last="$(printf '%s\n' "${shape}" | sed -n '2p')"
+  if [[ "${first}" != "{" || "${last}" != "}" ]]; then
+    die 1 "cannot parse ${file}: not a JSON object"
+  fi
   expected="$(grep -o '"commit"' "${file}" | grep -c . || true)"
+  branches="$(grep -o '"branch"' "${file}" | grep -c . || true)"
   actual="$(printf '%s\n' "${pairs}" | grep -c . || true)"
-  if [[ "${expected}" -ne "${actual}" ]]; then
-    die 1 "cannot parse ${file}: read ${actual} of ${expected} plugin entries"
+  if [[ "${expected}" -eq 0 ]]; then
+    die 1 "cannot parse ${file}: no plugin entries with a commit"
+  fi
+  if [[ "${expected}" -ne "${actual}" || "${branches}" -ne "${actual}" ]]; then
+    die 1 "cannot parse ${file}: read ${actual} plugin entries, ${expected} commit fields, ${branches} branch fields"
   fi
 }
 
@@ -262,10 +273,12 @@ cmd_status() {
 }
 
 cmd_restore() {
-  local src live_dir
+  local src live_dir rc=0
   command -v nvim >/dev/null 2>&1 ||
     die 2 'nvim is not on PATH; install Neovim first, or run :Lazy restore inside Neovim'
   src="$(source_lock_path)"
+  # Reject a malformed managed lockfile before nvim mutates anything.
+  build_pairs "${src}" "${WORK_DIR}/source-check.pairs"
   live_dir="$(dirname -- "${LIVE_LOCK}")"
   if [[ ! -d "${live_dir}" ]]; then
     die 2 "the live config directory is missing: ${live_dir} (run chezmoi apply first)"
@@ -289,7 +302,15 @@ cmd_restore() {
     die 1 'nvim failed while restoring plugin commits; the live lockfile was restored unchanged'
   fi
 
-  report "${src}"
+  # A zero exit from nvim is not proof: the lockfile can still differ (or be
+  # malformed). Compare in a subshell so a parse failure is caught instead of
+  # exiting before the snapshot is put back.
+  ( report "${src}" ) || rc=$?
+  if (( rc != 0 )); then
+    restore_live_lock
+    die "${rc}" "restore did not converge; the live lockfile was restored unchanged"
+  fi
+  rm -f -- "${WORK_DIR}/live-lock.snapshot"
 }
 
 cmd_sync() {

@@ -178,6 +178,16 @@ while IFS=$'\t' read -r src_file rel url; do
   if [ -e "$target/.git" ]; then
     continue
   fi
+  # A missing target under a symlinked ancestor cannot be recovered by moving
+  # anything at the target: the parent path itself redirects the write.
+  if [ ! -e "$target" ] && [ ! -L "$target" ]; then
+    if link="$(symlink_component "$rel")"; then
+      if [ "$link" != "$target" ]; then
+        problems+=("$target is missing, but its parent path is reached through a symlink ($link); the PARENT is the problem, and moving the checkout aside cannot fix it; refusing to write through it (from $src_file)")
+        continue
+      fi
+    fi
+  fi
   if link="$(symlink_component "$rel")"; then
     problems+=("$target is reached through a symlink ($link); refusing to write through it (from $src_file)")
     continue

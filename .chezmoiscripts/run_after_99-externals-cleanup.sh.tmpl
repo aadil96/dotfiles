@@ -89,6 +89,30 @@ read_externals() {
 externals="$(read_externals)"
 [ -n "$externals" ] || exit 0
 
+# Prints the first symlink component of "$DEST/<rel>" (the target itself is
+# included). Walks lexical components only and never follows a link. The guard
+# is repeated immediately before rmdir because the check above is not a
+# substitute: an ancestor can become a symlink between listing and removal.
+symlink_component() { # symlink_component <rel-target>
+  local rel="${1%/}" rest cur="$DEST" part
+  rest="$rel"
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then
+      rest=""
+    else
+      rest="${rest#*/}"
+    fi
+    [ -n "$part" ] || continue
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      printf '%s\n' "$cur"
+      return 0
+    fi
+  done
+  return 1
+}
+
 while IFS=$'\t' read -r src_file rel _url; do
   [ -n "$rel" ] || continue
   # Escaping or absolute targets are never touched here; the pre-apply hook
@@ -103,6 +127,13 @@ while IFS=$'\t' read -r src_file rel _url; do
   [ -e "$target/.git" ] && continue
   # Any entry, hidden or not, keeps the directory.
   [ -z "$(ls -A "$target" 2>/dev/null)" ] || continue
+
+  # Final lexical ancestor check before removing anything: rmdir through a
+  # symlinked parent would delete a directory outside the destination.
+  if link="$(symlink_component "$rel")"; then
+    log "SKIP: not removing $target: $link is a symlink (cleanup never writes through one)"
+    continue
+  fi
 
   if rmdir "$target" 2>/dev/null; then
     log "CLEANUP: removed empty external directory $target (from $src_file)"
