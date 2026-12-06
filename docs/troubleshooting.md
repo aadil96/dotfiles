@@ -243,6 +243,18 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - **Fix**: download from a signed-in browser session, verify `stat -c '%s'` and `sha256sum` against the published size and digest, then unlock and stage in one pass. Full steps in [docs/operations/migration.md](operations/migration.md).
 - **Never** pass the archive password as an argument (`7z -p"$PW"`, `--passphrase "$PW"`): it appears in `ps`, in shell history, and in logs. Use a prompt or stdin, and `unset` the variable afterwards.
 
+### Migration staging restarted from the beginning
+
+- **Symptom**: an interrupted `dotfiles-migrate stage` starts extracting the first entry again, or the partial `<dest>/tree` looks complete but a later copy fails or misses files.
+- **Cause**: staging left no run status, so it could not distinguish a partial tree from a finished one and had to start over.
+- **Fix**: re-run the same archive with `--resume`:
+
+  ```sh
+  dotfiles-migrate stage "$ARCHIVE" "$HOME/migration/staging" --resume
+  ```
+
+  Read `<dest>/.dotfiles-migrate/status` and `error.txt` first. `started`, `extracted`, and `failed` are all safe to resume; `failed` means the tree is incomplete, so fix the reported cause before resuming. A different archive digest, or an already `validated` destination, is refused until you pass `--force`, which clears the staged tree and state. See [Staging the archive safely](operations/migration.md#staging-the-archive-safely).
+
 ### Keyring empty after a restore
 
 - **Symptom**: `git commit -S` fails with `gpg: signing failed: No secret key`, or `gpg --list-secret-keys` prints nothing after the dotfiles were restored.

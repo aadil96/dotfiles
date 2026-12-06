@@ -25,7 +25,8 @@ Rules that apply to every section:
 ## Runbook sections
 
 - [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock)
-- Inventory and staging (planned)
+- [Staging the archive safely](#staging-the-archive-safely)
+- Inventory (planned)
 - Symlink and path rebase (planned)
 - [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
 - [Credential health after restore](#credential-health-after-restore)
@@ -339,6 +340,108 @@ tar path when both are available: it needs no extra package and no elevated inst
 - [ ] One unlock produced both the inventory and the staged tree
 - [ ] Staged file count matches the inventory
 - [ ] `ARCHIVE_PW` unset after the unlock
+
+## Staging the archive safely
+
+`dotfiles-migrate stage` validates an archive and extracts it without writing
+outside the destination. Staging is inherently a write operation, so there is
+no `--apply` flag: the destination argument is the opt-in, and every write stays
+under it.
+
+```sh
+dotfiles-migrate stage "$ARCHIVE" "$HOME/migration/staging"
+```
+
+The command refuses (exit 2) when `<dest>` is `$HOME` itself or a parent of
+`$HOME`, so a mistyped destination cannot scatter a restore over the live home
+directory. Choose a subdirectory such as `$HOME/migration/staging`.
+
+### Layout
+
+| Path                                      | Purpose                                                    |
+| ----------------------------------------- | ---------------------------------------------------------- |
+| `<dest>/tree/`                            | The extracted files. Nothing outside this tree is written. |
+| `<dest>/.dotfiles-migrate/status`         | `started`, `extracted`, `validated`, or `failed`.          |
+| `<dest>/.dotfiles-migrate/archive.sha256` | Digest of the archive this tree came from.                 |
+| `<dest>/.dotfiles-migrate/manifest.txt`   | Normalized archive listing, sorted.                        |
+| `<dest>/.dotfiles-migrate/progress.tsv`   | Per-entry progress for the current extraction attempt.     |
+| `<dest>/.dotfiles-migrate/error.txt`      | Failure detail, written whenever the status is `failed`.   |
+
+Treat the whole `.dotfiles-migrate` directory as internal state. Carry it with
+the tree: without it, an interrupted destination looks like an ordinary
+directory and cannot be resumed safely.
+
+### Statuses
+
+| Status      | Meaning                                                                 | Re-run                 |
+| ----------- | ----------------------------------------------------------------------- | ---------------------- |
+| `started`   | The run began but did not finish extracting. The tree is incomplete.    | `--resume`             |
+| `extracted` | Extraction finished; the manifest check has not run.                    | `--resume`             |
+| `validated` | The tree matched the manifest. This is the only complete state.         | `--force` to re-stage  |
+| `failed`    | The run stopped with a reason in `error.txt`. The tree is incomplete.   | fix, then `--resume`   |
+
+`validated` is written only after every manifest entry exists and no unexpected
+file is present. A tree that merely finished extracting is not called complete.
+
+### Preflight
+
+Before the first file lands in `tree/`, the command:
+
+1. Records the archive SHA-256 in `archive.sha256`. Resume compares this digest.
+2. Tests the container: `gzip -t`, `zstd -t`, `tar -tf`, or `unzip -t`.
+   A corrupt archive fails here and produces no tree.
+3. Detects ZIP encryption (traditional or AES) and refuses with exit 2, pointing
+   back at [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock).
+4. Rejects unsafe entries: absolute paths, any `..` segment, and device, FIFO,
+   or socket entries. The unsafe path is printed and nothing is extracted.
+5. Compares free space on the destination filesystem with the reported
+   uncompressed size (`zstd -l`, `gzip -l`, `unzip -l`, or the tar size). When
+   the size cannot be determined, it warns and continues.
+
+### Resume and interruption recovery
+
+An interrupted run leaves `status` at `started` (or `failed` when the script
+recorded the reason). Either is safe to resume:
+
+```sh
+dotfiles-migrate stage "$ARCHIVE" "$HOME/migration/staging" --resume
+```
+
+Resume rules:
+
+- **Same archive, status `started`, `extracted`, or `failed`** — extraction
+  continues. Entries already present in `tree/` are skipped. Entries completed
+  before an interruption are recovered from the work area; a partially written
+  batch is discarded and re-extracted rather than promoted into the tree.
+- **Different archive digest** — refused with exit 2. `--force` clears `tree/`
+  and the state directory first, then starts over.
+- **Status `validated`** — refused with exit 2 unless `--force` is given.
+- **No state directory** — treated as a fresh stage.
+
+Progress is written per entry (or per ZIP chunk) to stderr, with a final
+summary. `progress.tsv` and `error.txt` keep the detail after the terminal has
+scrolled. To recover from a failure:
+
+1. Read `.dotfiles-migrate/status` and `.dotfiles-migrate/error.txt`.
+2. Fix the reported cause (free space, a corrupt download, an encrypted
+   archive, an unsafe entry).
+3. Re-run with `--resume` and the same archive. Do not delete `tree/` to "start
+   clean"; that is what `--force` is for, and it discards evidence of what was
+   extracted.
+
+### Exit codes
+
+- `0` — the tree is validated and matches the manifest.
+- `1` — integrity, extraction, or manifest verification failed; `error.txt` has
+  the detail.
+- `2` — refused before extraction: unsafe destination, encrypted archive,
+  unsafe entry, insufficient disk space, or a resume against a different or
+  already validated archive.
+- `3` — reserved for partial results; staging does not currently return it.
+
+The script contains test-only interruption seams used by
+`tests/migration/run.sh`. They are inert unless their environment variable is
+set, and they are not part of this runbook.
 
 ## GPG keyring restore and Git signing
 

@@ -205,6 +205,41 @@ new_agentmemory_home() {
   printf '%s\n' "${dir}"
 }
 
+# --- stage fixtures ----------------------------------------------------------
+
+# Shared small tree plus tar/gzip/zip/zstd fixtures used by the stage cases.
+new_stage_archives() {
+  local base="$1"
+  mkdir -p "${base}/src/a/b"
+  printf 'one\n' > "${base}/src/a/f1"
+  printf 'two\n' > "${base}/src/a/b/f2"
+  printf 'three\n' > "${base}/src/f3"
+  tar -cf "${base}/archive.tar" -C "${base}/src" .
+  tar -czf "${base}/archive.tar.gz" -C "${base}/src" .
+  if command -v zip >/dev/null 2>&1; then
+    ( cd "${base}/src" && zip -qr "${base}/archive.zip" . ) >/dev/null 2>&1
+  fi
+  if command -v zstd >/dev/null 2>&1; then
+    zstd -q -f "${base}/archive.tar" -o "${base}/archive.tar.zst"
+    if [[ -f "${base}/archive.zip" ]]; then
+      zstd -q -f "${base}/archive.zip" -o "${base}/archive.zip.zst"
+    fi
+  fi
+}
+
+stage_status() {
+  if [[ -f "$1/.dotfiles-migrate/status" ]]; then
+    tr -d '[:space:]' < "$1/.dotfiles-migrate/status"
+  else
+    printf 'none'
+  fi
+}
+
+stage_files() {
+  ( cd "$1/tree" 2>/dev/null && find . -mindepth 1 ! -type d -print ) \
+    | sed 's#^\./##' | LC_ALL=C sort
+}
+
 # --- cases -------------------------------------------------------------------
 
 case_dry_run() {
@@ -512,6 +547,235 @@ case_agentmemory_no_mcp() {
   finish_case "${name}"
 }
 
+case_stage_validation_interrupted() {
+  local name="stage interruption during validation leaves status=failed and no tree"
+  local dest="${WORK}/stage-validation" out rc
+  out="$(DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION=1 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "exit status"
+  expect_eq "$(stage_status "${dest}")" failed "status"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; an interrupted validation created a tree"
+  fi
+  expect_contains "${out}" "interrupted" "reports the interruption"
+  finish_case "${name}"
+}
+
+case_stage_extract_resume() {
+  local name="stage resumes after an interrupted extraction and validates the exact file set"
+  local dest="${WORK}/stage-resume" out rc files
+  out="$(DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=2 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "interrupted exit status"
+  expect_eq "$(stage_status "${dest}")" failed "interrupted status"
+  if [[ -n "$(stage_files "${dest}")" ]]; then
+    CASE_ERR+="; an interrupted extraction promoted partial files into tree"
+  fi
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "resume exit status"
+  expect_eq "$(stage_status "${dest}")" validated "resume status"
+  files="$(stage_files "${dest}")"
+  expect_eq "${files}" $'a/b/f2\na/f1\nf3' "exact file set"
+  expect_eq "$(printf '%s\n' "${files}" | wc -l | tr -d ' ')" \
+    "$(printf '%s\n' "${files}" | sort -u | wc -l | tr -d ' ')" "no duplicate entries"
+  finish_case "${name}"
+}
+
+case_stage_resume_different_archive() {
+  local name="stage refuses --resume with a different archive without --force"
+  local dest="${WORK}/stage-different" out rc before
+  if [[ ! -f "${STAGE}/archive.zip" ]]; then
+    skip "${name} (zip not available)"
+    return
+  fi
+  "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 \
+    || fail "${name} (could not stage the first archive)"
+  before="$(stage_files "${dest}")"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.zip" "${dest}" --resume 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "different archive" "names the digest mismatch"
+  expect_eq "$(stage_status "${dest}")" validated "status is unchanged"
+  expect_eq "$(stage_files "${dest}")" "${before}" "tree is unchanged"
+  finish_case "${name}"
+}
+
+case_stage_unsafe_absolute() {
+  local name="stage rejects an absolute archive entry and writes no tree"
+  local base="${WORK}/stage-abs"
+  local dest="${base}/dest" out rc
+  mkdir -p "${base}"
+  if ! tar -cPf "${base}/abs.tar" "${STAGE}/src/f3" >/dev/null 2>&1; then
+    skip "${name} (tar -P not available)"
+    return
+  fi
+  if ! tar -tf "${base}/abs.tar" 2>/dev/null | grep -q '^/'; then
+    skip "${name} (could not create an absolute member)"
+    return
+  fi
+
+  out="$("${SCRIPT}" stage "${base}/abs.tar" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "absolute path" "names the unsafe entry"
+  expect_eq "$(stage_status "${dest}")" failed "status"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; an unsafe archive produced a tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_unsafe_parent() {
+  local name="stage rejects a ../ archive entry and writes no tree"
+  local base="${WORK}/stage-parent"
+  local dest="${base}/dest" out rc
+  mkdir -p "${base}/src"
+  printf 'x\n' > "${base}/src/safe"
+  if ! tar -cf "${base}/parent.tar" --transform='s|^safe$|../evil|' \
+      -C "${base}/src" safe >/dev/null 2>&1; then
+    skip "${name} (tar --transform not available)"
+    return
+  fi
+  if ! tar -tf "${base}/parent.tar" 2>/dev/null | grep -q '^\.\./'; then
+    skip "${name} (could not create a ../ member)"
+    return
+  fi
+
+  out="$("${SCRIPT}" stage "${base}/parent.tar" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "parent-directory segment" "names the unsafe entry"
+  expect_eq "$(stage_status "${dest}")" failed "status"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; an unsafe archive produced a tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_corrupt_before_tree() {
+  local name="stage fails a corrupt archive before writing a tree"
+  local base="${WORK}/stage-corrupt"
+  local dest="${base}/dest" out rc
+  mkdir -p "${base}"
+  head -c 100 "${STAGE}/archive.tar.gz" > "${base}/corrupt.tar.gz"
+
+  out="$("${SCRIPT}" stage "${base}/corrupt.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "exit status"
+  expect_contains "${out}" "integrity check failed" "names the integrity failure"
+  expect_eq "$(stage_status "${dest}")" failed "status"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; a corrupt archive produced a tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_progress() {
+  local name="stage reports per-entry progress and a final summary"
+  local dest="${WORK}/stage-progress" out rc
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "to extract" "reports the remaining count"
+  expect_contains "${out}" "[1/" "prints per-entry progress"
+  expect_contains "${out}" "status=validated" "prints the final summary"
+  if [[ ! -s "${dest}/.dotfiles-migrate/progress.tsv" ]]; then
+    CASE_ERR+="; progress.tsv is missing or empty"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_encrypted_zip() {
+  local name="stage refuses an encrypted ZIP and points at the runbook"
+  local base="${WORK}/stage-encrypted"
+  local dest="${base}/dest" out rc
+  if ! command -v zip >/dev/null 2>&1; then
+    skip "${name} (zip not available)"
+    return
+  fi
+  mkdir -p "${base}"
+  ( cd "${STAGE}/src" && zip -q -P secret "${base}/encrypted.zip" a/f1 ) >/dev/null 2>&1
+
+  out="$("${SCRIPT}" stage "${base}/encrypted.zip" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "encrypted" "names the encryption"
+  expect_contains "${out}" "Large encrypted backup" "points at the runbook section"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; an encrypted archive produced a tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_zip() {
+  local name="stage validates a ZIP archive"
+  local dest="${WORK}/stage-zip" out rc
+  if [[ ! -f "${STAGE}/archive.zip" ]] || ! command -v unzip >/dev/null 2>&1; then
+    skip "${name} (zip or unzip not available)"
+    return
+  fi
+  out="$("${SCRIPT}" stage "${STAGE}/archive.zip" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(stage_status "${dest}")" validated "status"
+  expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "exact file set"
+  finish_case "${name}"
+}
+
+case_stage_zstd() {
+  local name="stage validates a zstd-wrapped tar archive"
+  local dest="${WORK}/stage-zstd" out rc
+  if [[ ! -f "${STAGE}/archive.tar.zst" ]]; then
+    skip "${name} (zstd not available)"
+    return
+  fi
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.zst" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(stage_status "${dest}")" validated "status"
+  expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "exact file set"
+  finish_case "${name}"
+}
+
+case_stage_zst_zip() {
+  local name="stage validates a zstd-wrapped ZIP archive"
+  local dest="${WORK}/stage-zst-zip" out rc
+  if [[ ! -f "${STAGE}/archive.zip.zst" ]] || ! command -v unzip >/dev/null 2>&1; then
+    skip "${name} (zstd, zip, or unzip not available)"
+    return
+  fi
+  out="$("${SCRIPT}" stage "${STAGE}/archive.zip.zst" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status"
+  expect_eq "$(stage_status "${dest}")" validated "status"
+  expect_eq "$(stage_files "${dest}")" $'a/b/f2\na/f1\nf3' "exact file set"
+  finish_case "${name}"
+}
+
+case_stage_refuses_home() {
+  local name="stage refuses a destination that is \$HOME or its parent"
+  local fake_home="${WORK}/stage-home" out rc
+  mkdir -p "${fake_home}"
+
+  out="$(HOME="${fake_home}" "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${fake_home}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status for \$HOME"
+  expect_contains "${out}" "parent of \$HOME" "explains the refusal"
+  if [[ -e "${fake_home}/.dotfiles-migrate" ]]; then
+    CASE_ERR+="; \$HOME itself received staging state"
+  fi
+
+  out="$(HOME="${fake_home}" "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${WORK}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status for a parent of \$HOME"
+  finish_case "${name}"
+}
+
 # --- main --------------------------------------------------------------------
 
 if ! command -v gpg >/dev/null 2>&1; then
@@ -554,6 +818,22 @@ case_agentmemory_inactive
 case_agentmemory_refused
 case_agentmemory_auth_required
 case_agentmemory_no_mcp
+
+STAGE="${WORK}/stage-fixtures"
+new_stage_archives "${STAGE}"
+
+case_stage_validation_interrupted
+case_stage_extract_resume
+case_stage_resume_different_archive
+case_stage_unsafe_absolute
+case_stage_unsafe_parent
+case_stage_corrupt_before_tree
+case_stage_progress
+case_stage_encrypted_zip
+case_stage_zip
+case_stage_zstd
+case_stage_zst_zip
+case_stage_refuses_home
 
 printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
 [[ "${FAIL}" -eq 0 ]]

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # dotfiles-migrate — offline helpers for the dotfiles migration runbook.
 #
-# This build implements the CLI skeleton, `gpg-restore`, and `verify`
-# (credential health and AgentMemory health). The remaining subcommands
-# (stage, rebase-links, inventory, merge-report) are dispatched as
-# placeholders so later changes can fill them in without reshaping the CLI.
+# This build implements `stage` (resumable validated archive extraction),
+# `gpg-restore`, and `verify` (credential health and AgentMemory health). The
+# remaining subcommands (rebase-links, inventory, merge-report) are dispatched
+# as placeholders so later changes can fill them in without reshaping the CLI.
 #
 # Rules:
-#   - anything that changes files defaults to a dry run; --apply opts in
+#   - anything that changes files defaults to a dry run; --apply opts in.
+#     `stage` is the exception: it writes only inside its explicit <dest>.
 #   - never take a secret in argv; never print key material
 #   - exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe,
 #     3 partial (skips reported)
@@ -85,7 +86,8 @@ usage() {
 Usage: dotfiles-migrate <command> [options]
 
 Offline helpers for the dotfiles migration runbook. Anything that changes
-files defaults to a dry run; pass --apply to execute.
+files defaults to a dry run; pass --apply to execute. `stage` is the exception:
+it writes only inside its explicit <dest> and needs no --apply.
 
 Commands:
   gpg-restore <backup-dir> [--apply] [--force] [--gnupg-home DIR]
@@ -112,7 +114,19 @@ Commands:
       installed AgentMemory service that does not answer, 3 partial (warnings
       or skipped checks).
 
-  stage <archive> <dest> [--resume] [--force]                 (planned)
+  stage <archive> <dest> [--resume] [--force]
+      Validate an archive and extract it into <dest>/tree. This command is
+      inherently a write operation, but every write is confined to <dest>;
+      it does not use --apply. Status, the archive digest, the manifest, and
+      progress live in <dest>/.dotfiles-migrate.
+      --resume  continue an interrupted stage whose recorded digest matches
+                this archive (status started, extracted, or failed).
+      --force   replace an existing stage, including a validated one or one
+                from a different archive. Clears <dest>/tree first.
+      Refuses (exit 2) when <dest> is $HOME or a parent of $HOME, when the
+      archive is encrypted, when it contains unsafe entries, or when free
+      space is insufficient. Never writes outside <dest>.
+
   rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
                                                                (planned)
   inventory <root>                                            (planned)
@@ -837,6 +851,745 @@ cmd_verify() {
   log "Verdict: all checks passed (exit 0)"
 }
 
+# --- stage -------------------------------------------------------------------
+#
+# State machine: started -> extracted -> validated, with failed reachable from
+# any step. `validated` is written only after the extracted tree matches the
+# manifest captured from the archive listing. Extraction is written to a work
+# directory first, then copied into <dest>/tree, so an interrupted run never
+# leaves a partial file that later looks complete.
+#
+# Test-only seams (inert unless the environment variable is set). They exist
+# for tests/migration/run.sh and are not part of the user workflow:
+#   DOTFILES_MIGRATE_THROTTLE_MS=N
+#       Sleep N milliseconds between per-entry extractions.
+#   DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=N
+#       Force per-entry extraction and stop after N entries with status=failed.
+#   DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION=1
+#       Stop after status=started is recorded, before any extraction.
+
+STAGE_STATE=""
+STAGE_TREE=""
+STAGE_WORK=""
+STAGE_ARCHIVE=""
+STAGE_DEST=""
+STAGE_PAYLOAD=""
+STAGE_KIND=""
+STAGE_REMAINING_NORM=()
+STAGE_REMAINING_ORIG=()
+STAGE_TAR_OPTS=()
+STAGE_INCLUDE_DIRS=0
+
+stage_status() {
+  if [[ -n "${STAGE_STATE}" && -f "${STAGE_STATE}/status" ]]; then
+    tr -d '[:space:]' < "${STAGE_STATE}/status"
+  else
+    printf 'none'
+  fi
+}
+
+stage_write_status() {
+  printf '%s\n' "$1" > "${STAGE_STATE}/status"
+}
+
+# Record a failure: message on stderr, full detail in error.txt, status=failed.
+# Extra arguments become detail lines in error.txt and on stderr.
+stage_fail() {
+  local message="$1" line
+  shift
+  if [[ -n "${STAGE_STATE}" && -d "${STAGE_STATE}" ]]; then
+    {
+      printf '%s\n' "${message}"
+      for line in "$@"; do
+        printf '%s\n' "${line}"
+      done
+    } > "${STAGE_STATE}/error.txt"
+    stage_write_status failed
+  fi
+  printf '%s: error: %s\n' "${PROG}" "${message}" >&2
+  for line in "$@"; do
+    printf '  %s\n' "${line}" >&2
+  done
+}
+
+stage_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{ print $1 }'
+  elif command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 "$1" | awk '{ print $1 }'
+  else
+    die 1 "no SHA-256 tool found (sha256sum or shasum)"
+  fi
+}
+
+stage_archive_kind() {
+  local lower
+  lower="${1,,}"
+  case "${lower}" in
+    *.zip.zst | *.zip.zstd) printf 'zst_zip\n' ;;
+    *.tar.zst | *.tar.zstd | *.tzst) printf 'tar_zst\n' ;;
+    *.zip) printf 'zip\n' ;;
+    *.tar.gz | *.tgz) printf 'tgz\n' ;;
+    *.tar.xz | *.txz) printf 'txz\n' ;;
+    *.tar.bz2 | *.tbz2 | *.tbz) printf 'tbz\n' ;;
+    *.tar) printf 'tar\n' ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+# Normalize a listing entry: drop a leading ./ and any trailing /.
+stage_normalize_name() {
+  local path="$1"
+  while [[ "${path}" == ./* ]]; do
+    path="${path#./}"
+  done
+  while [[ "${path}" == */ ]]; do
+    path="${path%/}"
+  done
+  printf '%s' "${path}"
+}
+
+# Print an unsafe-path reason and return 0, or return 1 when the path is safe.
+stage_unsafe_reason() {
+  local path="$1"
+  if [[ -z "${path}" ]]; then
+    printf 'empty entry name'
+  elif [[ "${path}" == /* ]]; then
+    printf 'absolute path'
+  elif [[ "${path}" == [A-Za-z]:[\\/]* ]]; then
+    printf 'absolute Windows path'
+  elif [[ "${path}" == ".." || "/${path}/" == *"/../"* ]]; then
+    printf 'parent-directory segment'
+  else
+    return 1
+  fi
+}
+
+stage_archive_names() {
+  case "${STAGE_KIND}" in
+    zip | zst_zip) unzip -Z1 "${STAGE_PAYLOAD}" ;;
+    *) tar -tf "${STAGE_PAYLOAD}" ;;
+  esac
+}
+
+# First character of each verbose tar line: d/-/l are safe, b/c/p/s are not.
+stage_archive_types() {
+  case "${STAGE_KIND}" in
+    zip | zst_zip) return 0 ;;
+    *) tar -tvf "${STAGE_PAYLOAD}" 2>/dev/null | cut -c1 ;;
+  esac
+}
+
+# Uncompressed size in bytes when the container reports it; otherwise nothing.
+stage_uncompressed_bytes() {
+  case "${STAGE_KIND}" in
+    zst_zip)
+      unzip -l "${STAGE_PAYLOAD}" 2>/dev/null \
+        | awk '/^ *[0-9]+ +[0-9]+ files?$/ { print $1 }' | tail -n 1
+      ;;
+    tar_zst)
+      zstd -l -v "${STAGE_ARCHIVE}" 2>/dev/null \
+        | awk -F'[()]' '/Decompressed Size:/ { gsub(/[^0-9]/, "", $2); if ($2 != "") print $2 }' \
+        | tail -n 1
+      ;;
+    tgz)
+      gzip -l "${STAGE_ARCHIVE}" 2>/dev/null | awk 'NR == 2 { print $2 }'
+      ;;
+    zip)
+      unzip -l "${STAGE_PAYLOAD}" 2>/dev/null \
+        | awk '/^ *[0-9]+ +[0-9]+ files?$/ { print $1 }' | tail -n 1
+      ;;
+    tar)
+      stat -c '%s' "${STAGE_ARCHIVE}" 2>/dev/null || stat -f '%z' "${STAGE_ARCHIVE}" 2>/dev/null || true
+      ;;
+    *) printf '' ;;
+  esac
+}
+
+stage_check_space() {
+  local bytes free_kb free_bytes payload_bytes want
+  bytes="$(stage_uncompressed_bytes)" || bytes=""
+  if [[ ! "${bytes}" =~ ^[0-9]+$ ]]; then
+    warn "cannot determine the uncompressed size; skipping the free-space check"
+    return 0
+  fi
+  free_kb="$(df -P -k "${STAGE_DEST}" 2>/dev/null | awk 'NR == 2 { print $4 }')"
+  if [[ ! "${free_kb}" =~ ^[0-9]+$ ]]; then
+    warn "cannot read free space for ${STAGE_DEST}; skipping the free-space check"
+    return 0
+  fi
+  free_bytes=$((free_kb * 1024))
+  payload_bytes="$(stat -c '%s' "${STAGE_PAYLOAD}" 2>/dev/null || stat -f '%z' "${STAGE_PAYLOAD}" 2>/dev/null || printf '0')"
+  # The tree, plus room for an unwrapped container when one is required.
+  want="${bytes}"
+  case "${STAGE_KIND}" in
+    zst_zip | tar_zst) want=$((bytes + payload_bytes)) ;;
+  esac
+  printf 'stage: archive expands to %d bytes; %d bytes free on the destination\n' \
+    "${bytes}" "${free_bytes}" >&2
+  if (( free_bytes < want )); then
+    stage_fail "insufficient free space on ${STAGE_DEST}: need about ${want} bytes (tree plus a temporary container), have ${free_bytes}"
+    exit 2
+  fi
+}
+
+stage_run_integrity() {
+  local out="${STAGE_STATE}/tmp/integrity.txt" rc=0
+  "$@" > "${out}" 2>&1 || rc=$?
+  if (( rc != 0 )); then
+    stage_fail "archive integrity check failed (${STAGE_KIND}, exit ${rc}): $(first_line "$(<"${out}")")"
+    exit 1
+  fi
+}
+
+stage_check_encrypted_zip() {
+  local info
+  info="$(unzip -Z -v "${STAGE_PAYLOAD}" 2>&1)" || true
+  if printf '%s\n' "${info}" | grep -qiE 'file security status:[[:space:]]+encrypted|AES|compression method 99|need PK compat'; then
+    stage_fail "archive is encrypted (ZIP encryption or AES); staging cannot read it" \
+      "unlock it first: docs/operations/migration.md, section 'Large encrypted backup: download and unlock'"
+    exit 2
+  fi
+}
+
+# Validate the container and produce STAGE_PAYLOAD (unwrapped when needed).
+stage_prepare_payload() {
+  case "${STAGE_KIND}" in
+    zst_zip)
+      stage_run_integrity zstd -t "${STAGE_ARCHIVE}"
+      STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.zip"
+      zstd -dc "${STAGE_ARCHIVE}" > "${STAGE_PAYLOAD}" || {
+        stage_fail "could not decompress the zstd wrapper: ${STAGE_ARCHIVE}"
+        exit 1
+      }
+      stage_check_encrypted_zip
+      stage_run_integrity unzip -tqq "${STAGE_PAYLOAD}"
+      ;;
+    zip)
+      STAGE_PAYLOAD="${STAGE_ARCHIVE}"
+      stage_check_encrypted_zip
+      stage_run_integrity unzip -tqq "${STAGE_PAYLOAD}"
+      ;;
+    tar_zst)
+      stage_run_integrity zstd -t "${STAGE_ARCHIVE}"
+      STAGE_PAYLOAD="${STAGE_STATE}/tmp/payload.tar"
+      zstd -dc "${STAGE_ARCHIVE}" > "${STAGE_PAYLOAD}" || {
+        stage_fail "could not decompress the zstd wrapper: ${STAGE_ARCHIVE}"
+        exit 1
+      }
+      stage_run_integrity tar -tf "${STAGE_PAYLOAD}"
+      ;;
+    tgz)
+      stage_run_integrity gzip -t "${STAGE_ARCHIVE}"
+      stage_run_integrity tar -tf "${STAGE_ARCHIVE}"
+      ;;
+    txz)
+      stage_run_integrity xz -t "${STAGE_ARCHIVE}"
+      stage_run_integrity tar -tf "${STAGE_ARCHIVE}"
+      ;;
+    tbz)
+      stage_run_integrity bzip2 -t "${STAGE_ARCHIVE}"
+      stage_run_integrity tar -tf "${STAGE_ARCHIVE}"
+      ;;
+    tar)
+      stage_run_integrity tar -tf "${STAGE_PAYLOAD}"
+      ;;
+  esac
+}
+
+# GNU tar recurses into a directory member unless --no-recursion is given,
+# which would make later explicit children "not found". When the option is
+# supported, directory entries are extracted too (keeping their modes). On
+# tar builds without it, directories are created with mkdir and the extraction
+# list contains only non-directories.
+stage_detect_tar_options() {
+  STAGE_TAR_OPTS=()
+  STAGE_INCLUDE_DIRS=0
+  case "${STAGE_KIND}" in
+    zip | zst_zip)
+      STAGE_INCLUDE_DIRS=1
+      ;;
+    *)
+      if tar --help 2>&1 | grep -q -- '--no-recursion'; then
+        STAGE_TAR_OPTS=(--no-recursion)
+        STAGE_INCLUDE_DIRS=1
+      fi
+      ;;
+  esac
+}
+
+# Reject unsafe entries and write the normalized manifest the rest of the run
+# compares against. members.tsv maps each normalized path back to the exact
+# member name the container stores (tar keeps a "./" prefix), and records the
+# entry type so extraction can skip directory members and create them itself.
+stage_build_manifest() {
+  local -a names=() types=() details=()
+  local name norm reason type i=0 unsafe_count=0 count line noun
+  local manifest_tmp="${STAGE_STATE}/manifest.txt.tmp"
+  local members_tmp="${STAGE_STATE}/members.tsv.tmp"
+  local unsafe_file="${STAGE_STATE}/tmp/unsafe.txt"
+
+  : > "${manifest_tmp}"
+  : > "${members_tmp}"
+  : > "${unsafe_file}"
+
+  while IFS= read -r name; do
+    names+=("${name}")
+  done < <(stage_archive_names)
+
+  while IFS= read -r type; do
+    types+=("${type}")
+  done < <(stage_archive_types)
+
+  if [[ "${#names[@]}" -eq 0 ]]; then
+    stage_fail "archive contains no entries: ${STAGE_ARCHIVE}"
+    exit 1
+  fi
+
+  for name in "${names[@]}"; do
+    type="${types[$i]:-}"
+    i=$((i + 1))
+    if [[ -z "${type}" ]]; then
+      # ZIP listings do not provide a type column; a trailing slash is a dir.
+      if [[ "${name}" == */ ]]; then
+        type=d
+      else
+        type=-
+      fi
+    fi
+    case "${type}" in
+      b | c | p | s)
+        stage_fail "unsafe archive entry (special file '${type}'): ${name}"
+        exit 2
+        ;;
+    esac
+
+    norm="$(stage_normalize_name "${name}")"
+    # "./" is the archive root marker, not an entry.
+    [[ -z "${norm}" ]] && continue
+    if reason="$(stage_unsafe_reason "${norm}")"; then
+      unsafe_count=$((unsafe_count + 1))
+      if (( unsafe_count <= 20 )); then
+        printf 'unsafe entry (%s): %s\n' "${reason}" "${name}" >> "${unsafe_file}"
+      fi
+      continue
+    fi
+    printf '%s\n' "${norm}" >> "${manifest_tmp}"
+    printf '%s\t%s\t%s\n' "${norm}" "${name}" "${type}" >> "${members_tmp}"
+  done
+
+  if (( unsafe_count > 0 )); then
+    while IFS= read -r line; do
+      details+=("${line}")
+    done < "${unsafe_file}"
+    noun=entries
+    (( unsafe_count == 1 )) && noun=entry
+    stage_fail "refusing ${unsafe_count} unsafe archive ${noun}" "${details[@]}"
+    exit 2
+  fi
+
+  LC_ALL=C sort -u "${manifest_tmp}" -o "${STAGE_STATE}/manifest.txt"
+  # One mapping per normalized path; first occurrence wins.
+  LC_ALL=C sort -u -k1,1 "${members_tmp}" -o "${STAGE_STATE}/members.tsv"
+  rm -f "${manifest_tmp}" "${members_tmp}" "${unsafe_file}"
+
+  count="$(wc -l < "${STAGE_STATE}/manifest.txt" | tr -d ' ')"
+  if (( count == 0 )); then
+    stage_fail "archive has no safe entries"
+    exit 1
+  fi
+  printf 'stage: validated %d archive entries\n' "${count}" >&2
+}
+
+stage_progress_mode() {
+  [[ -f "${STAGE_STATE}/progress.tsv" ]] || return 0
+  awk -F'\t' '$1 == "# mode" { print $2; exit }' "${STAGE_STATE}/progress.tsv"
+}
+
+# Copy entries that a per-entry run completed before it stopped. Entries in
+# progress.tsv were written only after a successful extraction, so a partially
+# written file from a killed run is never promoted into the tree.
+stage_replay_partial() {
+  local idx name
+  while IFS=$'\t' read -r idx name; do
+    [[ "${idx}" == "# mode" ]] && continue
+    [[ -n "${name}" ]] || continue
+    if [[ -d "${STAGE_WORK}/${name}" && ! -L "${STAGE_WORK}/${name}" ]]; then
+      mkdir -p "${STAGE_TREE}/${name}"
+    elif [[ -e "${STAGE_WORK}/${name}" || -L "${STAGE_WORK}/${name}" ]]; then
+      mkdir -p "$(dirname "${STAGE_TREE}/${name}")"
+      cp -a "${STAGE_WORK}/${name}" "${STAGE_TREE}/${name}"
+    fi
+  done < "${STAGE_STATE}/progress.tsv"
+}
+
+stage_extract() {
+  local norm original kind total already=0 mode
+  mkdir -p "${STAGE_TREE}" "${STAGE_STATE}/tmp"
+
+  if [[ -d "${STAGE_WORK}" ]]; then
+    if [[ -f "${STAGE_STATE}/work.complete" ]]; then
+      printf 'stage: recovering the last extraction batch\n' >&2
+      cp -a "${STAGE_WORK}/." "${STAGE_TREE}/" || {
+        stage_fail "could not move extracted entries into ${STAGE_TREE}"
+        exit 1
+      }
+    elif [[ "$(stage_progress_mode)" == per-entry ]]; then
+      printf 'stage: recovering entries completed before the interruption\n' >&2
+      stage_replay_partial
+    fi
+    rm -rf "${STAGE_WORK}"
+    rm -f "${STAGE_STATE}/work.complete"
+  fi
+
+  STAGE_REMAINING_NORM=()
+  STAGE_REMAINING_ORIG=()
+  while IFS=$'\t' read -r norm original kind; do
+    [[ -n "${norm}" ]] || continue
+    if [[ "${kind}" == d ]]; then
+      if (( STAGE_INCLUDE_DIRS )); then
+        if [[ -d "${STAGE_TREE}/${norm}" ]]; then
+          already=$((already + 1))
+        else
+          STAGE_REMAINING_NORM+=("${norm}")
+          STAGE_REMAINING_ORIG+=("${original}")
+        fi
+      else
+        mkdir -p "${STAGE_TREE}/${norm}" || {
+          stage_fail "could not create directory: ${STAGE_TREE}/${norm}"
+          exit 1
+        }
+        already=$((already + 1))
+      fi
+    elif [[ -e "${STAGE_TREE}/${norm}" || -L "${STAGE_TREE}/${norm}" ]]; then
+      already=$((already + 1))
+    else
+      STAGE_REMAINING_NORM+=("${norm}")
+      STAGE_REMAINING_ORIG+=("${original}")
+    fi
+  done < "${STAGE_STATE}/members.tsv"
+
+  total="$(wc -l < "${STAGE_STATE}/manifest.txt" | tr -d ' ')"
+  printf 'stage: %d of %d entries already present; %d to extract\n' \
+    "${already}" "${total}" "${#STAGE_REMAINING_ORIG[@]}" >&2
+
+  if [[ "${#STAGE_REMAINING_ORIG[@]}" -eq 0 ]]; then
+    stage_write_status extracted
+    return 0
+  fi
+
+  mkdir -p "${STAGE_WORK}"
+  if [[ -n "${DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES:-}" || -n "${DOTFILES_MIGRATE_THROTTLE_MS:-}" ]]; then
+    mode=per-entry
+  else
+    mode=bulk
+  fi
+  : > "${STAGE_STATE}/progress.tsv"
+  printf '# mode\t%s\n' "${mode}" > "${STAGE_STATE}/progress.tsv"
+
+  if [[ "${mode}" == per-entry ]]; then
+    stage_extract_per_entry
+  else
+    stage_extract_bulk
+  fi
+
+  : > "${STAGE_STATE}/work.complete"
+  cp -a "${STAGE_WORK}/." "${STAGE_TREE}/" || {
+    stage_fail "could not move extracted entries into ${STAGE_TREE}"
+    exit 1
+  }
+  rm -rf "${STAGE_WORK}"
+  rm -f "${STAGE_STATE}/work.complete"
+  stage_write_status extracted
+}
+
+stage_extract_per_entry() {
+  local entry original index count=0 rc stop throttle one_list="${STAGE_STATE}/tmp/entry.txt"
+  local total="${#STAGE_REMAINING_ORIG[@]}"
+  stop="${DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES:-0}"
+  throttle="${DOTFILES_MIGRATE_THROTTLE_MS:-0}"
+
+  for index in "${!STAGE_REMAINING_ORIG[@]}"; do
+    original="${STAGE_REMAINING_ORIG[$index]}"
+    entry="${STAGE_REMAINING_NORM[$index]}"
+    count=$((count + 1))
+    rc=0
+    case "${STAGE_KIND}" in
+      zip | zst_zip)
+        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "${original}" >/dev/null 2>&1 || rc=$?
+        ;;
+      *)
+        printf '%s\n' "${original}" > "${one_list}"
+        tar "${STAGE_TAR_OPTS[@]}" -xf "${STAGE_PAYLOAD}" -C "${STAGE_WORK}" -T "${one_list}" >/dev/null 2>&1 || rc=$?
+        ;;
+    esac
+    if (( rc != 0 )); then
+      stage_fail "extraction failed for entry: ${original}" "archive: ${STAGE_ARCHIVE}" "exit: ${rc}"
+      exit 1
+    fi
+    printf '%d\t%s\n' "${count}" "${entry}" >> "${STAGE_STATE}/progress.tsv"
+    printf 'stage: [%d/%d] %s\n' "${count}" "${total}" "${entry}" >&2
+
+    if [[ "${throttle}" =~ ^[0-9]+$ ]] && (( throttle > 0 )); then
+      sleep "$(awk -v ms="${throttle}" 'BEGIN { printf "%.3f", ms / 1000 }')"
+    fi
+    if [[ "${stop}" =~ ^[0-9]+$ ]] && (( stop > 0 && count >= stop )); then
+      stage_fail "extraction interrupted after ${count} entries (test seam)"
+      exit 1
+    fi
+  done
+}
+
+stage_extract_bulk() {
+  local entry line count=0 start=0 end=0 index=0 total="${#STAGE_REMAINING_ORIG[@]}" rc=0
+  local list="${STAGE_STATE}/tmp/entries.txt"
+  local -a chunk=() pipe_rc=()
+
+  printf '%s\n' "${STAGE_REMAINING_ORIG[@]}" > "${list}"
+
+  case "${STAGE_KIND}" in
+    zip | zst_zip)
+      while (( start < total )); do
+        end=$((start + 100))
+        (( end > total )) && end=$total
+        chunk=("${STAGE_REMAINING_ORIG[@]:start:end-start}")
+        rc=0
+        unzip -o -qq "${STAGE_PAYLOAD}" -d "${STAGE_WORK}" "${chunk[@]}" >/dev/null 2>&1 || rc=$?
+        if (( rc != 0 )); then
+          stage_fail "extraction failed (unzip exit ${rc})"
+          exit 1
+        fi
+        for entry in "${chunk[@]}"; do
+          count=$((count + 1))
+          printf '%d\t%s\n' "${count}" "${STAGE_REMAINING_NORM[$index]}" >> "${STAGE_STATE}/progress.tsv"
+          index=$((index + 1))
+        done
+        printf 'stage: [%d/%d] extracted a zip chunk\n' "${end}" "${total}" >&2
+        start=$end
+      done
+      ;;
+    *)
+      set +e
+      tar "${STAGE_TAR_OPTS[@]}" -xvf "${STAGE_PAYLOAD}" -C "${STAGE_WORK}" -T "${list}" 2>&1 \
+        | while IFS= read -r line; do
+            count=$((count + 1))
+            printf '%d\t%s\n' "${count}" "${line}" >> "${STAGE_STATE}/progress.tsv"
+            printf 'stage: [%d/%d] %s\n' "${count}" "${total}" "${line}" >&2
+          done
+      pipe_rc=("${PIPESTATUS[@]}")
+      set -e
+      if (( pipe_rc[0] != 0 )); then
+        stage_fail "extraction failed (tar exit ${pipe_rc[0]})"
+        exit 1
+      fi
+      ;;
+  esac
+}
+
+# Compare the tree with the manifest captured from the archive listing. Dirs
+# that the archive implied but did not list are allowed; unexpected non-dirs
+# and missing entries are not.
+stage_verify() {
+  local manifest="${STAGE_STATE}/manifest.txt"
+  local actual_all="${STAGE_STATE}/tmp/actual-all.txt"
+  local actual_nondirs="${STAGE_STATE}/tmp/actual-nondirs.txt"
+  local missing extras total line
+  local -a details=()
+
+  ( cd "${STAGE_TREE}" && find . -mindepth 1 -print ) 2>/dev/null \
+    | sed 's#^\./##' | LC_ALL=C sort > "${actual_all}" || {
+    stage_fail "could not enumerate ${STAGE_TREE}"
+    exit 1
+  }
+  ( cd "${STAGE_TREE}" && find . -mindepth 1 ! -type d -print ) 2>/dev/null \
+    | sed 's#^\./##' | LC_ALL=C sort > "${actual_nondirs}" || true
+
+  missing="$(LC_ALL=C comm -23 "${manifest}" "${actual_all}")"
+  extras="$(LC_ALL=C comm -13 "${manifest}" "${actual_nondirs}")"
+
+  total="$(wc -l < "${manifest}" | tr -d ' ')"
+
+  if [[ -n "${missing}" || -n "${extras}" ]]; then
+    details+=("staged tree: ${STAGE_TREE}")
+    details+=("manifest entries: ${total}")
+    if [[ -n "${missing}" ]]; then
+      details+=("missing entries (first 20):")
+      while IFS= read -r line; do
+        details+=("  ${line}")
+      done < <(printf '%s\n' "${missing}" | head -n 20)
+    fi
+    if [[ -n "${extras}" ]]; then
+      details+=("unexpected entries (first 20):")
+      while IFS= read -r line; do
+        details+=("  ${line}")
+      done < <(printf '%s\n' "${extras}" | head -n 20)
+    fi
+    stage_fail "staged tree does not match the archive manifest" "${details[@]}"
+    exit 1
+  fi
+
+  rm -f "${STAGE_STATE}/error.txt"
+  stage_write_status validated
+  log "stage: validated ${total} entries in ${STAGE_TREE}"
+  log "stage: status=validated (state: ${STAGE_STATE})"
+}
+
+cmd_stage() {
+  local archive="" dest="" resume=0 force=0
+  local status existing_digest digest reset=0 home_real dest_prefix dest_real
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --resume) resume=1 ;;
+      --force) force=1 ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          if [[ -z "${archive}" ]]; then
+            archive="$1"
+          elif [[ -z "${dest}" ]]; then
+            dest="$1"
+          else
+            die 1 "unexpected argument: $1"
+          fi
+          shift
+        done
+        break
+        ;;
+      -*)
+        die 1 "unknown option: $1"
+        ;;
+      *)
+        if [[ -z "${archive}" ]]; then
+          archive="$1"
+        elif [[ -z "${dest}" ]]; then
+          dest="$1"
+        else
+          die 1 "unexpected argument: $1"
+        fi
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${archive}" && -n "${dest}" ]] \
+    || die 1 "usage: ${PROG} stage <archive> <dest> [--resume] [--force]"
+  [[ -f "${archive}" ]] || die 1 "archive not found: ${archive}"
+  [[ -r "${archive}" ]] || die 1 "archive not readable: ${archive}"
+
+  dest_real="$(cd "${dest}" 2>/dev/null && pwd -P)" || dest_real=""
+  if [[ -z "${dest_real}" ]]; then
+    mkdir -p -- "${dest}" || die 1 "cannot create destination: ${dest}"
+    dest_real="$(cd "${dest}" && pwd -P)" || die 1 "cannot resolve destination: ${dest}"
+  fi
+  dest="${dest_real}"
+
+  home_real="$(cd "${HOME}" && pwd -P)" || die 1 "cannot resolve \$HOME"
+  dest_prefix="${dest%/}/"
+  if [[ "${dest}" == "${home_real}" || "${home_real}" == "${dest_prefix}"* ]]; then
+    die 2 "refusing to stage in ${dest}: it is \$HOME or a parent of \$HOME; choose a subdirectory such as \$HOME/migration/staging"
+  fi
+
+  STAGE_STATE="${dest}/.dotfiles-migrate"
+  STAGE_TREE="${dest}/tree"
+  STAGE_WORK="${STAGE_STATE}/extract.tmp"
+  STAGE_ARCHIVE="${archive}"
+  STAGE_DEST="${dest}"
+  STAGE_PAYLOAD="${archive}"
+  STAGE_KIND="$(stage_archive_kind "${archive}")"
+  if [[ "${STAGE_KIND}" == unknown ]]; then
+    die 1 "unsupported archive type: ${archive} (expected .tar, .tar.gz, .tar.zst, .zip, or .zip.zst)"
+  fi
+
+  digest="$(stage_sha256 "${archive}")"
+
+  status="$(stage_status)"
+  if [[ -d "${STAGE_STATE}" ]]; then
+    existing_digest=""
+    if [[ -f "${STAGE_STATE}/archive.sha256" ]]; then
+      existing_digest="$(tr -d '[:space:]' < "${STAGE_STATE}/archive.sha256")"
+    fi
+    if [[ -z "${existing_digest}" ]]; then
+      if (( force )); then
+        reset=1
+      else
+        die 2 "destination has staging state without an archive digest; pass --force to reset"
+      fi
+    elif [[ "${existing_digest}" != "${digest}" ]]; then
+      if (( force )); then
+        reset=1
+      else
+        die 2 "destination was staged from a different archive (digest ${existing_digest:0:12}...); pass --force to replace it"
+      fi
+    elif [[ "${status}" == validated ]]; then
+      if (( force )); then
+        reset=1
+      else
+        die 2 "destination is already validated; pass --force to stage again"
+      fi
+    elif [[ "${status}" == started || "${status}" == extracted || "${status}" == failed ]]; then
+      if (( force )); then
+        reset=1
+      elif (( resume )); then
+        :
+      else
+        die 2 "destination has an unfinished stage (status ${status}); re-run with --resume or --force"
+      fi
+    elif [[ "${status}" == none || -z "${status}" ]]; then
+      reset=1
+    else
+      die 2 "destination has an unknown staging status '${status}'; pass --force to reset"
+    fi
+  else
+    reset=1
+  fi
+
+  if (( reset )); then
+    rm -rf -- "${STAGE_TREE}" "${STAGE_STATE}" 2>/dev/null || true
+    mkdir -p "${STAGE_STATE}/tmp" || die 1 "could not create ${STAGE_STATE}"
+    printf '%s\n' "${digest}" > "${STAGE_STATE}/archive.sha256"
+    stage_write_status started
+  else
+    rm -rf "${STAGE_STATE}/tmp"
+    mkdir -p "${STAGE_STATE}/tmp" || die 1 "could not create ${STAGE_STATE}/tmp"
+    rm -f "${STAGE_STATE}/error.txt"
+    stage_write_status started
+  fi
+
+  printf 'stage: archive=%s\n' "${archive}" >&2
+  printf 'stage: destination=%s\n' "${dest}" >&2
+
+  # Test-only seam: inert unless DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION
+  # is set. It records the same failure state a real interruption would.
+  case "${DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION:-}" in
+    '' | 0) ;;
+    *)
+      stage_fail "validation interrupted (test seam); no tree was written"
+      exit 1
+      ;;
+  esac
+
+  require_cmd tar
+  case "${STAGE_KIND}" in
+    zst_zip | tar_zst) require_cmd zstd ;;
+    zip) require_cmd unzip ;;
+    tgz) require_cmd gzip ;;
+    txz) require_cmd xz ;;
+    tbz) require_cmd bzip2 ;;
+  esac
+
+  stage_prepare_payload
+  stage_detect_tar_options
+  stage_build_manifest
+  stage_check_space
+  stage_extract
+  stage_verify
+}
+
 main() {
   [[ "$#" -gt 0 ]] || {
     usage >&2
@@ -849,7 +1602,8 @@ main() {
   case "${command}" in
     gpg-restore) cmd_gpg_restore "$@" ;;
     verify) cmd_verify "$@" ;;
-    stage | rebase-links | inventory | merge-report)
+    stage) cmd_stage "$@" ;;
+    rebase-links | inventory | merge-report)
       warn "${command}: not implemented in this build"
       exit 3
       ;;
