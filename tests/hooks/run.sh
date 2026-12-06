@@ -10,9 +10,9 @@
 # Stubs on PATH:
 #   git     - records every argv and emulates `git clone` (or fails on demand)
 #   chezmoi - records every argv
-#   timeout - records every argv and execs the command (so bounding is asserted
-#             without sleeping). TIMEOUT_STUB_MODE=enforce applies the recorded
-#             duration and exits 124, for the external recovery clone.
+#   timeout - records every argv and execs the command (so the recorded bound
+#             is asserted without sleeping). The hung-clone case uses the real
+#             GNU timeout instead, so a surviving transport helper is visible.
 #   mise    - records every argv, serves a `ls --missing` fixture, can fail that
 #             listing, fails the whole install (always or once) or named tools
 #             on demand, and can sleep so the portable bound terminates it
@@ -168,7 +168,7 @@ clone_dest() {
 if [ "${1:-}" = "clone" ]; then
   dest="$(clone_dest "$@")"
   case "${GIT_STUB_MODE:-ok}" in
-    partial|hang)
+    partial|hang|helper-hang)
       if [ -n "$dest" ]; then
         mkdir -p "$dest/.git"
         printf 'partial\n' >"$dest/.git/HEAD"
@@ -176,6 +176,16 @@ if [ "${1:-}" = "clone" ]; then
       fi
       if [ "${GIT_STUB_MODE}" = "hang" ]; then
         sleep 30
+      fi
+      # A transport helper that ignores TERM and holds the inherited stdout.
+      # GNU timeout --foreground does not signal this process; the hook has to.
+      if [ "${GIT_STUB_MODE}" = "helper-hang" ]; then
+        (
+          trap '' TERM
+          printf '%s\n' "$$" >"${GIT_STUB_HELPER_PID:?GIT_STUB_HELPER_PID unset}"
+          sleep 45
+        ) &
+        wait
       fi
       printf 'fatal: stub clone failure\n' >&2
       exit 1
@@ -205,29 +215,7 @@ while :; do
     *) break ;;
   esac
 done
-seconds="${1:-0}"
 shift || true
-if [ "${TIMEOUT_STUB_MODE:-exec}" = "enforce" ]; then
-  if command -v setsid >/dev/null 2>&1; then
-    setsid "$@" &
-  else
-    "$@" &
-  fi
-  pid=$!
-  started=$SECONDS
-  while kill -0 "$pid" 2>/dev/null; do
-    if [ $((SECONDS - started)) -ge "$seconds" ]; then
-      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-      sleep 1
-      kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      exit 124
-    fi
-    sleep 1
-  done
-  wait "$pid"
-  exit $?
-fi
 exec "$@"
 STUB
 
@@ -319,8 +307,8 @@ new_case() { # new_case <name>; sets CASE_DIR CASE_HOME CASE_SRC CASE_LOG
   : >"$CASE_LOG/chezmoi.log"
   : >"$CASE_LOG/timeout.log"
   CASE_GIT_MODE=ok
-  CASE_TIMEOUT_MODE="exec"
   CASE_CLONE_TIMEOUT=""
+  CASE_HELPER_PID=""
   CASE_PATH=""
   CASE_HOOK_RC=0
   CASE_OUT=""
@@ -356,7 +344,7 @@ run_hook() {
       GIT_STUB_MODE="$CASE_GIT_MODE" \
       CHEZMOI_STUB_LOG="$CASE_LOG/chezmoi.log" \
       TIMEOUT_STUB_LOG="$CASE_LOG/timeout.log" \
-      TIMEOUT_STUB_MODE="${CASE_TIMEOUT_MODE:-exec}" \
+      GIT_STUB_HELPER_PID="${CASE_HELPER_PID:-}" \
       DOTFILES_EXTERNAL_CLONE_TIMEOUT="${CASE_CLONE_TIMEOUT:-}" \
       bash "$RENDERED" 2>&1
   )"
@@ -474,7 +462,7 @@ case_empty_dir() {
   [ -f "$target/stub-content" ] || CASE_ERR+="; clone contents were not placed in the existing directory"
   [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; temporary clone directory was left behind"
   expect_log "$CASE_LOG/timeout.log" \
-    '^--foreground --kill-after=10s --signal=TERM 300 git clone --depth 1 ' \
+    '^--foreground --kill-after=10s --signal=TERM 300 bash -c .* git clone --depth 1 ' \
     'recovery clone was not bounded with timeout --foreground'
   [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
 }
@@ -513,6 +501,22 @@ externals_bin_without_timeout() {
     fi
   done
   ln -sf "$STUB_BIN/git" "$dir/git"
+  printf '%s\n' "$dir"
+}
+
+# Same tools plus the real GNU timeout, so the hung-clone case cannot be
+# masked by a stub that kills a process group on its own.
+externals_bin_with_real_timeout() {
+  local dir timeout_bin setsid_bin tr_bin
+  dir="$(externals_bin_without_timeout)"
+  timeout_bin="$(command -v timeout)"
+  setsid_bin="$(command -v setsid 2>/dev/null || true)"
+  tr_bin="$(command -v tr)"
+  ln -sf "$timeout_bin" "$dir/timeout"
+  ln -sf "$tr_bin" "$dir/tr"
+  if [ -n "$setsid_bin" ]; then
+    ln -sf "$setsid_bin" "$dir/setsid"
+  fi
   printf '%s\n' "$dir"
 }
 
@@ -582,7 +586,7 @@ case_clone_timeout_invalid() {
 
   [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
   expect_log "$CASE_LOG/timeout.log" \
-    '^--foreground --kill-after=10s --signal=TERM 300 git clone --depth 1 ' \
+    '^--foreground --kill-after=10s --signal=TERM 300 bash -c .* git clone --depth 1 ' \
     'a non-numeric bound did not fall back to 300s'
   [ -d "$target/.git" ] || CASE_ERR+="; clone did not produce a checkout"
 }
@@ -614,16 +618,20 @@ case_clone_partial_cleanup() {
   [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
 }
 
-# --- case: a hung clone is bounded, then only the partial directory is removed
+# --- case: real timeout stops a helper that ignores TERM and holds stdout ---
+# GNU timeout --foreground signals only its direct child. A transport helper
+# that ignores TERM and keeps the output pipe open used to stall the caller
+# for the helper's whole sleep. This case uses the real timeout binary.
 case_clone_timeout() {
   new_case clone_timeout
   write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
-  local target started elapsed
+  local target started elapsed helper
   target="$(target_path '.config/opencode')"
   mkdir -p "$target"
-  CASE_GIT_MODE=hang
-  CASE_TIMEOUT_MODE=enforce
+  CASE_GIT_MODE="helper-hang"
+  CASE_HELPER_PID="$CASE_LOG/helper.pid"
   CASE_CLONE_TIMEOUT=1
+  CASE_PATH="$(externals_bin_with_real_timeout)"
   started=$SECONDS
 
   run_hook
@@ -639,9 +647,12 @@ case_clone_timeout() {
   [ -d "$target" ] || CASE_ERR+="; pre-existing directory was removed"
   [ -z "$(ls -A "$target")" ] || CASE_ERR+="; partial clone contents landed in the pre-existing directory"
   [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; partial clone directory survived the timeout"
-  expect_log "$CASE_LOG/timeout.log" \
-    '^--foreground --kill-after=10s --signal=TERM 1 git clone --depth 1 ' \
-    'timeout was not invoked with --foreground and the override'
+  [ -s "$CASE_LOG/helper.pid" ] || CASE_ERR+="; transport helper pid was not recorded"
+  helper="$(tr -d '[:space:]' <"$CASE_LOG/helper.pid")"
+  if [ -n "$helper" ] && kill -0 "$helper" 2>/dev/null; then
+    CASE_ERR+="; transport helper $helper was still running"
+    kill -KILL "$helper" 2>/dev/null || true
+  fi
   [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
 }
 

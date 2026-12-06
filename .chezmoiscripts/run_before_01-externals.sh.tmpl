@@ -36,9 +36,13 @@
 #                        clone it here and let apply's pull succeed. The clone
 #                        replays that external's `.clone` args (OpenCode is
 #                        `--depth 1`); an external with none still gets
-#                        `--depth 1`. It runs under `timeout --foreground`
-#                        (300s, or DOTFILES_EXTERNAL_CLONE_TIMEOUT) when
-#                        `timeout` exists, and unbounded when it does not.
+#                        `--depth 1`. It runs in its own session under
+#                        `timeout --foreground` (300s, or
+#                        DOTFILES_EXTERNAL_CLONE_TIMEOUT). `--foreground` lets a
+#                        TTY prompt through; the session is still killed as a
+#                        group, so a transport helper cannot outlive the bound
+#                        and hold apply's output pipe. Hosts without `timeout`
+#                        run the clone unbounded.
 #     other content   -> stop BEFORE apply can prompt, and touch nothing.
 #     symlinked path  -> stop before writing anything: a target reached through
 #                        an existing symlink component (the target itself
@@ -273,9 +277,12 @@ fi
 
 # Recovery clone bound. GNU `timeout --foreground` stops a stalled clone
 # (default 300s; DOTFILES_EXTERNAL_CLONE_TIMEOUT overrides, in seconds).
-# `--foreground` keeps the clone in the foreground process group so a TTY
-# prompt is not stopped by SIGTTIN. `--kill-after` ends a clone that ignores
-# TERM. Hosts without `timeout` (stock macOS) run the clone unbounded.
+# `--foreground` keeps the waiter in the foreground process group so a TTY
+# prompt is not stopped by SIGTTIN, and it does not signal the clone's
+# children. The clone therefore runs in its own session, and on TERM that
+# session is killed as a group (then KILL) so a transport helper cannot keep
+# the output pipe open. Hosts without `timeout` (stock macOS) run the clone
+# unbounded.
 CLONE_TIMEOUT="${DOTFILES_EXTERNAL_CLONE_TIMEOUT:-300}"
 case "$CLONE_TIMEOUT" in
   '' | *[!0-9]*) CLONE_TIMEOUT=300 ;;
@@ -380,6 +387,64 @@ report_clone_failure() { # report_clone_failure <rc> <target> <url> <stage> <rem
   fi
 }
 
+# Kill a clone session. TERM first, then KILL, so a helper that ignores TERM
+# (git-remote-https stuck in a read) still exits and closes the output pipe.
+stop_clone_tree() { # stop_clone_tree <leader>
+  local leader="$1" grace=0
+  case "$leader" in
+    '' | *[!0-9]* | 0 | 1) return 0 ;;
+  esac
+  if [ "$leader" -eq "$$" ]; then
+    return 0
+  fi
+  kill -TERM -- "-$leader" 2>/dev/null || kill -TERM "$leader" 2>/dev/null || true
+  while { kill -0 -- "-$leader" 2>/dev/null || kill -0 "$leader" 2>/dev/null; } && [ "$grace" -lt 2 ]; do
+    sleep 1
+    grace=$((grace + 1))
+  done
+  if kill -0 -- "-$leader" 2>/dev/null || kill -0 "$leader" 2>/dev/null; then
+    kill -KILL -- "-$leader" 2>/dev/null || kill -KILL "$leader" 2>/dev/null || true
+  fi
+  wait "$leader" 2>/dev/null || true
+}
+
+# Parent of the clone. timeout --foreground signals this process only, so the
+# trap has to tear down the session the clone and its helpers share.
+# Invoked as `bash -c clone_in_group` under timeout, so the call is indirect.
+# shellcheck disable=SC2317
+clone_in_group() { # clone_in_group <pidfile> <command...>
+  local pidfile="$1" leader="" rc=0 had_m=0
+  shift
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$@" &
+  else
+    case $- in *m*) had_m=1 ;; esac
+    [ "$had_m" -eq 1 ] || set -m
+    "$@" &
+    [ "$had_m" -eq 1 ] || set +m
+  fi
+  leader=$!
+  printf '%s\n' "$leader" >"$pidfile"
+  trap 'stop_clone_tree "$leader"; exit 124' TERM INT
+  wait "$leader" || rc=$?
+  trap - TERM INT
+  exit "$rc"
+}
+
+# If kill-after destroyed the wrapper before its trap finished, the recorded
+# session leader is still this hook's responsibility.
+reap_clone_leader() { # reap_clone_leader <pidfile>
+  local pidfile="$1" leader=""
+  [ -f "$pidfile" ] || return 0
+  leader="$(tr -d '[:space:]' <"$pidfile")"
+  [ -n "$leader" ] || return 0
+  if kill -0 "$leader" 2>/dev/null || kill -0 -- "-$leader" 2>/dev/null; then
+    stop_clone_tree "$leader"
+  fi
+}
+
+export -f stop_clone_tree clone_in_group
+
 # Clone into a directory this hook creates, then move the checkout into the
 # pre-existing empty target. A timeout or failure deletes only that temporary
 # directory.
@@ -391,7 +456,7 @@ recover_empty_checkout() { # recover_empty_checkout <target> <url> [clone args..
   if [ "$#" -gt 0 ]; then
     clone_args=("$@")
   fi
-  local parent stage rc=0 removed=0
+  local parent stage pidfile="" rc=0 removed=0
   if [ "${#clone_args[@]}" -eq 0 ]; then
     clone_args=(--depth 1)
   fi
@@ -403,8 +468,16 @@ recover_empty_checkout() { # recover_empty_checkout <target> <url> [clone args..
   }
   log "RECOVER: cloning external $target into its existing empty directory"
   if [ -n "$TIMEOUT_CMD" ]; then
+    pidfile="$(mktemp "$parent/.dotfiles-external-clone-pid.XXXXXX")" || {
+      remove_partial_clone "$stage" "$target" || true
+      log "ERROR: cannot record the clone process for external $target"
+      exit 1
+    }
     "$TIMEOUT_CMD" --foreground --kill-after=10s --signal=TERM "$CLONE_TIMEOUT" \
+      bash -c 'clone_in_group "$@"' bash "$pidfile" \
       git clone "${clone_args[@]}" "$url" "$stage" || rc=$?
+    reap_clone_leader "$pidfile"
+    rm -f -- "$pidfile"
   else
     git clone "${clone_args[@]}" "$url" "$stage" || rc=$?
   fi
