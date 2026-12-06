@@ -101,13 +101,13 @@ read_externals() {
       return substr(line, 1, quote - 1)
     }
     function header_key(line,   q) {
-      sub(/^[[:space:]]*\[\"/, "", line)
+      sub(/^[[:space:]]*\["/, "", line)
       q = index(line, "\"")
       if (q == 0) return ""
       return substr(line, 1, q - 1)
     }
     function header_suffix(line,   q, rest) {
-      sub(/^[[:space:]]*\[\"/, "", line)
+      sub(/^[[:space:]]*\["/, "", line)
       q = index(line, "\"")
       if (q == 0) return "?"
       rest = substr(line, q + 1)
