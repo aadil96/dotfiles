@@ -10,8 +10,9 @@
 # Stubs on PATH:
 #   git     - records every argv and emulates `git clone` (or fails on demand)
 #   chezmoi - records every argv
-#   timeout - records every argv and execs the command (so bounding is asserted
-#             without sleeping)
+#   timeout - records every argv and execs the command (so the recorded bound
+#             is asserted without sleeping). The hung-clone case uses the real
+#             GNU timeout instead, so a surviving transport helper is visible.
 #   mise    - records every argv, serves a `ls --missing` fixture, can fail that
 #             listing, fails the whole install (always or once) or named tools
 #             on demand, and can sleep so the portable bound terminates it
@@ -135,10 +136,66 @@ fi
 if [ "${GIT_STUB_MODE:-ok}" = "noop" ]; then
   exit 0
 fi
-if [ "${1:-}" = "clone" ] && [ -n "${3:-}" ]; then
-  mkdir -p "$3/.git"
-  printf 'ref: refs/heads/main\n' >"$3/.git/HEAD"
-  printf 'stub clone\n' >"$3/stub-content"
+
+# Destination is the last positional operand. Option values such as the number
+# after --depth are not positionals, so `clone --depth 1 URL dir` lands on dir.
+clone_dest() {
+  local prev="" arg dest="" n=0
+  for arg in "$@"; do
+    if [ "$prev" = "value" ]; then
+      prev=""
+      continue
+    fi
+    case "$arg" in
+      --depth|--branch|--origin|--reference|--separate-git-dir|--template|--config|-b|-o|-c)
+        prev=value
+        ;;
+      --)
+        prev=""
+        ;;
+      --*=*) ;;
+      -*) ;;
+      *)
+        n=$((n + 1))
+        dest="$arg"
+        ;;
+    esac
+  done
+  [ "$n" -ge 2 ] || return 0
+  printf '%s\n' "$dest"
+}
+
+if [ "${1:-}" = "clone" ]; then
+  dest="$(clone_dest "$@")"
+  case "${GIT_STUB_MODE:-ok}" in
+    partial|hang|helper-hang)
+      if [ -n "$dest" ]; then
+        mkdir -p "$dest/.git"
+        printf 'partial\n' >"$dest/.git/HEAD"
+        printf 'partial\n' >"$dest/partial.txt"
+      fi
+      if [ "${GIT_STUB_MODE}" = "hang" ]; then
+        sleep 30
+      fi
+      # A transport helper that ignores TERM and holds the inherited stdout.
+      # GNU timeout --foreground does not signal this process; the hook has to.
+      if [ "${GIT_STUB_MODE}" = "helper-hang" ]; then
+        (
+          trap '' TERM
+          printf '%s\n' "$$" >"${GIT_STUB_HELPER_PID:?GIT_STUB_HELPER_PID unset}"
+          sleep 45
+        ) &
+        wait
+      fi
+      printf 'fatal: stub clone failure\n' >&2
+      exit 1
+      ;;
+  esac
+  if [ -n "$dest" ]; then
+    mkdir -p "$dest/.git"
+    printf 'ref: refs/heads/main\n' >"$dest/.git/HEAD"
+    printf 'stub clone\n' >"$dest/stub-content"
+  fi
 fi
 exit 0
 STUB
@@ -152,10 +209,13 @@ STUB
 cat >"$STUB_BIN/timeout" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"${TIMEOUT_STUB_LOG:?TIMEOUT_STUB_LOG unset}"
-while [ "${1:-}" = "--kill-after=10s" ] || [ "${1:-}" = "--signal=TERM" ]; do
-  shift
+while :; do
+  case "${1:-}" in
+    --foreground|--kill-after=10s|--signal=TERM) shift ;;
+    *) break ;;
+  esac
 done
-shift
+shift || true
 exec "$@"
 STUB
 
@@ -245,7 +305,11 @@ new_case() { # new_case <name>; sets CASE_DIR CASE_HOME CASE_SRC CASE_LOG
   mkdir -p "$CASE_HOME" "$CASE_SRC" "$CASE_LOG"
   : >"$CASE_LOG/git.log"
   : >"$CASE_LOG/chezmoi.log"
+  : >"$CASE_LOG/timeout.log"
   CASE_GIT_MODE=ok
+  CASE_CLONE_TIMEOUT=""
+  CASE_HELPER_PID=""
+  CASE_PATH=""
   CASE_HOOK_RC=0
   CASE_OUT=""
 }
@@ -268,19 +332,28 @@ write_external() {
 }
 
 run_hook() {
+  local path="${CASE_PATH:-$STUB_BIN:$PATH}"
   CASE_OUT="$(
     env -i \
       HOME="$CASE_HOME" \
-      PATH="$STUB_BIN:$PATH" \
+      PATH="$path" \
       CHEZMOI_DEST_DIR="$CASE_HOME" \
       CHEZMOI_SOURCE_DIR="$CASE_SRC" \
       CHEZMOI_EXECUTABLE="$STUB_BIN/chezmoi" \
       GIT_STUB_LOG="$CASE_LOG/git.log" \
       GIT_STUB_MODE="$CASE_GIT_MODE" \
       CHEZMOI_STUB_LOG="$CASE_LOG/chezmoi.log" \
+      TIMEOUT_STUB_LOG="$CASE_LOG/timeout.log" \
+      GIT_STUB_HELPER_PID="${CASE_HELPER_PID:-}" \
+      DOTFILES_EXTERNAL_CLONE_TIMEOUT="${CASE_CLONE_TIMEOUT:-}" \
       bash "$RENDERED" 2>&1
   )"
   CASE_HOOK_RC=$?
+}
+
+# Temporary clone directories the hook creates under a tree.
+stage_dirs() { # stage_dirs <root>
+  find "$1" -name '.dotfiles-external-clone.*' -print 2>/dev/null || true
 }
 
 count_calls() { # count_calls <logfile>
@@ -378,8 +451,19 @@ case_empty_dir() {
   expect_contains "$CASE_OUT" 'RECOVER:' 'RECOVER message missing'
   [ "$(git_calls)" -eq 1 ] || CASE_ERR+="; git calls $(git_calls) (want 1)"
   expect_contains "$(cat "$CASE_LOG/git.log" 2>/dev/null)" \
-    "clone https://example.invalid/opencode-config.git $target" 'git clone argv wrong'
+    "clone --depth 1 https://example.invalid/opencode-config.git " 'git clone was not shallow'
+  case "$(cat "$CASE_LOG/git.log")" in
+    *"--ff-only"*) CASE_ERR+="; pull args were replayed as clone args" ;;
+  esac
+  # Configured clone args are replayed once, not appended to a second --depth.
+  [ "$(grep -o -- '--depth' "$CASE_LOG/git.log" | wc -l | tr -d ' ')" -eq 1 ] ||
+    CASE_ERR+="; --depth was not replayed exactly once"
   [ -d "$target/.git" ] || CASE_ERR+="; clone did not produce a checkout"
+  [ -f "$target/stub-content" ] || CASE_ERR+="; clone contents were not placed in the existing directory"
+  [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; temporary clone directory was left behind"
+  expect_log "$CASE_LOG/timeout.log" \
+    '^--foreground --kill-after=10s --signal=TERM 300 bash -c .* git clone --depth 1 ' \
+    'recovery clone was not bounded with timeout --foreground'
   [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
 }
 
@@ -398,7 +482,198 @@ case_clone_failure() {
   expect_contains "$CASE_OUT" 'git clone failed' 'clone failure message missing'
   expect_contains "$CASE_OUT" "$target" 'message does not name the path'
   expect_contains "$CASE_OUT" 'https://example.invalid/opencode-config.git' 'url not named'
+  expect_contains "$CASE_OUT" 'left in place' 'pre-existing directory was not reported as kept'
+  [ -d "$target" ] || CASE_ERR+="; pre-existing directory was removed"
+  [ -z "$(ls -A "$target")" ] || CASE_ERR+="; pre-existing directory was filled"
+  [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; partial clone directory was left behind"
   [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
+}
+
+# PATH with the git stub and the tools the hook needs, and no timeout binary,
+# so the recovery clone takes the unbounded fallback (stock macOS).
+externals_bin_without_timeout() {
+  local dir="$CASE_DIR/min-bin" b p
+  mkdir -p "$dir"
+  for b in bash awk sed grep mktemp sleep rm cat ls mv dirname basename mkdir; do
+    p="$(command -v "$b" 2>/dev/null || true)"
+    if [ -n "$p" ]; then
+      ln -sf "$p" "$dir/$b"
+    fi
+  done
+  ln -sf "$STUB_BIN/git" "$dir/git"
+  printf '%s\n' "$dir"
+}
+
+# Same tools plus the real GNU timeout, so the hung-clone case cannot be
+# masked by a stub that kills a process group on its own.
+externals_bin_with_real_timeout() {
+  local dir timeout_bin setsid_bin tr_bin
+  dir="$(externals_bin_without_timeout)"
+  timeout_bin="$(command -v timeout)"
+  setsid_bin="$(command -v setsid 2>/dev/null || true)"
+  tr_bin="$(command -v tr)"
+  ln -sf "$timeout_bin" "$dir/timeout"
+  ln -sf "$tr_bin" "$dir/tr"
+  if [ -n "$setsid_bin" ]; then
+    ln -sf "$setsid_bin" "$dir/setsid"
+  fi
+  printf '%s\n' "$dir"
+}
+
+# --- case: configured clone args are replayed, pull args are not -----------
+case_clone_configured_args() {
+  new_case clone_configured_args
+  {
+    printf '[".config/opencode"]\n'
+    printf '    type = "git-repo"\n'
+    printf '    url = "https://example.invalid/opencode-config.git"\n'
+    printf '    [".config/opencode".clone]\n'
+    printf '        args = ["--depth", "1", "--single-branch"]\n'
+    printf '    [".config/opencode".pull]\n'
+    printf '        args = ["--ff-only"]\n'
+  } >"$CASE_SRC/.chezmoiexternal.toml"
+  local target
+  target="$(target_path '.config/opencode')"
+  mkdir -p "$target"
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$(cat "$CASE_LOG/git.log")" \
+    "clone --depth 1 --single-branch https://example.invalid/opencode-config.git " \
+    'configured clone args were not replayed'
+  case "$(cat "$CASE_LOG/git.log")" in
+    *"--ff-only"*) CASE_ERR+="; pull args were replayed" ;;
+  esac
+  [ -d "$target/.git" ] || CASE_ERR+="; clone did not produce a checkout"
+  [ -f "$target/stub-content" ] || CASE_ERR+="; clone contents were not placed in the existing directory"
+  [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; temporary clone directory was left behind"
+}
+
+# --- case: no .clone args still produces a shallow clone --------------------
+case_clone_default_depth() {
+  new_case clone_default_depth
+  {
+    printf '[".zsh/zsh-autosuggestions"]\n'
+    printf '    type = "git-repo"\n'
+    printf '    url = "https://example.invalid/zsh-autosuggestions.git"\n'
+    printf '    refreshPeriod = "168h"\n'
+  } >"$CASE_SRC/.chezmoiexternal.toml"
+  local target
+  target="$(target_path '.zsh/zsh-autosuggestions')"
+  mkdir -p "$target"
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$(cat "$CASE_LOG/git.log")" \
+    "clone --depth 1 https://example.invalid/zsh-autosuggestions.git " \
+    'unconfigured external was not cloned with --depth 1'
+  [ -d "$target/.git" ] || CASE_ERR+="; clone did not produce a checkout"
+  [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; temporary clone directory was left behind"
+}
+
+# --- case: a non-numeric bound falls back to 300s --------------------------
+case_clone_timeout_invalid() {
+  new_case clone_timeout_invalid
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target
+  target="$(target_path '.config/opencode')"
+  mkdir -p "$target"
+  CASE_CLONE_TIMEOUT=abc
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_log "$CASE_LOG/timeout.log" \
+    '^--foreground --kill-after=10s --signal=TERM 300 bash -c .* git clone --depth 1 ' \
+    'a non-numeric bound did not fall back to 300s'
+  [ -d "$target/.git" ] || CASE_ERR+="; clone did not produce a checkout"
+}
+
+# --- case: clone failure removes only the hook-created partial directory ----
+case_clone_partial_cleanup() {
+  new_case clone_partial_cleanup
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target parent canary
+  target="$(target_path '.config/opencode')"
+  parent="$(dirname "$target")"
+  mkdir -p "$target"
+  canary="$parent/.dotfiles-external-clone.preexisting"
+  mkdir -p "$canary"
+  printf 'keep\n' >"$canary/keep.txt"
+  CASE_GIT_MODE=partial
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'git clone failed' 'clone failure message missing'
+  expect_contains "$CASE_OUT" 'partial clone directory' 'partial-dir cleanup was not reported'
+  expect_contains "$CASE_OUT" 'left in place' 'pre-existing directory was not reported as kept'
+  [ -d "$target" ] || CASE_ERR+="; pre-existing directory was removed"
+  [ -z "$(ls -A "$target")" ] || CASE_ERR+="; partial clone contents landed in the pre-existing directory"
+  [ -f "$canary/keep.txt" ] || CASE_ERR+="; a pre-existing directory matching the partial-clone name was removed"
+  [ "$(stage_dirs "$CASE_HOME")" = "$canary" ] ||
+    CASE_ERR+="; hook-created partial directory was not removed (left: $(stage_dirs "$CASE_HOME"))"
+  [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
+}
+
+# --- case: real timeout stops a helper that ignores TERM and holds stdout ---
+# GNU timeout --foreground signals only its direct child. A transport helper
+# that ignores TERM and keeps the output pipe open used to stall the caller
+# for the helper's whole sleep. This case uses the real timeout binary.
+case_clone_timeout() {
+  new_case clone_timeout
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target started elapsed helper
+  target="$(target_path '.config/opencode')"
+  mkdir -p "$target"
+  CASE_GIT_MODE="helper-hang"
+  CASE_HELPER_PID="$CASE_LOG/helper.pid"
+  CASE_CLONE_TIMEOUT=1
+  CASE_PATH="$(externals_bin_with_real_timeout)"
+  started=$SECONDS
+
+  run_hook
+  elapsed=$((SECONDS - started))
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  [ "$elapsed" -lt 20 ] || CASE_ERR+="; hung clone was not bounded (${elapsed}s)"
+  expect_contains "$CASE_OUT" 'timed out after 1s' 'timeout message missing'
+  expect_contains "$CASE_OUT" "$target" 'message does not name the path'
+  expect_contains "$CASE_OUT" 'https://example.invalid/opencode-config.git' 'url not named'
+  expect_contains "$CASE_OUT" 'DOTFILES_EXTERNAL_CLONE_TIMEOUT' 'override was not named'
+  expect_contains "$CASE_OUT" 'left in place' 'pre-existing directory was not reported as kept'
+  [ -d "$target" ] || CASE_ERR+="; pre-existing directory was removed"
+  [ -z "$(ls -A "$target")" ] || CASE_ERR+="; partial clone contents landed in the pre-existing directory"
+  [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; partial clone directory survived the timeout"
+  [ -s "$CASE_LOG/helper.pid" ] || CASE_ERR+="; transport helper pid was not recorded"
+  helper="$(tr -d '[:space:]' <"$CASE_LOG/helper.pid")"
+  if [ -n "$helper" ] && kill -0 "$helper" 2>/dev/null; then
+    CASE_ERR+="; transport helper $helper was still running"
+    kill -KILL "$helper" 2>/dev/null || true
+  fi
+  [ "$(chezmoi_calls)" -eq 0 ] || CASE_ERR+="; chezmoi was invoked $(chezmoi_calls) time(s)"
+}
+
+# --- case: no GNU timeout -> recovery clone still runs, unbounded ----------
+case_clone_no_timeout() {
+  new_case clone_no_timeout
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target
+  target="$(target_path '.config/opencode')"
+  mkdir -p "$target"
+  CASE_PATH="$(externals_bin_without_timeout)"
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  [ -d "$target/.git" ] || CASE_ERR+="; unbounded clone did not produce a checkout"
+  expect_contains "$(cat "$CASE_LOG/git.log")" \
+    "clone --depth 1 https://example.invalid/opencode-config.git " \
+    'unbounded fallback dropped the shallow clone'
+  [ ! -s "$CASE_LOG/timeout.log" ] || CASE_ERR+="; timeout was used although it is absent"
+  [ -z "$(stage_dirs "$CASE_HOME")" ] || CASE_ERR+="; temporary clone directory was left behind"
 }
 
 # --- case: a regular file where the checkout should be ---------------------
@@ -1215,6 +1490,12 @@ run_case case_preserve_checkout 'existing checkout with a local change is preser
 run_case case_non_git_content 'non-checkout content stops apply and is preserved'
 run_case case_empty_dir 'empty leftover directory is cloned'
 run_case case_clone_failure 'clone failure stops apply with a readable message'
+run_case case_clone_configured_args 'configured clone args are replayed and pull args are not'
+run_case case_clone_default_depth 'an external with no clone args is still cloned shallow'
+run_case case_clone_timeout_invalid 'a non-numeric clone timeout falls back to 300s'
+run_case case_clone_partial_cleanup 'a failed clone removes only the directory the hook created'
+run_case case_clone_timeout 'a hung recovery clone is bounded and its partial directory is removed'
+run_case case_clone_no_timeout 'without GNU timeout the recovery clone still runs, unbounded'
 run_case case_target_is_file 'regular file at the target path is preserved'
 run_case case_only_non_git_repo 'non git-repo externals are ignored'
 run_case case_multiple_externals 'externals are read from both external files'
