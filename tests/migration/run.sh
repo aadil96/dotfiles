@@ -74,6 +74,72 @@ export_secret() {
 
 perm() { stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1"; }
 
+# --- verify fixtures ---------------------------------------------------------
+
+# Curated PATH with only the commands the CLI legitimately uses, so "tool
+# missing" is reproducible even on hosts that ship that tool.
+make_tool_path() {
+  local dir="$1" cmd path
+  mkdir -p "${dir}"
+  for cmd in bash sh env timeout git gpg gpgconf stat sed grep awk cut tr \
+    mktemp rm mkdir chmod cat readlink dirname basename sort head find \
+    touch date uname ps; do
+    path="$(command -v "${cmd}" 2>/dev/null)" || continue
+    [[ -n "${path}" ]] || continue
+    ln -sf "${path}" "${dir}/${cmd}"
+  done
+}
+
+# Stub for gh. It logs its argv so a case can prove no token or key value is
+# passed on a command line.
+write_stubs() {
+  local bin="$1"
+  mkdir -p "${bin}"
+
+  cat >"${bin}/gh" <<'STUB'
+#!/usr/bin/env bash
+printf 'gh %s\n' "$*" >>"${FAKE_ARG_LOG:-/dev/null}"
+case "${FAKE_GH_SCENARIO:-healthy}" in
+  healthy)
+    case "$*" in
+      *rate_limit*) printf '{"resources":{}}\n'; exit 0 ;;
+      *"auth status"*) printf 'github.com\n  Logged in to github.com account tester (keyring)\n'; exit 0 ;;
+    esac
+    exit 0
+    ;;
+  invalid)
+    case "$*" in
+      *rate_limit*) printf 'gh: Bad credentials (HTTP 401)\n' >&2; exit 1 ;;
+      *"auth status"*) printf '  X The token in /home/tester/.config/gh/hosts.yml is invalid.\n' >&2; exit 1 ;;
+    esac
+    exit 1
+    ;;
+  offline)
+    printf 'dial tcp 140.82.121.6:443: i/o timeout\n' >&2
+    exit 1
+    ;;
+esac
+exit 1
+STUB
+
+  chmod +x "${bin}/gh"
+}
+
+# Verify fixture HOME: Git identity, a signing key that works, and an
+# owner-only GitHub credential file holding a fake token.
+new_verify_home() {
+  local dir="$1"
+  mkdir -p "${dir}/.config/gh"
+  {
+    printf '[user]\n\tname = Dotfiles Test\n\temail = test@example.invalid\n\tsigningkey = %s\n' "${FPR}"
+    printf '[commit]\n\tgpgsign = true\n'
+  } >"${dir}/.gitconfig"
+  printf 'github.com:\n    oauth_token: ghp_FAKEtokenNOTreal123456789\n    user: tester\n' \
+    >"${dir}/.config/gh/hosts.yml"
+  chmod 600 "${dir}/.config/gh/hosts.yml"
+  printf '%s\n' "${dir}"
+}
+
 # --- cases -------------------------------------------------------------------
 
 case_dry_run() {
@@ -178,6 +244,115 @@ case_no_key_files() {
   finish_case "${name}"
 }
 
+case_credentials_healthy() {
+  local name="verify --credentials reports a working gh token, identity, and signing"
+  local home="${WORK}/cred-healthy/home" args="${WORK}/cred-healthy/args.log" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${WORK}/cred-healthy"
+  : >"${args}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_ARG_LOG="${args}" FAKE_GH_SCENARIO=healthy \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 0 "exit status"
+  expect_contains "${out}" "CHECK" "prints the table header"
+  expect_contains "${out}" "authenticated for github.com" "healthy credential row"
+  expect_contains "${out}" "good signature" "signing row"
+  expect_contains "$(<"${args}")" "rate_limit" "probes the API for reachability"
+  if [[ "${out}" == *ghp_* || "$(<"${args}")" == *ghp_* ]]; then
+    CASE_ERR+="; a token value reached the output or a command line"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_invalid() {
+  local name="verify --credentials treats a rejected token as definitive (exit 2) and prints the reauth path"
+  local home="${WORK}/cred-invalid/home" args="${WORK}/cred-invalid/args.log" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${WORK}/cred-invalid"
+  : >"${args}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_ARG_LOG="${args}" FAKE_GH_SCENARIO=invalid \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "saved token rejected by GitHub" "names the invalid credential"
+  expect_contains "${out}" "gh auth login -h github.com" "gives the reauth command"
+  expect_contains "${out}" "browser-capable session" "explains the reauth requirement"
+  if [[ "${out}" == *ghp_* || "$(<"${args}")" == *ghp_* ]]; then
+    CASE_ERR+="; a token value reached the output or a command line"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_offline() {
+  local name="verify --credentials reports a network failure as unreachable, not as an invalid token"
+  local home="${WORK}/cred-offline/home" args="${WORK}/cred-offline/args.log" out rc
+  new_verify_home "${home}" >/dev/null
+  mkdir -p "${WORK}/cred-offline"
+  : >"${args}"
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_ARG_LOG="${args}" FAKE_GH_SCENARIO=offline \
+    "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "unreachable" "names the connectivity failure"
+  if [[ "${out}" == *"rejected by GitHub"* ]]; then
+    CASE_ERR+="; a network failure was reported as an invalid credential"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_gh_absent() {
+  local name="verify --credentials skips the credential check when gh is absent"
+  local home="${WORK}/cred-nogh/home" out rc
+  new_verify_home "${home}" >/dev/null
+
+  out="$(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen" \
+    PATH="${MIN_BIN}" "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 3 "exit status"
+  expect_contains "${out}" "gh not installed" "explains the skip"
+  expect_contains "${out}" "| SKIP" "reports SKIP rather than failure"
+  if [[ "${out}" == *"| FAIL"* ]]; then
+    CASE_ERR+="; an absent gh was reported as a failure"
+  fi
+  finish_case "${name}"
+}
+
+case_credentials_hosts_perms() {
+  local name="verify warns on a group-readable hosts.yml and not on an owner-only one"
+  local home="${WORK}/cred-perms/home" hosts out rc
+  local -a env_args
+  new_verify_home "${home}" >/dev/null
+  hosts="${home}/.config/gh/hosts.yml"
+  env_args=(HOME="${home}" XDG_CONFIG_HOME="${home}/.config" GNUPGHOME="${BASE}/gen"
+    PATH="${VERIFY_BIN}:${PATH}" FAKE_GH_SCENARIO=healthy)
+
+  chmod 644 "${hosts}"
+  out="$(env "${env_args[@]}" "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 3 "exit status with group-readable permissions"
+  expect_contains "${out}" "want 600" "permission warning"
+  expect_contains "${out}" "chmod 600" "fix command"
+
+  chmod 600 "${hosts}"
+  out="$(env "${env_args[@]}" "${SCRIPT}" verify --credentials 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 0 "exit status with owner-only permissions"
+  if [[ "${out}" == *"want 600"* ]]; then
+    CASE_ERR+="; warned on an owner-only file"
+  fi
+  finish_case "${name}"
+}
+
 # --- main --------------------------------------------------------------------
 
 if ! command -v gpg >/dev/null 2>&1; then
@@ -204,6 +379,17 @@ case_apply_perms
 case_signing_verification
 case_existing_keyring
 case_no_key_files
+
+VERIFY_BIN="${WORK}/bin"
+MIN_BIN="${WORK}/minbin"
+write_stubs "${VERIFY_BIN}"
+make_tool_path "${MIN_BIN}"
+
+case_credentials_healthy
+case_credentials_invalid
+case_credentials_offline
+case_credentials_gh_absent
+case_credentials_hosts_perms
 
 printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
 [[ "${FAIL}" -eq 0 ]]

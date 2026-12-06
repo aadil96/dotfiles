@@ -28,7 +28,8 @@ Rules that apply to every section:
 - Inventory and staging (planned)
 - Symlink and path rebase (planned)
 - [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
-- Credential and service health check (planned)
+- [Credential health after restore](#credential-health-after-restore)
+- Service health after restore (planned)
 
 ## Large encrypted backup: download and unlock
 
@@ -442,3 +443,91 @@ git config --global commit.gpgsign true
 Keep `~/.gnupg` at `0700` and the secret key files at `0600`; the restore script
 enforces both. If signing later stops working, the keyring lost its keys or its
 permissions changed — re-run the restore instead of disabling signing.
+
+## Credential health after restore
+
+A credential can survive a restore and still be useless: the file is there, the
+token is readable, and GitHub rejects it. A shell shows the same result for a
+rejected token, a missing token, and a dead network, so check the three states
+separately before trusting any of them.
+
+```sh
+dotfiles-migrate verify --credentials
+```
+
+Add `--staging-dir` to also check whether the saved credential file would be
+copied into a backup tree meant for sharing:
+
+```sh
+dotfiles-migrate verify --credentials --staging-dir "$HOME/migration/staging"
+```
+
+Without a group flag, `verify` runs every group it can. The command never
+prints a token, a key, or an auth header, and it never writes to your
+repositories or global Git config.
+
+### Reading the table
+
+Every row is `CHECK | STATUS | DETAIL`. Statuses:
+
+| Status | Meaning                                                        |
+| ------ | -------------------------------------------------------------- |
+| `OK`   | The check ran and passed.                                      |
+| `WARN` | Needs attention; nothing is broken yet (permissions, staging). |
+| `FAIL` | The check ran and failed.                                      |
+| `SKIP` | The check could not run; the detail says why.                  |
+
+The rows, in order:
+
+| Row                    | What it proves                                                    |
+| ---------------------- | ----------------------------------------------------------------- |
+| `gh hosts.yml perms`   | The saved credential file is owner-only (`0600`) or absent.       |
+| `gh hosts.yml staging` | Only with `--staging-dir`: the file is outside that tree.         |
+| `gh api reachability`  | `api.github.com` answers, using a short-timeout rate-limit probe. |
+| `gh credential`        | The saved token is accepted, rejected, missing, or unknown.       |
+| `git user.name`        | A Git identity is configured.                                     |
+| `git user.email`       | A Git email is configured.                                        |
+| `git signing`          | A signed commit works in a disposable repository.                 |
+
+Exit codes:
+
+- `0` — every check ran and passed.
+- `2` — the saved GitHub token is definitively invalid.
+- `3` — partial: some checks were skipped or warned (for example `gh` is not
+  installed, the network was down, the credential file is group-readable).
+- `1` — usage error.
+
+A network failure reports `api.github.com unreachable` with `WARN`, never a
+rejected token: offline is not a credential problem, and reauthenticating
+cannot fix it. `gh` missing entirely is `SKIP`, not a failure.
+
+### Reauthenticate a rejected token
+
+```sh
+gh auth login -h github.com
+gh auth status
+```
+
+`gh auth login` needs an interactive, browser-capable session: it opens a
+browser or prints a one-time device code. Run it on the restored machine's
+desktop session, not inside an unattended job. Never paste a token into a
+command line, a chat, or a log; if you must use a token, `gh auth login
+--with-token` reads it from stdin.
+
+### A working integration is not proof
+
+During a migration the GitHub integration can still reach the repository while
+the CLI token is rejected. Those are different credentials: the integration
+holds its own authorization, and the CLI reads `hosts.yml`. Reauthenticate the
+CLI and re-run `verify --credentials` even when the integration works.
+
+### Token hygiene for shared backups
+
+- `~/.config/gh/hosts.yml` holds a live token. Keep it at `0600`; the check
+  warns when it is group- or world-readable and prints the fix.
+- Exclude it from any archive you share, and never stage a backup directory
+  that contains it. `--staging-dir` reports the overlap when it does.
+- Never print or copy `hosts.yml` into a ticket, a chat, or a repository.
+- After rotating a token, revoke the old authorization in GitHub under
+  **Settings → Applications → Authorized OAuth Apps** (GitHub CLI), so a
+  restored copy of the old file is useless.

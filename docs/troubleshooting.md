@@ -256,3 +256,17 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   ```
 
   Full steps, including the disposable-repository check and existing-keyring handling, are in [GPG keyring restore and Git signing](operations/migration.md#gpg-keyring-restore-and-git-signing).
+
+### gh CLI returns HTTP 401 after a restore
+
+- **Symptom**: `gh` commands fail with `HTTP 401: Bad credentials`, or `gh auth status` reports `The token in .../hosts.yml is invalid`, right after the dotfiles were restored. `git push` over SSH still works, and a connected GitHub integration can still read the repository.
+- **Cause**: the saved CLI credential in `~/.config/gh/hosts.yml` is invalid, expired, or missing. It is not a repository permission problem, and it is not proof that the restore failed: the integration holds a separate authorization, so a working integration says nothing about the CLI token.
+- **Fix**: run the credential check, then reauthenticate:
+
+  ```sh
+  dotfiles-migrate verify --credentials
+  gh auth login -h github.com
+  gh auth status
+  ```
+
+  `gh auth login` needs a browser-capable session. Treat a `WARN api.github.com unreachable` row differently from `FAIL saved token rejected by GitHub`: offline cannot be fixed by logging in again. Full steps are in [Credential health after restore](operations/migration.md#credential-health-after-restore).

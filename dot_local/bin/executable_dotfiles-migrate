@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # dotfiles-migrate — offline helpers for the dotfiles migration runbook.
 #
-# This build implements the CLI skeleton and `gpg-restore`. The remaining
-# subcommands (stage, rebase-links, inventory, merge-report, verify) are
-# dispatched as placeholders so later changes can fill them in without
-# reshaping the CLI.
+# This build implements the CLI skeleton, `gpg-restore`, and `verify`
+# (credential health). The remaining subcommands (stage, rebase-links,
+# inventory, merge-report) are dispatched as placeholders so later changes can
+# fill them in without reshaping the CLI.
 #
 # Rules:
 #   - anything that changes files defaults to a dry run; --apply opts in
@@ -42,6 +42,44 @@ require_cmd() {
   done
 }
 
+# Run a command under a wall-clock bound when coreutils `timeout` exists.
+run_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${seconds}" "$@"
+  else
+    "$@"
+  fi
+}
+
+# Strip anything that looks like a credential from text that is about to be
+# printed. Command output is never trusted to be token-free.
+redact() {
+  sed -E \
+    -e 's/(gh[pousr]_[A-Za-z0-9]{6,})/<redacted>/g' \
+    -e 's/(github_pat_[A-Za-z0-9_]{6,})/<redacted>/g' \
+    -e 's/([Aa]uthorization:).*/\1 <redacted>/'
+}
+
+# First non-empty line of some command output, redacted; safe for a table cell.
+first_line() {
+  printf '%s\n' "$1" | redact | sed -n '/[^[:space:]]/{p;q;}'
+}
+
+# Portable permission bits (GNU stat, then BSD stat).
+file_mode() {
+  stat -c '%a' "$1" 2>/dev/null || stat -f '%Lp' "$1" 2>/dev/null || true
+}
+
+# True when $2 resolves to a path inside directory $1.
+path_within() {
+  local parent child
+  parent="$(cd "$1" 2>/dev/null && pwd -P)" || return 1
+  child="$(cd "$(dirname "$2")" 2>/dev/null && pwd -P)" || return 1
+  [[ "${child}/$(basename "$2")" == "${parent}/"* ]]
+}
+
 usage() {
   cat <<'EOF'
 Usage: dotfiles-migrate <command> [options]
@@ -58,12 +96,23 @@ Commands:
       --force is given. Never reads a passphrase from argv or prints key
       material.
 
+  verify [--credentials] [--staging-dir DIR]
+      Post-restore health check for the restored credentials.
+      --credentials  GitHub CLI credential state (rejected token vs
+                     unreachable network), the saved credential file's
+                     permissions and staging overlap, Git identity, and a
+                     signed commit in a disposable repository.
+      --staging-dir  warn when a credential file sits inside this directory,
+                     which would put it into a shared backup.
+      Never prints a token, a key, or an auth header.
+      Exit codes: 0 all good, 2 a definitively invalid credential, 3 partial
+      (warnings or skipped checks).
+
   stage <archive> <dest> [--resume] [--force]                 (planned)
   rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
                                                                (planned)
   inventory <root>                                            (planned)
   merge-report <staged> <live> [--conflicts-dir DIR]           (planned)
-  verify [--json]                                             (planned)
 
 Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
 EOF
@@ -109,15 +158,19 @@ harden_keyring() {
   done
 }
 
-# Prove that the restored key can make a normal signed commit. Uses a scratch
-# repository and local config only; the user's repos and global config are
-# untouched.
-verify_signing() {
+# Prove that a key can make a normal signed commit. Uses a scratch repository
+# and local config only; the user's repos and global config are untouched.
+# Fills SIGN_RESULT (good|unsigned|failed), SIGN_DETAIL, and SIGN_LOG.
+signing_probe() {
   local fingerprint="$1" repo log_file
+  SIGN_RESULT="failed"
+  SIGN_DETAIL=""
+  SIGN_LOG=""
   repo="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-verify.XXXXXX")" \
     || die 1 "could not create a temporary directory"
   CLEANUP_PATHS+=("${repo}")
   log_file="${repo}/verify.log"
+  SIGN_LOG="${log_file}"
 
   if ! (
     set -e
@@ -133,18 +186,39 @@ verify_signing() {
     git commit -S -q -m "dotfiles-migrate: verify signing key"
     git log --show-signature -1
   ) >"${log_file}" 2>&1; then
-    warn "signing verification failed in a disposable repository"
-    sed -n '1,40p' "${log_file}" >&2 || true
-    die 2 "signing verification failed; do not enable commit.gpgsign"
+    SIGN_RESULT=failed
+    SIGN_DETAIL="signed commit failed: $(first_line "$(<"${log_file}")")"
+    return 1
   fi
 
-  if ! grep -q 'Good signature' "${log_file}"; then
+  if grep -q 'Good signature' "${log_file}"; then
+    SIGN_RESULT=good
+    SIGN_DETAIL="good signature from a disposable repository"
+    return 0
+  fi
+
+  SIGN_RESULT=unsigned
+  SIGN_DETAIL="commit made but no good signature was reported"
+  return 0
+}
+
+# gpg-restore wrapper: a failed or unsigned probe must stop the restore.
+verify_signing() {
+  local fingerprint="$1"
+  if signing_probe "${fingerprint}" && [[ "${SIGN_RESULT}" == good ]]; then
+    log "Signing verification: good signature (disposable repository)"
+    return 0
+  fi
+
+  if [[ "${SIGN_RESULT}" == unsigned ]]; then
     warn "git log --show-signature did not report a good signature"
-    sed -n '1,40p' "${log_file}" >&2 || true
-    die 2 "signing verification failed; do not enable commit.gpgsign"
+  else
+    warn "signing verification failed in a disposable repository"
   fi
-
-  log "Signing verification: good signature (disposable repository)"
+  if [[ -n "${SIGN_LOG}" && -f "${SIGN_LOG}" ]]; then
+    sed -n '1,40p' "${SIGN_LOG}" >&2 || true
+  fi
+  die 2 "signing verification failed; do not enable commit.gpgsign"
 }
 
 cmd_gpg_restore() {
@@ -281,6 +355,299 @@ cmd_gpg_restore() {
   log "  git config --global commit.gpgsign true"
 }
 
+# --- verify ------------------------------------------------------------------
+
+GH_PROBE_TIMEOUT=10
+
+VERIFY_ROWS=()
+VERIFY_NEXT=()
+VERIFY_OK=0
+VERIFY_WARN=0
+VERIFY_FAIL=0
+VERIFY_SKIP=0
+VERIFY_HARD=0
+
+SIGN_RESULT=""
+SIGN_DETAIL=""
+SIGN_LOG=""
+
+GH_OUT=""
+GH_RC=0
+
+# Append one row to the verification table. A row is "name|status|detail"; '|'
+# is folded out of the detail so the table stays parseable.
+record_check() {
+  local name="$1" status="$2" detail="${3//|//}"
+  detail="${detail//$'\n'/ }"
+  VERIFY_ROWS+=("${name}|${status}|${detail}")
+  case "${status}" in
+    OK) VERIFY_OK=$((VERIFY_OK + 1)) ;;
+    WARN) VERIFY_WARN=$((VERIFY_WARN + 1)) ;;
+    FAIL) VERIFY_FAIL=$((VERIFY_FAIL + 1)) ;;
+    SKIP) VERIFY_SKIP=$((VERIFY_SKIP + 1)) ;;
+  esac
+}
+
+record_next() { VERIFY_NEXT+=("$1"); }
+
+print_verify_table() {
+  local row name status detail
+  log ""
+  printf '%-22s | %-6s | %s\n' "CHECK" "STATUS" "DETAIL"
+  printf '%s\n' "-----------------------+--------+---------------------------------------"
+  if [[ "${#VERIFY_ROWS[@]}" -gt 0 ]]; then
+    for row in "${VERIFY_ROWS[@]}"; do
+      IFS='|' read -r name status detail <<< "${row}"
+      printf '%-22s | %-6s | %s\n' "${name}" "${status}" "${detail}"
+    done
+  fi
+  log ""
+  printf 'Summary: %d ok, %d warn, %d fail, %d skip\n' \
+    "${VERIFY_OK}" "${VERIFY_WARN}" "${VERIFY_FAIL}" "${VERIFY_SKIP}"
+}
+
+# Classify gh/curl failure text. These two failure families must never be
+# confused: a rejected credential needs a reauthentication, an unreachable
+# network needs new connectivity.
+classify_remote_error() {
+  local text="${1,,}"
+  case "${text}" in
+    *"http 401"* | *"bad credentials"* | *"is invalid"* | *"invalid token"* | *"requires authentication"*)
+      printf 'invalid\n'
+      ;;
+    *"not logged in"* | *"no oauth token"* | *"gh auth login"* | *"authenticate with"*)
+      printf 'missing\n'
+      ;;
+    *"dial tcp"* | *"no such host"* | *"i/o timeout"* | *"timed out"* | *"timeout"* | *"connection refused"* | *"network is unreachable"* | *"tls handshake"* | *"proxyconnect"* | *"resolve host"* | *"name resolution"*)
+      printf 'offline\n'
+      ;;
+    *) printf 'unknown\n' ;;
+  esac
+}
+
+gh_run() {
+  GH_RC=0
+  GH_OUT="$(run_timeout "${GH_PROBE_TIMEOUT}" gh "$@" 2>&1)" || GH_RC=$?
+}
+
+# A stubbed `gh` may print anything; keep a secret out of the table. The saved
+# credential lives in hosts.yml, so this path is not secret itself.
+gh_hosts_file() {
+  printf '%s/hosts.yml\n' "${GH_CONFIG_DIR:-${XDG_CONFIG_HOME:-${HOME}/.config}/gh}"
+}
+
+check_gh_credentials() {
+  local staging_dir="$1" hosts mode reachability="" credential=""
+
+  hosts="$(gh_hosts_file)"
+
+  if [[ -f "${hosts}" ]]; then
+    mode="$(file_mode "${hosts}")"
+    if [[ -n "${mode}" ]] && ((8#${mode} & 077)); then
+      record_check "gh hosts.yml perms" WARN "mode ${mode} on ${hosts}; want 600"
+      record_next "chmod 600 ${hosts}"
+    else
+      record_check "gh hosts.yml perms" OK "mode ${mode:-unknown} on ${hosts}; owner-only"
+    fi
+    if [[ -n "${staging_dir}" ]]; then
+      if path_within "${staging_dir}" "${hosts}"; then
+        record_check "gh hosts.yml staging" WARN "${hosts} is inside ${staging_dir}; it would be copied into a shared backup"
+        record_next "move ${hosts} out of ${staging_dir}, or exclude it before archiving"
+      else
+        record_check "gh hosts.yml staging" OK "${hosts} is outside ${staging_dir}"
+      fi
+    fi
+  else
+    record_check "gh hosts.yml perms" SKIP "no saved credential file at ${hosts}"
+  fi
+
+  if ! command -v gh >/dev/null 2>&1; then
+    record_check "gh credential" SKIP "gh not installed; the saved GitHub credential cannot be checked"
+    record_next "install the GitHub CLI (mise install github-cli), or use the GitHub integration for repo access"
+    return
+  fi
+
+  gh_run api rate_limit
+  if [[ "${GH_RC}" -eq 0 ]]; then
+    record_check "gh api reachability" OK "api.github.com reachable"
+  else
+    case "$(classify_remote_error "${GH_OUT}")" in
+      offline)
+        record_check "gh api reachability" WARN "api.github.com unreachable (network, DNS, or timeout)"
+        reachability=offline
+        ;;
+      invalid)
+        record_check "gh api reachability" OK "api.github.com reachable; the request was rejected (HTTP 401)"
+        ;;
+      *)
+        record_check "gh api reachability" WARN "probe failed: $(first_line "${GH_OUT}")"
+        ;;
+    esac
+  fi
+
+  gh_run auth status
+  if [[ "${GH_RC}" -eq 0 ]]; then
+    record_check "gh credential" OK "authenticated for github.com"
+  else
+    case "$(classify_remote_error "${GH_OUT}")" in
+      invalid)
+        credential=invalid
+        record_check "gh credential" FAIL "saved token rejected by GitHub (HTTP 401 or invalid token)"
+        VERIFY_HARD=1
+        record_next "gh auth login -h github.com    # needs a browser-capable session; no token is echoed"
+        record_next "gh auth status"
+        ;;
+      missing)
+        record_check "gh credential" FAIL "no credential stored for github.com"
+        record_next "gh auth login -h github.com"
+        ;;
+      offline)
+        record_check "gh credential" WARN "credential state unknown: api.github.com unreachable"
+        record_next "check network and DNS, then re-run: dotfiles-migrate verify --credentials"
+        ;;
+      *)
+        record_check "gh credential" WARN "gh auth status failed: $(first_line "${GH_OUT}")"
+        ;;
+    esac
+  fi
+
+  if [[ "${reachability}" == offline && -z "${credential}" ]]; then
+    record_next "a working GitHub integration does not prove the CLI token is valid; re-check once the network is up"
+  fi
+}
+
+check_git_identity() {
+  local name="" email=""
+  if ! command -v git >/dev/null 2>&1; then
+    record_check "git user.name" SKIP "git not installed"
+    record_check "git user.email" SKIP "git not installed"
+    return
+  fi
+
+  name="$(git config --global --get user.name 2>/dev/null || true)"
+  email="$(git config --global --get user.email 2>/dev/null || true)"
+
+  if [[ -n "${name}" ]]; then
+    record_check "git user.name" OK "${name}"
+  else
+    record_check "git user.name" FAIL "not set"
+    record_next 'git config --global user.name "<name>"'
+  fi
+  if [[ -n "${email}" ]]; then
+    record_check "git user.email" OK "${email}"
+  else
+    record_check "git user.email" FAIL "not set"
+    record_next 'git config --global user.email "<email>"'
+  fi
+}
+
+check_git_signing() {
+  local key="" gnupg_home key_count=0
+
+  if ! command -v git >/dev/null 2>&1 || ! command -v gpg >/dev/null 2>&1; then
+    record_check "git signing" SKIP "git or gpg not installed"
+    return
+  fi
+
+  key="$(git config --global --get user.signingkey 2>/dev/null || true)"
+  if [[ -z "${key}" ]]; then
+    gnupg_home="${GNUPGHOME:-${HOME}/.gnupg}"
+    key="$(list_secret_fingerprints "${gnupg_home}")"
+    key_count="$(printf '%s\n' "${key}" | grep -c . || true)"
+    if [[ "${key_count}" -eq 0 ]]; then
+      record_check "git signing" SKIP "no secret key in ${gnupg_home}; run dotfiles-migrate gpg-restore first"
+      return
+    fi
+    if [[ "${key_count}" -gt 1 ]]; then
+      record_check "git signing" SKIP "${key_count} secret keys in ${gnupg_home}; set user.signingkey to test one"
+      return
+    fi
+  fi
+
+  signing_probe "${key}" || true
+  case "${SIGN_RESULT}" in
+    good)
+      record_check "git signing" OK "${SIGN_DETAIL} (${key:0:16})"
+      ;;
+    unsigned)
+      record_check "git signing" WARN "${SIGN_DETAIL}; check the local keyring"
+      ;;
+    *)
+      record_check "git signing" FAIL "${SIGN_DETAIL}"
+      record_next "dotfiles-migrate gpg-restore <backup-dir> --apply    # then re-verify signing"
+      ;;
+  esac
+}
+
+cmd_verify() {
+  local do_credentials=0 staging_dir=""
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --credentials) do_credentials=1 ;;
+      --staging-dir)
+        [[ "$#" -ge 2 ]] || die 1 "--staging-dir requires a directory argument"
+        staging_dir="$2"
+        shift
+        ;;
+      --staging-dir=*) staging_dir="${1#*=}" ;;
+      -h | --help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        [[ "$#" -eq 0 ]] || die 1 "unexpected argument: $1"
+        break
+        ;;
+      -*) die 1 "unknown option: $1" ;;
+      *) die 1 "unexpected argument: $1" ;;
+    esac
+    shift
+  done
+
+  if [[ -n "${staging_dir}" ]]; then
+    [[ -d "${staging_dir}" ]] || die 1 "staging directory not found: ${staging_dir}"
+  fi
+
+  if ((do_credentials == 0)); then
+    do_credentials=1
+  fi
+
+  if ((do_credentials)); then
+    log "Credential and Git checks"
+    check_gh_credentials "${staging_dir}"
+    check_git_identity
+    check_git_signing
+  fi
+
+  print_verify_table
+
+  if [[ "${#VERIFY_NEXT[@]}" -gt 0 ]]; then
+    log ""
+    log "Next steps:"
+    local step seen_steps=$'\n'
+    for step in "${VERIFY_NEXT[@]}"; do
+      if [[ "${seen_steps}" == *$'\n'"${step}"$'\n'* ]]; then
+        continue
+      fi
+      seen_steps+="${step}"$'\n'
+      log "  ${step}"
+    done
+  fi
+
+  log ""
+  if ((VERIFY_HARD)); then
+    log "Verdict: a credential is definitively invalid (exit 2)"
+    exit 2
+  fi
+  if ((VERIFY_FAIL || VERIFY_WARN || VERIFY_SKIP)); then
+    log "Verdict: partial — some checks were skipped or need attention (exit 3)"
+    exit 3
+  fi
+  log "Verdict: all checks passed (exit 0)"
+}
+
 main() {
   [[ "$#" -gt 0 ]] || {
     usage >&2
@@ -292,7 +659,8 @@ main() {
 
   case "${command}" in
     gpg-restore) cmd_gpg_restore "$@" ;;
-    stage | rebase-links | inventory | merge-report | verify)
+    verify) cmd_verify "$@" ;;
+    stage | rebase-links | inventory | merge-report)
       warn "${command}: not implemented in this build"
       exit 3
       ;;
