@@ -1448,7 +1448,7 @@ case_agentmemory_mcp_timeout() {
 
   expect_eq "${rc}" 3 "exit status"
   expect_contains "${out}" "recall timed out" "classifies the timeout"
-  if printf '%s\n' "${out}" | grep -Eq 'agentmemory mcp *\| *OK'; then
+  if grep -Eq -- 'agentmemory mcp *\| *OK' <<< "${out}"; then
     CASE_ERR+="; a timed-out recall was reported as OK"
   fi
   finish_case "${name}"
@@ -1559,7 +1559,7 @@ case_stage_unsafe_absolute() {
     skip "${name} (tar -P not available)"
     return
   fi
-  if ! tar -tf "${base}/abs.tar" 2>/dev/null | grep -q '^/'; then
+  if ! grep -q '^/' < <(tar -tf "${base}/abs.tar" 2>/dev/null); then
     skip "${name} (could not create an absolute member)"
     return
   fi
@@ -1586,7 +1586,7 @@ case_stage_unsafe_parent() {
     skip "${name} (tar --transform not available)"
     return
   fi
-  if ! tar -tf "${base}/parent.tar" 2>/dev/null | grep -q '^\.\./'; then
+  if ! grep -q '^\.\./' < <(tar -tf "${base}/parent.tar" 2>/dev/null); then
     skip "${name} (could not create a ../ member)"
     return
   fi
@@ -1747,7 +1747,7 @@ new_symlink_ancestor_tar() {
   ln -s "${base}/outside" "${base}/src/link" 2>/dev/null || return 1
   tar -cf "${base}/archive.tar" --transform='s|^real/|link/|' \
     -C "${base}/src" link real/child >/dev/null 2>&1 || return 1
-  tar -tvf "${base}/archive.tar" 2>/dev/null | grep -q '^l' || return 1
+  grep -q '^l' < <(tar -tvf "${base}/archive.tar" 2>/dev/null) || return 1
   return 0
 }
 
@@ -1788,9 +1788,26 @@ case_stage_post_extract_no_escape() {
   out="$(DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD=1 DOTFILES_MIGRATE_THROTTLE_MS=0 \
     "${SCRIPT}" stage "${base}/archive.tar" "${dest}" 2>&1)"
   rc=$?
-  expect_eq "${rc}" 1 "exit status"
-  expect_contains "${out}" "resolves outside the tree through a symlink" "names the escape"
-  expect_contains "${out}" "entry: link/child" "names the member that escapes"
+  # tar versions differ. Some write the explicitly named later member through
+  # the symlink the earlier member created; the post-extraction walk then
+  # reports the escape. Others refuse the write-through themselves and staging
+  # fails with an extraction error. Either way staging must fail and the tree
+  # must never be validated. When tar refuses, nothing may have escaped; when
+  # tar follows, the escaped copy is written before the check can run, so only
+  # the explicit escape diagnostic is available.
+  if [[ "${rc}" -eq 0 ]]; then
+    CASE_ERR+="; stage accepted an archive whose member resolves outside the tree"
+  fi
+  if [[ "${out}" == *"resolves outside the tree through a symlink"* ]]; then
+    expect_contains "${out}" "entry: link/child" "names the member that escapes"
+  elif [[ "${out}" == *"extraction failed"* || "${out}" == *"failed to extract"* \
+      || "${out}" == *"refused"* || "${out}" == *"cannot"* ]]; then
+    if [[ -e "${base}/outside/child" ]]; then
+      CASE_ERR+="; tar refused the entry but a member was written outside the staging tree"
+    fi
+  else
+    CASE_ERR+="; the failure named neither the escape nor an extraction refusal"
+  fi
   if [[ "$(stage_status "${dest}")" == validated ]]; then
     CASE_ERR+="; a tree that escapes the staging root was validated"
   fi
@@ -2272,7 +2289,7 @@ case_stage_rejects_dash_member() {
     skip "${name} (tar --transform not available)"
     return
   fi
-  if ! tar -tf "${base}/dash.tar" 2>/dev/null | grep -qx -- '-x'; then
+  if ! grep -qx -- '-x' < <(tar -tf "${base}/dash.tar" 2>/dev/null); then
     skip "${name} (could not create a dash-prefixed member)"
     return
   fi
@@ -2950,7 +2967,7 @@ STUB
   expect_row "${out}" ".config/differ" "CONFLICT" "the failed path stays a conflict"
   expect_contains "${out}" "could not copy" "names the copy failure"
   expect_contains "${out}" "copy failed" "marks the action as failed"
-  if printf '%s\n' "${out}" | grep -F '.config/differ' | grep -Fq 'resolved by rule'; then
+  if grep -F '.config/differ' <<< "${out}" | grep -F 'resolved by rule' >/dev/null; then
     CASE_ERR+="; a conflict with failed copies was reported as resolved"
   fi
   finish_case "${name}"
@@ -3042,7 +3059,7 @@ RULES
   expect_contains "${out}" "keep staged" "prefer-staged direction is printed"
   expect_contains "${out}" "keep live" "prefer-live direction is printed"
   expect_contains "${out}" "leave unresolved" "skip leaves the conflict unresolved"
-  if ! printf '%s\n' "${out}" | grep -F 'a.conf' | grep -Fq 'prefer-staged'; then
+  if ! grep -F 'a.conf' <<< "${out}" | grep -F 'prefer-staged' >/dev/null; then
     CASE_ERR+="; the exact path rule did not beat the glob"
   fi
   follow="${out#*Manual follow-up:}"
