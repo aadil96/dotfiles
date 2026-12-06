@@ -242,3 +242,17 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - **Cause**: Drive serves large binaries behind a sign-in and virus-scan confirmation page, so the connector receives HTML instead of file bytes. Separately, Info-ZIP `unzip` cannot read WinZip AES entries, and `7z` is not installed by default.
 - **Fix**: download from a signed-in browser session, verify `stat -c '%s'` and `sha256sum` against the published size and digest, then unlock and stage in one pass. Full steps in [docs/operations/migration.md](operations/migration.md).
 - **Never** pass the archive password as an argument (`7z -p"$PW"`, `--passphrase "$PW"`): it appears in `ps`, in shell history, and in logs. Use a prompt or stdin, and `unset` the variable afterwards.
+
+### Keyring empty after a restore
+
+- **Symptom**: `git commit -S` fails with `gpg: signing failed: No secret key`, or `gpg --list-secret-keys` prints nothing after the dotfiles were restored.
+- **Cause**: the backup included the key files but they were never imported into the live keyring. This is missing key material, not a signing-configuration problem; changing `commit.gpgsign` or `user.signingkey` does not create the key.
+- **Fix**: dry-run the restore, apply it, then confirm a signed commit works before enabling signing:
+
+  ```sh
+  dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg"
+  dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg" --apply
+  git config --global user.signingkey "<fingerprint>"
+  ```
+
+  Full steps, including the disposable-repository check and existing-keyring handling, are in [GPG keyring restore and Git signing](operations/migration.md#gpg-keyring-restore-and-git-signing).

@@ -1,0 +1,307 @@
+#!/usr/bin/env bash
+# dotfiles-migrate — offline helpers for the dotfiles migration runbook.
+#
+# This build implements the CLI skeleton and `gpg-restore`. The remaining
+# subcommands (stage, rebase-links, inventory, merge-report, verify) are
+# dispatched as placeholders so later changes can fill them in without
+# reshaping the CLI.
+#
+# Rules:
+#   - anything that changes files defaults to a dry run; --apply opts in
+#   - never take a secret in argv; never print key material
+#   - exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe,
+#     3 partial (skips reported)
+set -euo pipefail
+
+readonly PROG="${0##*/}"
+
+CLEANUP_PATHS=()
+
+cleanup() {
+  local path
+  for path in "${CLEANUP_PATHS[@]}"; do
+    [[ -n "${path}" ]] && rm -rf -- "${path}"
+  done
+}
+trap cleanup EXIT
+
+log() { printf '%s\n' "$*"; }
+warn() { printf '%s: warning: %s\n' "${PROG}" "$*" >&2; }
+
+die() {
+  local code="$1"
+  shift
+  printf '%s: error: %s\n' "${PROG}" "$*" >&2
+  exit "${code}"
+}
+
+require_cmd() {
+  local cmd
+  for cmd in "$@"; do
+    command -v "${cmd}" >/dev/null 2>&1 || die 1 "required command not found: ${cmd}"
+  done
+}
+
+usage() {
+  cat <<'EOF'
+Usage: dotfiles-migrate <command> [options]
+
+Offline helpers for the dotfiles migration runbook. Anything that changes
+files defaults to a dry run; pass --apply to execute.
+
+Commands:
+  gpg-restore <backup-dir> [--apply] [--force] [--gnupg-home DIR]
+      Import GPG secret keys (*.asc, *.gpg, *.key) from <backup-dir> into
+      $GNUPGHOME (default $HOME/.gnupg), enforce keyring permissions, then
+      prove signing works with a normal commit in a disposable repository.
+      Refuses to touch a keyring that already holds secret keys unless
+      --force is given. Never reads a passphrase from argv or prints key
+      material.
+
+  stage <archive> <dest> [--resume] [--force]                 (planned)
+  rebase-links <root> [--old-home PATH] [--new-home PATH] [--apply]
+                                                               (planned)
+  inventory <root>                                            (planned)
+  merge-report <staged> <live> [--conflicts-dir DIR]           (planned)
+  verify [--json]                                             (planned)
+
+Exit codes: 0 success, 1 usage/runtime error, 2 refused/unsafe, 3 partial.
+EOF
+}
+
+# Print the fingerprints of every secret key in one keyring.
+list_secret_fingerprints() {
+  local home="$1"
+  gpg --homedir "${home}" --batch --with-colons --list-secret-keys 2>/dev/null \
+    | awk -F: '$1 == "fpr" { print $10 }'
+}
+
+# True when the keyring exists and already holds at least one secret key.
+# Avoids starting gpg (and creating keyring files) for an absent/empty home.
+live_keyring_has_keys() {
+  local home="$1" marker found=0 output
+  [[ -d "${home}" ]] || return 1
+  for marker in "${home}/pubring."* "${home}/secring."*; do
+    if [[ -e "${marker}" ]]; then
+      found=1
+    fi
+  done
+  if [[ -d "${home}/private-keys-v1.d" ]]; then
+    found=1
+  fi
+  (( found )) || return 1
+  output="$(list_secret_fingerprints "${home}")" || return 1
+  [[ -n "${output}" ]]
+}
+
+# Restrict the keyring to the permissions GPG expects for private material.
+harden_keyring() {
+  local home="$1" path
+  chmod 700 "${home}"
+  if [[ -d "${home}/private-keys-v1.d" ]]; then
+    chmod 700 "${home}/private-keys-v1.d"
+    for path in "${home}/private-keys-v1.d/"*.key; do
+      [[ -f "${path}" ]] && chmod 600 "${path}"
+    done
+  fi
+  for path in "${home}/pubring."* "${home}/secring."* "${home}/trustdb."* "${home}/"*.gpg; do
+    [[ -f "${path}" ]] && chmod 600 "${path}"
+  done
+}
+
+# Prove that the restored key can make a normal signed commit. Uses a scratch
+# repository and local config only; the user's repos and global config are
+# untouched.
+verify_signing() {
+  local fingerprint="$1" repo log_file
+  repo="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migrate-verify.XXXXXX")" \
+    || die 1 "could not create a temporary directory"
+  CLEANUP_PATHS+=("${repo}")
+  log_file="${repo}/verify.log"
+
+  if ! (
+    set -e
+    export LC_ALL=C
+    cd "${repo}" || exit 1
+    git init -q
+    git config user.name "dotfiles-migrate"
+    git config user.email "dotfiles-migrate@localhost"
+    git config user.signingkey "${fingerprint}"
+    git config gpg.program gpg
+    printf 'dotfiles-migrate signing verification\n' > marker.txt
+    git add marker.txt
+    git commit -S -q -m "dotfiles-migrate: verify signing key"
+    git log --show-signature -1
+  ) >"${log_file}" 2>&1; then
+    warn "signing verification failed in a disposable repository"
+    sed -n '1,40p' "${log_file}" >&2 || true
+    die 2 "signing verification failed; do not enable commit.gpgsign"
+  fi
+
+  if ! grep -q 'Good signature' "${log_file}"; then
+    warn "git log --show-signature did not report a good signature"
+    sed -n '1,40p' "${log_file}" >&2 || true
+    die 2 "signing verification failed; do not enable commit.gpgsign"
+  fi
+
+  log "Signing verification: good signature (disposable repository)"
+}
+
+cmd_gpg_restore() {
+  local backup_dir="" apply=0 force=0 gnupg_home="${GNUPGHOME:-}" file
+
+  while [[ "$#" -gt 0 ]]; do
+    case "$1" in
+      --apply) apply=1 ;;
+      --force) force=1 ;;
+      --gnupg-home)
+        [[ "$#" -ge 2 ]] || die 1 "--gnupg-home requires a directory argument"
+        gnupg_home="$2"
+        shift
+        ;;
+      --gnupg-home=*) gnupg_home="${1#*=}" ;;
+      -h|--help)
+        usage
+        exit 0
+        ;;
+      --)
+        shift
+        while [[ "$#" -gt 0 ]]; do
+          [[ -z "${backup_dir}" ]] || die 1 "unexpected argument: $1"
+          backup_dir="$1"
+          shift
+        done
+        break
+        ;;
+      -*)
+        die 1 "unknown option: $1"
+        ;;
+      *)
+        [[ -z "${backup_dir}" ]] || die 1 "unexpected argument: $1"
+        backup_dir="$1"
+        ;;
+    esac
+    shift
+  done
+
+  [[ -n "${backup_dir}" ]] \
+    || die 1 "usage: ${PROG} gpg-restore <backup-dir> [--apply] [--force] [--gnupg-home DIR]"
+  [[ -d "${backup_dir}" ]] || die 1 "backup directory not found: ${backup_dir}"
+  [[ -n "${gnupg_home}" ]] || gnupg_home="${HOME}/.gnupg"
+
+  local -a key_files=()
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] && key_files+=("${file}")
+  done < <(find "${backup_dir}" -mindepth 1 -maxdepth 1 -type f \
+    \( -name '*.asc' -o -name '*.gpg' -o -name '*.key' \) -print | LC_ALL=C sort)
+
+  if [[ "${#key_files[@]}" -eq 0 ]]; then
+    die 1 "no key files (*.asc, *.gpg, *.key) found in ${backup_dir}"
+  fi
+
+  local -a unreadable=()
+  for file in "${key_files[@]}"; do
+    [[ -r "${file}" ]] || unreadable+=("${file}")
+  done
+  if [[ "${#unreadable[@]}" -gt 0 ]]; then
+    warn "refusing to import: unreadable key file(s):"
+    for file in "${unreadable[@]}"; do
+      warn "  ${file}"
+    done
+    exit 2
+  fi
+
+  require_cmd gpg
+
+  local -a existing=()
+  if live_keyring_has_keys "${gnupg_home}"; then
+    while IFS= read -r file; do
+      [[ -n "${file}" ]] && existing+=("${file}")
+    done < <(list_secret_fingerprints "${gnupg_home}")
+  fi
+
+  if [[ "${#existing[@]}" -gt 0 ]]; then
+    warn "target keyring already contains secret keys (${gnupg_home}):"
+    for file in "${existing[@]}"; do
+      warn "  ${file}"
+    done
+    if (( force == 0 )); then
+      warn "refusing to import without --force; no changes made"
+      exit 2
+    fi
+    warn "--force set: importing may replace the key material for the fingerprint(s) above"
+  fi
+
+  if (( apply == 0 )); then
+    if [[ -d "${gnupg_home}" ]]; then
+      log "Target keyring: ${gnupg_home}"
+    else
+      log "Target keyring: ${gnupg_home} (will be created)"
+    fi
+    log "Key file(s) to import (${#key_files[@]}):"
+    for file in "${key_files[@]}"; do
+      log "  ${file}"
+    done
+    log "DRY-RUN: no changes made. Re-run with --apply to import and verify signing."
+    exit 0
+  fi
+
+  require_cmd git
+  mkdir -p "${gnupg_home}"
+  chmod 700 "${gnupg_home}"
+
+  for file in "${key_files[@]}"; do
+    log "Importing ${file}"
+    gpg --homedir "${gnupg_home}" --batch --import "${file}" \
+      || die 1 "import failed: ${file}"
+  done
+
+  harden_keyring "${gnupg_home}"
+
+  local -a restored=()
+  while IFS= read -r file; do
+    [[ -n "${file}" ]] && restored+=("${file}")
+  done < <(list_secret_fingerprints "${gnupg_home}")
+
+  if [[ "${#restored[@]}" -eq 0 ]]; then
+    die 1 "import finished but the keyring lists no secret keys"
+  fi
+
+  log "Secret key(s) in ${gnupg_home}:"
+  for file in "${restored[@]}"; do
+    log "  ${file}"
+  done
+
+  export GNUPGHOME="${gnupg_home}"
+  verify_signing "${restored[0]}"
+
+  log ""
+  log "Enable signing only after checking the fingerprint above:"
+  log "  git config --global user.signingkey ${restored[0]}"
+  log "  git config --global commit.gpgsign true"
+}
+
+main() {
+  [[ "$#" -gt 0 ]] || {
+    usage >&2
+    exit 1
+  }
+
+  local command="$1"
+  shift
+
+  case "${command}" in
+    gpg-restore) cmd_gpg_restore "$@" ;;
+    stage | rebase-links | inventory | merge-report | verify)
+      warn "${command}: not implemented in this build"
+      exit 3
+      ;;
+    -h | --help | help) usage ;;
+    *)
+      usage >&2
+      die 1 "unknown command: ${command}"
+      ;;
+  esac
+}
+
+main "$@"

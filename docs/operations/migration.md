@@ -27,7 +27,7 @@ Rules that apply to every section:
 - [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock)
 - Inventory and staging (planned)
 - Symlink and path rebase (planned)
-- GPG keyring restore (planned)
+- [GPG keyring restore and Git signing](#gpg-keyring-restore-and-git-signing)
 - Credential and service health check (planned)
 
 ## Large encrypted backup: download and unlock
@@ -338,3 +338,107 @@ tar path when both are available: it needs no extra package and no elevated inst
 - [ ] One unlock produced both the inventory and the staged tree
 - [ ] Staged file count matches the inventory
 - [ ] `ARCHIVE_PW` unset after the unlock
+
+## GPG keyring restore and Git signing
+
+Backed-up secret keys are inert until they are imported into the live keyring. A
+restore that copies key files without importing them, or imports them with the
+wrong permissions, leaves `gpg --list-secret-keys` empty and Git signing fails.
+Import the keys first, prove a signed commit works, and only then turn on
+`commit.gpgsign`.
+
+### Where the keys come from
+
+The backup carries the exported secret keys as ASCII-armored or binary key files,
+usually inside the staged tree (for example `<staging>/gpg/` or
+`<backup-dir>/gnupg/`). `dotfiles-migrate gpg-restore` reads the directory
+non-recursively and imports every `.asc`, `.gpg`, and `.key` file it finds there.
+Keep the file names when copying them out of the staged tree; the script sorts
+them so the import order is stable.
+
+Keys never belong in the repository. Keep the backup directory outside the
+dotfiles source tree, and delete the exported copies once the new keyring
+verifies.
+
+### Restore with the script
+
+The tool is dry-run by default. It lists the key files and the target keyring
+(`$GNUPGHOME`, else `$HOME/.gnupg`) without writing anything:
+
+```sh
+dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg"
+```
+
+Apply only after the listing is correct. `--apply` imports the keys, sets the
+keyring directory to `0700` and the key files it creates to `0600`, then proves
+signing in a throwaway repository:
+
+```sh
+dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg" --apply
+```
+
+Use `--gnupg-home DIR` to restore into a keyring other than `$GNUPGHOME` — for
+example a test copy before touching the real one:
+
+```sh
+dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg" --apply --gnupg-home "$HOME/migration/gnupg-test"
+```
+
+### Handling an existing keyring
+
+If the live keyring already contains secret keys, the script refuses to import
+and exits 2 without changing anything. It prints the fingerprints it found so
+you can decide whether they are the same identity:
+
+```text
+warning: target keyring already contains secret keys (/home/<user>/.gnupg):
+  0123456789ABCDEF0123456789ABCDEF01234567
+warning: refusing to import without --force; no changes made
+```
+
+Import into that keyring only when the existing key really is the same identity,
+or when you intend to merge both keys. `--force` keeps both sets and prints the
+fingerprints whose key material the import may replace:
+
+```sh
+dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg" --apply --force
+```
+
+Never delete the live keyring to get past the warning. Back it up first instead.
+
+### Verify signing in a disposable repository
+
+The script already makes a normal `git commit -S` in a temporary repository and
+checks `git log --show-signature` for `Good signature`. To repeat the check by
+hand, point Git at the restored keyring and use a scratch directory:
+
+```sh
+verify_repo="$(mktemp -d)"
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" init -q
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" config user.name "signing check"
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" config user.email "signing-check@localhost"
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" config user.signingkey "<fingerprint>"
+printf 'verify\n' > "$verify_repo/marker"
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" add marker
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" commit -S -m "signing check"
+GNUPGHOME="${GNUPGHOME:-$HOME/.gnupg}" git -C "$verify_repo" log --show-signature -1
+rm -rf "$verify_repo"
+```
+
+The log must print `Good signature from "<uid>"`. A passphrase prompt during the
+commit is normal; the key material and the passphrase never go on a command line
+and never reach the terminal echo.
+
+### Enable signing only after verification
+
+Nothing in this repo enables signing by itself. Once the disposable commit shows
+a good signature, set the key and turn signing on:
+
+```sh
+git config --global user.signingkey "<fingerprint>"
+git config --global commit.gpgsign true
+```
+
+Keep `~/.gnupg` at `0700` and the secret key files at `0600`; the restore script
+enforces both. If signing later stops working, the keyring lost its keys or its
+permissions changed — re-run the restore instead of disabling signing.
