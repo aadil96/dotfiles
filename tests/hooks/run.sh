@@ -12,9 +12,11 @@
 #   chezmoi - records every argv
 #   timeout - records every argv and execs the command (so bounding is asserted
 #             without sleeping)
-#   mise    - records every argv, serves a `ls --missing` fixture, fails the
-#             whole install or named tools on demand
-#   npm     - records every argv and can create the fallback executable
+#   mise    - records every argv, serves a `ls --missing` fixture, can fail that
+#             listing, fails the whole install (always or once) or named tools
+#             on demand, and can sleep so the portable bound terminates it
+#   npm     - records every argv, reports its global prefix, and can create the
+#             fallback executable under that prefix
 # The chezmoi stub exists to assert the externals hook never invokes chezmoi. A
 # nested `chezmoi state` call from a run_before hook cannot work: the outer
 # apply holds the persistent-state lock, so the nested call dies with "timeout
@@ -26,6 +28,7 @@ set -uo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HOOK_TMPL="$REPO/.chezmoiscripts/run_before_01-externals.sh.tmpl"
 HOOK_TMPL_PKGS="$REPO/.chezmoiscripts/run_onchange_after_01-install-packages.sh.tmpl"
+HOOK_TMPL_CLEANUP="$REPO/.chezmoiscripts/run_after_99-externals-cleanup.sh.tmpl"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-hooks.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
@@ -96,6 +99,27 @@ else
   fail "rendered packages hook fails bash -n: $(tail -1 "$WORK/render-pkgs.syntax" 2>/dev/null)"
 fi
 
+RENDERED_CLEANUP="$WORK/rendered/99-externals-cleanup.sh"
+if ! (
+  cd "$REPO" &&
+    HOME="$RENDER_HOME" \
+      XDG_CONFIG_HOME="$RENDER_HOME/.config" \
+      XDG_DATA_HOME="$RENDER_HOME/.local/share" \
+      XDG_STATE_HOME="$RENDER_HOME/.local/state" \
+      XDG_CACHE_HOME="$RENDER_HOME/.cache" \
+      chezmoi execute-template --source "$REPO" <"$HOOK_TMPL_CLEANUP" >"$RENDERED_CLEANUP"
+); then
+  printf 'FATAL: cannot render %s\n' "${HOOK_TMPL_CLEANUP#"$REPO"/}"
+  exit 1
+fi
+chmod +x "$RENDERED_CLEANUP"
+
+if bash -n "$RENDERED_CLEANUP" 2>"$WORK/render-cleanup.syntax"; then
+  pass 'rendered externals cleanup hook passes bash -n'
+else
+  fail "rendered externals cleanup hook fails bash -n: $(tail -1 "$WORK/render-cleanup.syntax" 2>/dev/null)"
+fi
+
 # --- stubs ------------------------------------------------------------------
 STUB_BIN="$WORK/bin"
 mkdir -p "$STUB_BIN"
@@ -106,6 +130,10 @@ printf '%s\n' "$*" >>"${GIT_STUB_LOG:?GIT_STUB_LOG unset}"
 if [ "${GIT_STUB_MODE:-ok}" = "fail" ]; then
   printf 'fatal: stub clone failure\n' >&2
   exit 1
+fi
+# noop models an external that is not due for a refresh: chezmoi never clones.
+if [ "${GIT_STUB_MODE:-ok}" = "noop" ]; then
+  exit 0
 fi
 if [ "${1:-}" = "clone" ] && [ -n "${3:-}" ]; then
   mkdir -p "$3/.git"
@@ -134,13 +162,29 @@ printf '%s\n' "$*" >>"${MISE_STUB_LOG:?MISE_STUB_LOG unset}"
 case "${1:-}" in
   trust) exit 0 ;;
   ls)
+    if [ "${MISE_STUB_LS_MODE:-ok}" = "fail" ]; then
+      cat "${MISE_STUB_LS_STDERR:-/dev/null}" >&2 2>/dev/null || true
+      exit "${MISE_STUB_LS_RC:-2}"
+    fi
     cat "${MISE_STUB_MISSING:-/dev/null}" 2>/dev/null || true
     exit 0
     ;;
   install)
     if [ "$#" -le 1 ]; then
-      [ "${MISE_STUB_WHOLE:-ok}" = "ok" ] && exit 0
-      exit 1
+      case "${MISE_STUB_WHOLE:-ok}" in
+        ok) exit 0 ;;
+        fail) exit 1 ;;
+        hang) exec sleep 30 ;;
+        fail-then-ok)
+          counter="${MISE_STUB_WHOLE_COUNTER:?MISE_STUB_WHOLE_COUNTER unset}"
+          n="$(cat "$counter" 2>/dev/null || echo 0)"
+          n=$((n + 1))
+          printf '%s\n' "$n" >"$counter"
+          [ "$n" -ge 2 ] && exit 0
+          exit 1
+          ;;
+        *) exit 1 ;;
+      esac
     fi
     case ":${MISE_STUB_FAIL_TOOLS:-}:" in
       *":$2:"*) exit 1 ;;
@@ -154,12 +198,17 @@ STUB
 cat >"$STUB_BIN/npm" <<'STUB'
 #!/bin/bash
 printf '%s\n' "$*" >>"${NPM_STUB_LOG:?NPM_STUB_LOG unset}"
+if [ "${1:-}" = "prefix" ]; then
+  printf '%s\n' "${NPM_STUB_PREFIX:?NPM_STUB_PREFIX unset}"
+  exit 0
+fi
 if [ "${NPM_STUB_MODE:-ok}" = "fail" ]; then
   exit 1
 fi
-if [ -n "${NPM_STUB_BIN:-}" ] && [ -n "${NPM_STUB_BIN_NAME:-}" ]; then
-  printf '#!/bin/sh\nexit 0\n' >"$NPM_STUB_BIN/$NPM_STUB_BIN_NAME"
-  chmod +x "$NPM_STUB_BIN/$NPM_STUB_BIN_NAME"
+if [ -n "${NPM_STUB_BIN_NAME:-}" ] && [ -n "${NPM_STUB_PREFIX:-}" ]; then
+  mkdir -p "$NPM_STUB_PREFIX/bin"
+  printf '#!/bin/sh\nexit 0\n' >"$NPM_STUB_PREFIX/bin/$NPM_STUB_BIN_NAME"
+  chmod +x "$NPM_STUB_PREFIX/bin/$NPM_STUB_BIN_NAME"
 fi
 exit 0
 STUB
@@ -502,9 +551,27 @@ new_pkg_case() { # new_pkg_case <name>; sets CASE_DIR CASE_HOME CASE_BIN CASE_LO
   CASE_FAIL_TOOLS=""
   CASE_NPM_MODE=ok
   CASE_BIN_NAME=""
+  CASE_NPM_PREFIX="$CASE_DIR/npm-prefix"
+  CASE_LS_MODE=ok
+  CASE_LS_RC=2
+  CASE_INSTALL_TIMEOUT=1800
+  CASE_TOOL_TIMEOUT=900
+  CASE_PATH="$CASE_BIN:$STUB_BIN:/usr/bin:/bin"
   CASE_SKIP=""
   CASE_HOOK_RC=0
   CASE_OUT=""
+}
+
+# A PATH directory holding the core tools but no `timeout`, so the hook takes
+# its portable bounded path exactly as it would on macOS.
+minimal_bin_path() {
+  local dir="$CASE_DIR/min-bin" b p
+  mkdir -p "$dir"
+  for b in bash awk sed grep mktemp sleep rm cat; do
+    p="$(command -v "$b" 2>/dev/null || true)"
+    if [ -n "$p" ]; then ln -sf "$p" "$dir/$b"; fi
+  done
+  printf '%s\n' "$dir"
 }
 
 write_pkg_config() { # write_pkg_config <toml line>...
@@ -519,15 +586,21 @@ run_pkg_hook() {
   CASE_OUT="$(
     env -i \
       HOME="$CASE_HOME" \
-      PATH="$CASE_BIN:$STUB_BIN:/usr/bin:/bin" \
+      PATH="$CASE_PATH" \
       DOTFILES_TEST_SKIP_PACKAGES="$CASE_SKIP" \
+      DOTFILES_MISE_INSTALL_TIMEOUT="$CASE_INSTALL_TIMEOUT" \
+      DOTFILES_MISE_TOOL_TIMEOUT="$CASE_TOOL_TIMEOUT" \
       MISE_STUB_LOG="$CASE_LOG/mise.log" \
       MISE_STUB_MISSING="$CASE_LOG/missing.txt" \
       MISE_STUB_WHOLE="$CASE_WHOLE" \
+      MISE_STUB_WHOLE_COUNTER="$CASE_LOG/whole-count.txt" \
       MISE_STUB_FAIL_TOOLS="$CASE_FAIL_TOOLS" \
+      MISE_STUB_LS_MODE="$CASE_LS_MODE" \
+      MISE_STUB_LS_RC="$CASE_LS_RC" \
+      MISE_STUB_LS_STDERR="$CASE_LOG/mise-stderr.txt" \
       NPM_STUB_LOG="$CASE_LOG/npm.log" \
       NPM_STUB_MODE="$CASE_NPM_MODE" \
-      NPM_STUB_BIN="$CASE_BIN" \
+      NPM_STUB_PREFIX="$CASE_NPM_PREFIX" \
       NPM_STUB_BIN_NAME="$CASE_BIN_NAME" \
       TIMEOUT_STUB_LOG="$CASE_LOG/timeout.log" \
       bash "$RENDERED_PKGS" 2>&1
@@ -590,7 +663,8 @@ case_pkg_npm_fallback() {
   new_pkg_case pkg_npm_fallback
   write_pkg_config '"npm:openclaw" = "1.2.3"'
   set_pkg_missing 'npm:openclaw  1.2.3 (missing)  /h/.config/mise/mise.toml  1.2.3'
-  CASE_WHOLE=fail
+  # The whole install fails once, then the final authority re-run succeeds.
+  CASE_WHOLE=fail-then-ok
   CASE_FAIL_TOOLS='npm:openclaw'
   CASE_BIN_NAME=openclaw
   run_pkg_hook
@@ -598,11 +672,14 @@ case_pkg_npm_fallback() {
   [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
   expect_contains "$CASE_OUT" 'FALLBACK: npm install -g openclaw' 'npm fallback not logged'
   expect_contains "$CASE_OUT" 'may differ from the mise pin' 'npm pin caveat missing'
-  expect_contains "$CASE_OUT" 'VERIFIED: openclaw' 'executable was not verified'
+  expect_contains "$CASE_OUT" "VERIFIED: $CASE_NPM_PREFIX/bin/openclaw" \
+    'executable was not verified at the npm prefix'
   expect_contains "$CASE_OUT" 'SATISFIED: npm:openclaw' 'fallback recovery not reconciled with mise'
+  expect_contains "$CASE_OUT" 'FINAL: re-running mise install' 'final authority was not run'
+  expect_contains "$CASE_OUT" 'final run succeeded' 'final run success not reported'
   expect_log "$CASE_LOG/npm.log" '^install -g openclaw@1\.2\.3$' 'npm fallback used the wrong package/version'
   expect_log "$CASE_LOG/timeout.log" '^900 npm install -g openclaw@1\.2\.3$' 'npm fallback was not timeout-bounded'
-  [ -x "$CASE_BIN/openclaw" ] || CASE_ERR+="; fallback executable was not created"
+  [ -x "$CASE_NPM_PREFIX/bin/openclaw" ] || CASE_ERR+="; fallback executable was not created"
 }
 
 # --- case: npm fallback installs but the executable is missing --------------
@@ -616,8 +693,10 @@ case_pkg_npm_missing_binary() {
   run_pkg_hook
 
   [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
-  expect_contains "$CASE_OUT" "installed but its executable 'openclaw' is not on PATH" \
-    'missing executable not named'
+  expect_contains "$CASE_OUT" "$CASE_NPM_PREFIX/bin/openclaw is missing or not executable" \
+    'missing executable not named at the npm prefix'
+  expect_contains "$CASE_OUT" 'An executable earlier on PATH does not count' \
+    'PATH-decoy caveat missing'
   [ "$(count_matching "$CASE_LOG/npm.log" '^install -g openclaw@1\.2\.3$')" -eq 1 ] ||
     CASE_ERR+="; npm fallback did not run"
 }
@@ -658,6 +737,271 @@ case_pkg_leftover_missing() {
     CASE_ERR+="; fd was not retried twice"
 }
 
+# --- case: a failed listing must never look like success (reproduced) ------
+# Reproduced failure: mise cannot resolve its config, so `mise ls --missing`
+# exits non-zero with empty stdout. That used to be read as "nothing missing"
+# and the hook exited 0 without a single tool row.
+case_pkg_ls_failure() {
+  new_pkg_case pkg_ls_failure
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing
+  CASE_WHOLE=fail
+  CASE_LS_MODE=fail
+  CASE_LS_RC=2
+  printf 'mise: failed to resolve config file\n' >"$CASE_LOG/mise-stderr.txt"
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'cannot list missing tools' 'listing failure not reported'
+  expect_contains "$CASE_OUT" 'ls --missing exited 2' 'listing exit status not reported'
+  expect_contains "$CASE_OUT" 'failed to resolve config file' 'listing stderr not shown'
+  case "$CASE_OUT" in
+    *'mise install complete'*) CASE_ERR+="; a failed install printed a success line" ;;
+  esac
+  # One whole attempt only: the hook must stop instead of confirming or exiting 0.
+  [ "$(count_matching "$CASE_LOG/mise.log" '^install$')" -eq 1 ] ||
+    CASE_ERR+="; the hook continued past the failed listing"
+}
+
+# --- case: an empty missing list is not proof the install worked -----------
+case_pkg_empty_missing_final_fails() {
+  new_pkg_case pkg_empty_missing_final_fails
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing
+  CASE_WHOLE=fail
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'no tool is reported missing' 'empty list was not called out'
+  expect_contains "$CASE_OUT" 'FINAL: re-running mise install' 'final authority was not run'
+  expect_contains "$CASE_OUT" 'failed on the final run' 'final failure not reported'
+  expect_contains "$CASE_OUT" 'install command still exited non-zero' \
+    'final error without a named tool missing'
+  case "$CASE_OUT" in
+    *'mise install complete'*) CASE_ERR+="; a failed install printed a success line" ;;
+  esac
+  [ "$(count_matching "$CASE_LOG/mise.log" '^install$')" -eq 2 ] ||
+    CASE_ERR+="; the final install was not the second whole run"
+}
+
+# --- case: a decoy binary earlier on PATH is not proof of an npm install ----
+case_pkg_npm_decoy_binary() {
+  new_pkg_case pkg_npm_decoy_binary
+  write_pkg_config '"npm:openclaw" = "1.2.3"'
+  set_pkg_missing 'npm:openclaw  1.2.3 (missing)  /h/.config/mise/mise.toml  1.2.3'
+  CASE_WHOLE=fail
+  CASE_FAIL_TOOLS='npm:openclaw'
+  CASE_BIN_NAME=""
+  printf '#!/bin/sh\nexit 0\n' >"$CASE_BIN/openclaw"
+  chmod +x "$CASE_BIN/openclaw"
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" "$CASE_NPM_PREFIX/bin/openclaw is missing or not executable" \
+    'decoy on PATH was treated as proof'
+  case "$CASE_OUT" in
+    *'VERIFIED:'*) CASE_ERR+="; the decoy binary was verified" ;;
+  esac
+  # The decoy is really on the hook's PATH, so only the prefix check can fail.
+  [ -x "$CASE_BIN/openclaw" ] || CASE_ERR+="; decoy binary missing from the fixture"
+}
+
+# --- case: the binary under the npm prefix is proof, even beside a decoy ----
+case_pkg_npm_prefix_binary() {
+  new_pkg_case pkg_npm_prefix_binary
+  write_pkg_config '"npm:openclaw" = "latest"'
+  set_pkg_missing 'npm:openclaw  latest (missing)  /h/.config/mise/mise.toml  latest'
+  CASE_WHOLE=fail-then-ok
+  CASE_FAIL_TOOLS='npm:openclaw'
+  CASE_BIN_NAME=openclaw
+  printf '#!/bin/sh\nexit 0\n' >"$CASE_BIN/openclaw"
+  chmod +x "$CASE_BIN/openclaw"
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" "VERIFIED: $CASE_NPM_PREFIX/bin/openclaw" \
+    'prefix binary was not verified'
+  expect_contains "$CASE_OUT" 'SATISFIED: npm:openclaw' 'npm recovery not reconciled'
+  expect_log "$CASE_LOG/npm.log" '^install -g openclaw$' 'unpinned npm fallback did not run'
+  [ -x "$CASE_NPM_PREFIX/bin/openclaw" ] || CASE_ERR+="; prefix binary was not created"
+}
+
+# --- case: npm satisfied the tool but the final install still fails --------
+case_pkg_npm_final_failure() {
+  new_pkg_case pkg_npm_final_failure
+  write_pkg_config '"npm:openclaw" = "1.2.3"'
+  set_pkg_missing 'npm:openclaw  1.2.3 (missing)  /h/.config/mise/mise.toml  1.2.3'
+  CASE_WHOLE=fail
+  CASE_FAIL_TOOLS='npm:openclaw'
+  CASE_BIN_NAME=openclaw
+  run_pkg_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'SATISFIED: npm:openclaw' 'npm recovery not reported'
+  expect_contains "$CASE_OUT" 'provided by the global npm fallback; mise still reports it missing' \
+    'npm remainder was not explained'
+  expect_contains "$CASE_OUT" 'failed on the final run' 'final failure not reported'
+  case "$CASE_OUT" in
+    *'mise install complete'*) CASE_ERR+="; a satisfied npm tool hid a failed install" ;;
+  esac
+}
+
+# --- case: no GNU timeout -> portable bound still stops a sleeping install --
+case_pkg_portable_bound() {
+  new_pkg_case pkg_portable_bound
+  write_pkg_config 'bat = "0.26.1"'
+  set_pkg_missing
+  CASE_WHOLE=hang
+  CASE_INSTALL_TIMEOUT=1
+  CASE_PATH="$CASE_BIN:$(minimal_bin_path)"
+  local started=$SECONDS
+  run_pkg_hook
+  local elapsed=$((SECONDS - started))
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'BOUND: mise install exceeded 1s; sending TERM' \
+    'portable bound did not log the deadline'
+  expect_contains "$CASE_OUT" 'failed on the final run' 'portable bound did not stop the install'
+  [ "$elapsed" -lt 25 ] || CASE_ERR+="; the sleeping install was not terminated (${elapsed}s)"
+  [ ! -s "$CASE_LOG/timeout.log" ] || CASE_ERR+="; GNU timeout was used although it is absent"
+}
+
+# --- case: a target reached through a symlink is refused -------------------
+case_symlink_ancestor() {
+  new_case symlink_ancestor
+  write_external 'linked/opencode' 'https://example.invalid/opencode.git'
+  local real link
+  real="$CASE_DIR/real"
+  link="$CASE_HOME/linked"
+  mkdir -p "$real"
+  ln -s "$real" "$link"
+
+  run_hook
+
+  [ "$CASE_HOOK_RC" -eq 1 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 1)"
+  expect_contains "$CASE_OUT" 'reached through a symlink' 'symlink ancestor not reported'
+  expect_contains "$CASE_OUT" "$link" 'symlink component not named'
+  expect_contains "$CASE_OUT" 'refusing to write through it' 'refusal message missing'
+  [ -z "$(ls -A "$real")" ] || CASE_ERR+="; the hook wrote through the symlink"
+  [ "$(git_calls)" -eq 0 ] || CASE_ERR+="; git was invoked $(git_calls) time(s)"
+}
+
+# --- externals cleanup hook fixtures ---------------------------------------
+run_cleanup_hook() {
+  CASE_OUT="$(
+    env -i \
+      HOME="$CASE_HOME" \
+      PATH="$STUB_BIN:$PATH" \
+      CHEZMOI_DEST_DIR="$CASE_HOME" \
+      CHEZMOI_SOURCE_DIR="$CASE_SRC" \
+      GIT_STUB_LOG="$CASE_LOG/git.log" \
+      GIT_STUB_MODE=noop \
+      bash "$RENDERED_CLEANUP" 2>&1
+  )"
+  CASE_HOOK_RC=$?
+}
+
+# --- case: cleanup removes the empty directory the pre-hook left -----------
+case_cleanup_empty_dir() {
+  new_case cleanup_empty_dir
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target
+  target="$(target_path '.config/opencode')"
+  mkdir -p "$target"
+
+  run_cleanup_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" "CLEANUP: removed empty external directory $target" \
+    'removal not logged'
+  [ ! -e "$target" ] || CASE_ERR+="; the empty directory was not removed"
+  [ "$(git_calls)" -eq 0 ] || CASE_ERR+="; cleanup invoked git"
+}
+
+# --- case: cleanup preserves content and real checkouts --------------------
+case_cleanup_preserves() {
+  new_case cleanup_preserves
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  write_external '.zsh/zsh-autosuggestions' 'https://example.invalid/zsh-autosuggestions.git' \
+    "$CASE_SRC/.chezmoiexternals/zsh-autosuggestions.toml"
+  local with_content checkout before
+  with_content="$(target_path '.config/opencode')"
+  checkout="$(target_path '.zsh/zsh-autosuggestions')"
+  mkdir -p "$with_content"
+  printf 'keep me\n' >"$with_content/notes.txt"
+  before="$(cksum <"$with_content/notes.txt")"
+  mkdir -p "$checkout/.git"
+  printf 'ref: refs/heads/main\n' >"$checkout/.git/HEAD"
+  printf 'keep\n' >"$checkout/local.txt"
+  local before_checkout
+  before_checkout="$(cksum <"$checkout/local.txt")"
+
+  run_cleanup_hook
+
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  case "$CASE_OUT" in
+    *CLEANUP:*) CASE_ERR+="; cleanup removed a directory it must keep" ;;
+  esac
+  [ -f "$with_content/notes.txt" ] || CASE_ERR+="; non-empty external directory was removed"
+  expect_contains "$(cksum <"$with_content/notes.txt")" "$before" 'content was modified'
+  [ -f "$checkout/local.txt" ] || CASE_ERR+="; checkout directory was removed"
+  expect_contains "$(cksum <"$checkout/local.txt")" "$before_checkout" 'checkout was modified'
+}
+
+# --- case: cleanup is idempotent ------------------------------------------
+case_cleanup_idempotent() {
+  new_case cleanup_idempotent
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target first second
+  target="$(target_path '.config/opencode')"
+  mkdir -p "$target"
+
+  run_cleanup_hook
+  first="$CASE_HOOK_RC"
+  local first_out="$CASE_OUT"
+  run_cleanup_hook
+  second="$CASE_HOOK_RC"
+
+  [ "$first" -eq 0 ] || CASE_ERR+="; first run exit $first (want 0)"
+  [ "$second" -eq 0 ] || CASE_ERR+="; second run exit $second (want 0)"
+  expect_contains "$first_out" "CLEANUP: removed empty external directory $target" \
+    'the removal was not reported'
+  case "$CASE_OUT" in
+    *'removed empty external directory'*)
+      CASE_ERR+="; the second run reported removing a directory that was already gone"
+      ;;
+  esac
+  [ ! -e "$target" ] || CASE_ERR+="; the empty directory reappeared"
+}
+
+# --- case: refresh not due -> pre-hook dir removed by post-apply cleanup ----
+# Two-hook sequence: the pre-apply hook creates an empty directory for a missing
+# external, apply skips the clone because the refresh is not due (stub git never
+# clones), and the cleanup hook removes the leftover.
+case_cleanup_refresh_not_due() {
+  new_case cleanup_refresh_not_due
+  write_external '.config/opencode' 'https://example.invalid/opencode-config.git'
+  local target
+  target="$(target_path '.config/opencode')"
+  CASE_GIT_MODE=noop
+
+  run_hook
+  local pre_rc="$CASE_HOOK_RC"
+  local pre_empty=1
+  if [ -d "$target" ] && [ -z "$(ls -A "$target")" ]; then pre_empty=0; fi
+
+  run_cleanup_hook
+  local post_rc="$CASE_HOOK_RC"
+
+  [ "$pre_rc" -eq 0 ] || CASE_ERR+="; pre-apply hook exit $pre_rc (want 0)"
+  [ "$pre_empty" -eq 0 ] || CASE_ERR+="; pre-apply hook left no empty directory"
+  [ "$post_rc" -eq 0 ] || CASE_ERR+="; cleanup exit $post_rc (want 0)"
+  expect_contains "$CASE_OUT" "CLEANUP: removed empty external directory $target" \
+    'cleanup did not remove the refresh-not-due leftover'
+  [ ! -e "$target" ] || CASE_ERR+="; the empty directory survived cleanup"
+  [ "$(git_calls)" -eq 0 ] || CASE_ERR+="; git was invoked $(git_calls) time(s)"
+}
+
 # --- runner -----------------------------------------------------------------
 run_case() { # run_case <function> <label>
   CASE_ERR=""
@@ -687,6 +1031,17 @@ run_case case_pkg_npm_fallback 'a stalled npm tool recovers via npm fallback and
 run_case case_pkg_npm_missing_binary 'npm fallback without the executable fails and names it'
 run_case case_pkg_skip 'DOTFILES_TEST_SKIP_PACKAGES skips mise and npm entirely'
 run_case case_pkg_leftover_missing 'tools still missing after the loop are listed with manual commands'
+run_case case_pkg_ls_failure 'a failed missing-tool listing exits 1 instead of a false success'
+run_case case_pkg_empty_missing_final_fails 'an empty missing list cannot hide a failed final install'
+run_case case_pkg_npm_decoy_binary 'a decoy binary earlier on PATH does not satisfy the npm fallback'
+run_case case_pkg_npm_prefix_binary 'the binary under the npm prefix satisfies the fallback'
+run_case case_pkg_npm_final_failure 'an npm-satisfied tool still fails when the final install fails'
+run_case case_pkg_portable_bound 'without GNU timeout the portable bound stops a sleeping install'
+run_case case_symlink_ancestor 'a target reached through a symlink is refused'
+run_case case_cleanup_empty_dir 'post-apply cleanup removes an empty external directory'
+run_case case_cleanup_preserves 'post-apply cleanup preserves content and checkouts'
+run_case case_cleanup_idempotent 'post-apply cleanup is idempotent'
+run_case case_cleanup_refresh_not_due 'pre-hook directory is removed when the refresh is not due'
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

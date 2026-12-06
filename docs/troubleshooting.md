@@ -38,6 +38,14 @@
   ```
 
 - The same recovery applies to the other git-repo external, `~/.zsh/zsh-autosuggestions`; the hook reads every git-repo external from `.chezmoiexternal.toml` and `.chezmoiexternals/*`. File and archive externals (mise, devpod, fonts) are not touched.
+- Recovery never writes through a symlink: if the target path passes through an existing symlink component (the target itself included), the hook refuses before creating or cloning anything, names the symlink, and exits 1. A real checkout is still preserved without a write.
+
+### Empty external directory left after apply
+
+- **Symptom:** `~/.config/opencode` or `~/.zsh/zsh-autosuggestions` exists, has no entries and no `.git`, and re-running the install recreates it instead of populating it.
+- **Cause:** the pre-apply recovery hook creates an empty directory so chezmoi's own `git clone` can land without the dirty-target prompt. When the external is not due for a refresh yet (`refreshPeriod`), chezmoi skips the clone and the directory stays empty until the next due run.
+- **Fix:** the `run_after_99-externals-cleanup` hook runs after every apply and removes a git-repo external directory that is still empty (no `.git`, no entries). The removal is logged as `CLEANUP: removed empty external directory <path>`. The next apply that is due creates the directory again and clones into it, so the state heals itself.
+- Non-empty directories, real checkouts and symlinks are never removed; the hook is idempotent and exits 0 even when there is nothing to clean. To populate the external now, run `chezmoi apply --refresh-externals`.
 
 ### Re-running a one-shot hook (run_once)
 
@@ -112,10 +120,16 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
 - **Symptom:** `chezmoi apply` (or the install one-liner) appears hung after most tools installed, usually while fetching one npm package. The install log stops growing, and retrying later with npm or a plain `mise install` completes it.
 - **Cause:** a single package download had no per-tool time bound, so one stalled connection held the whole `mise install`. Other release downloads slowing down are ordinary network variance; only the stall blocks progress.
-- **What the hook does now:** `run_onchange_after_01-install-packages` bounds the whole install (1,800 seconds) and, on failure, lists the tools `mise ls --missing` still reports. Each missing tool is retried individually twice under a 900-second bound, logging `STALL/FAILED: <tool> (attempt N)`. npm-backed tools then fall back to `npm install -g`. `timeout` provides the bounds when installed; macOS without it runs the commands unbounded as before. Override the limits with `DOTFILES_MISE_INSTALL_TIMEOUT` and `DOTFILES_MISE_TOOL_TIMEOUT`.
+- **What the hook does now:** `run_onchange_after_01-install-packages` bounds the whole install (1,800 seconds) and, on failure, lists the tools `mise ls --missing` still reports. Each missing tool is retried individually twice under a 900-second bound, logging `STALL/FAILED: <tool> (attempt N)`. npm-backed tools then fall back to `npm install -g`. GNU `timeout` provides the bounds when installed; every other host, including macOS without it, uses a portable runner that polls, sends TERM and then KILL, so no command runs unbounded. Override the limits with `DOTFILES_MISE_INSTALL_TIMEOUT` and `DOTFILES_MISE_TOOL_TIMEOUT`.
 - **Recovery:** re-run the install one-liner. Completed tools are skipped, so only the missing tool is retried; use `mise install <tool>` to retry one tool directly.
-- **npm fallback caveat:** the fallback is only used for `npm:` tools, runs `npm install -g <package>`, and then verifies the executable (`openclaw`, `opencode`, `agentmemory-mcp`, `agentmemory`, `gemini`, `wrangler`, `aicommits`, `caveman-code`). A missing executable still fails the tool, and the global npm copy may differ from the mise pin and is not tracked by mise. Re-running `mise install` remains the source of truth.
+- **npm fallback caveat:** the fallback is only used for `npm:` tools, runs `npm install -g <package>`, and then verifies the executable at `$(npm prefix -g)/bin/<binary>` (`openclaw`, `opencode`, `agentmemory-mcp`, `agentmemory`, `gemini`, `wrangler`, `aicommits`, `caveman-code`). An executable earlier on `PATH` does not count. A missing executable still fails the tool, and the global npm copy may differ from the mise pin and is not tracked by mise. Re-running `mise install` remains the source of truth.
 - **Still failing:** follow [mise install fails](#mise-install-fails), check [Tool excluded during install](#tool-excluded-during-install), and for CI or sandbox lanes see [Full sandbox lane fails after mise install](#full-sandbox-lane-fails-after-mise-install). A downgrade after re-running apply is covered by [chezmoi apply downgrades agentmemory, cloudflared, or OpenClaw](#chezmoi-apply-downgrades-agentmemory-cloudflared-or-openclaw).
+
+### mise install result is always reported honestly
+
+- The install hook never exits 0 after a failed install. When `mise install` fails it keeps the exit status and stderr of `mise ls --missing`; if that listing itself fails, the hook stops immediately with `ERROR: cannot list missing tools: … exited N` instead of reading empty output as success.
+- After the per-tool retries and npm fallbacks, the hook runs `mise install` once more as the final authority. Only a successful final run exits 0. A failed final run exits 1 and names what is still missing, or prints the final install error when no tool is reported missing — an empty missing list never implies success.
+- A tool the npm fallback satisfied but mise still reports is listed as `provided by the global npm fallback; mise still reports it missing` and the install still fails, because mise itself did not complete. Fix that tool's download or install it with `mise install <tool>`, then re-run.
 
 ### Stale ~/.zprofile shadows node
 

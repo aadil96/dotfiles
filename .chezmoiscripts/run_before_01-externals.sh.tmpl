@@ -37,6 +37,10 @@
 #                        recovery clone is a plain `git clone`; the external's
 #                        own `.clone` args are not replayed.
 #     other content   -> stop BEFORE apply can prompt, and touch nothing.
+#     symlinked path  -> stop before writing anything: a target reached through
+#                        an existing symlink component (the target itself
+#                        included) is refused so recovery never creates or
+#                        clones through a link.
 #
 # This hook never deletes, moves, or rewrites an external's contents. It only
 # creates an empty target or clones into one that is already empty.
@@ -134,6 +138,29 @@ is_empty_dir() {
   [ -z "$listing" ]
 }
 
+# Prints the first symlink component of "$DEST/<rel>" (the target itself is
+# included) so the caller can refuse to create or clone through it. Walks the
+# lexical components only and never writes anything.
+symlink_component() { # symlink_component <rel-target>
+  local rel="${1%/}" rest cur="$DEST" part
+  rest="$rel"
+  while [ -n "$rest" ]; do
+    part="${rest%%/*}"
+    if [ "$part" = "$rest" ]; then
+      rest=""
+    else
+      rest="${rest#*/}"
+    fi
+    [ -n "$part" ] || continue
+    cur="$cur/$part"
+    if [ -L "$cur" ]; then
+      printf '%s\n' "$cur"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # --- phase 1: validate every external before changing anything ---------------
 # Collecting problems first keeps the failure message honest ("nothing was
 # modified") even when several externals are involved.
@@ -149,6 +176,10 @@ while IFS=$'\t' read -r src_file rel url; do
   target="$DEST/$rel"
 
   if [ -e "$target/.git" ]; then
+    continue
+  fi
+  if link="$(symlink_component "$rel")"; then
+    problems+=("$target is reached through a symlink ($link); refusing to write through it (from $src_file)")
     continue
   fi
   if [ -e "$target" ] && [ ! -d "$target" ]; then
