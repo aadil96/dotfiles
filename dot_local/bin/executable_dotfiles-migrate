@@ -1337,6 +1337,9 @@ cmd_verify() {
 #       Force per-entry extraction and stop after N entries with status=failed.
 #   DOTFILES_MIGRATE_TEST_STOP_DURING_VALIDATION=1
 #       Stop after status=started is recorded, before any extraction.
+#   DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD=1
+#       Skip the member-list symlink-ancestor refusal so the post-extraction
+#       escape check can be exercised on its own.
 
 STAGE_STATE=""
 STAGE_TREE=""
@@ -1588,6 +1591,55 @@ stage_detect_tar_options() {
   esac
 }
 
+# Symlink member names, when the container reports them. tar supplies an entry
+# type per member; a ZIP listing does not, so zipinfo's long form is parsed for
+# a leading "l" (best effort: an unparsed name is simply not treated a link).
+stage_symlink_member_names() {
+  local line name
+  if [[ "${STAGE_KIND}" == zip || "${STAGE_KIND}" == zst_zip ]]; then
+    unzip -Z "${STAGE_PAYLOAD}" 2>/dev/null | while IFS= read -r line; do
+      [[ "${line:0:1}" == "l" ]] || continue
+      line="${line%% -> *}"
+      name="${line##* }"
+      [[ -n "${name}" ]] && stage_normalize_name "${name}"
+    done
+  fi
+}
+
+# Refuse an archive whose symlink member is a parent of another member:
+# extracting the descendant through the link would write outside the staged
+# tree. This is a member-list check, so it runs before anything is extracted.
+stage_reject_symlink_ancestors() {
+  local norm original type member
+  local -a symlinks=() details=()
+  while IFS=$'\t' read -r norm original type; do
+    [[ -n "${norm}" ]] || continue
+    [[ "${type}" == l ]] && symlinks+=("${norm}")
+  done < "${STAGE_STATE}/members.tsv"
+  while IFS= read -r member; do
+    [[ -n "${member}" ]] && symlinks+=("${member}")
+  done < <(stage_symlink_member_names)
+
+  [[ "${#symlinks[@]}" -gt 0 ]] || return 0
+
+  while IFS= read -r member; do
+    [[ -n "${member}" ]] || continue
+    for norm in "${symlinks[@]}"; do
+      [[ "${norm}" == "${member}" ]] && continue
+      if [[ "${member}" == "${norm}/"* ]]; then
+        details+=("symlink: ${norm}" "entry: ${member}")
+      fi
+    done
+  done < "${STAGE_STATE}/manifest.txt"
+
+  if [[ "${#details[@]}" -gt 0 ]]; then
+    stage_fail "refusing a symlink that is an ancestor of another archive entry" \
+      "${details[@]}" \
+      "extracting the descendant through the link would write outside the staged tree"
+    exit 2
+  fi
+}
+
 # Reject unsafe entries and write the normalized manifest the rest of the run
 # compares against. members.tsv maps each normalized path back to the exact
 # member name the container stores (tar keeps a "./" prefix), and records the
@@ -1662,6 +1714,13 @@ stage_build_manifest() {
   # One mapping per normalized path; first occurrence wins.
   LC_ALL=C sort -u -k1,1 "${members_tmp}" -o "${STAGE_STATE}/members.tsv"
   rm -f "${manifest_tmp}" "${members_tmp}" "${unsafe_file}"
+
+  # Test-only seam: DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD disables the
+  # member-list ancestor refusal so the post-extraction escape check can be
+  # exercised on its own. Inert unless set.
+  if [[ -z "${DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD:-}" ]]; then
+    stage_reject_symlink_ancestors
+  fi
 
   count="$(wc -l < "${STAGE_STATE}/manifest.txt" | tr -d ' ')"
   if (( count == 0 )); then
@@ -1854,6 +1913,43 @@ stage_extract_bulk() {
       fi
       ;;
   esac
+}
+
+# After extraction, prove lexically that no member resolves outside the tree
+# through a symlink ancestor. readlink returns target text only; nothing is
+# followed, so a broken or cyclic link cannot hide an escape. Only ancestor
+# components are resolved, so a legitimate leaf symlink that points outside is
+# not a failure.
+stage_check_no_escape() {
+  local norm original type rel comp cur target resolved
+  local tree="${STAGE_TREE}"
+  local -a parts=()
+
+  while IFS=$'\t' read -r norm original type; do
+    [[ -n "${norm}" ]] || continue
+    rel="${norm%/*}"
+    [[ "${rel}" == "${norm}" ]] && continue
+    cur="${tree}"
+    IFS='/' read -r -a parts <<< "${rel}"
+    for comp in ${parts[@]+"${parts[@]}"}; do
+      [[ -z "${comp}" || "${comp}" == "." ]] && continue
+      cur="${cur}/${comp}"
+      [[ -L "${cur}" ]] || continue
+      target="$(readlink -- "${cur}" 2>/dev/null)" || target=""
+      [[ -n "${target}" ]] || continue
+      if [[ "${target}" == /* ]]; then
+        resolved="$(norm_abs "${target}" 2>/dev/null)" || resolved="${target}"
+      else
+        resolved="$(norm_abs "$(dirname "${cur}")/${target}" 2>/dev/null)" || resolved=""
+      fi
+      if [[ -z "${resolved}" ]] || ! path_is_under "${resolved}" "${tree}"; then
+        stage_fail "a staged member resolves outside the tree through a symlink" \
+          "symlink: ${cur}" "entry: ${norm}" "resolved: ${resolved:-<unresolvable>}"
+        exit 1
+      fi
+      cur="${resolved}"
+    done
+  done < "${STAGE_STATE}/members.tsv"
 }
 
 # Compare the tree with the manifest captured from the archive listing. Dirs
@@ -2057,6 +2153,7 @@ cmd_stage() {
   stage_build_manifest
   stage_check_space
   stage_extract
+  stage_check_no_escape
   stage_verify
 }
 

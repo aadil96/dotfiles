@@ -64,6 +64,9 @@ jobs:
       - name: Render + syntax-check all templates
         run: tests/template-checks/check.sh
 
+      - name: Migration CLI tests
+        run: bash tests/migration/run.sh
+
   sandbox:
     name: Sandbox (${{ matrix.distro }})
     runs-on: ubuntu-latest

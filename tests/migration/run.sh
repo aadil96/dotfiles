@@ -8,6 +8,23 @@ set -uo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="${REPO}/dot_local/bin/executable_dotfiles-migrate"
+
+# Isolate the harness from the caller. Without this a real HOME, an exported
+# XDG directory, a live GNUPGHOME, or a GIT_DIR from the invoking shell can leak
+# into a case and let it read or write outside this workspace.
+TEST_HOME="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migration-home.XXXXXX")"
+export HOME="${TEST_HOME}/home"
+export XDG_CONFIG_HOME="${HOME}/.config"
+export XDG_DATA_HOME="${HOME}/.local/share"
+export XDG_STATE_HOME="${HOME}/.local/state"
+export XDG_CACHE_HOME="${HOME}/.cache"
+export GNUPGHOME="${HOME}/.gnupg"
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
+mkdir -p "${HOME}" "${XDG_CONFIG_HOME}" "${XDG_DATA_HOME}" "${XDG_STATE_HOME}" \
+  "${XDG_CACHE_HOME}" "${GNUPGHOME}"
+chmod 700 "${GNUPGHOME}"
+
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-migration-tests.XXXXXX")"
 
 HOMES=()
@@ -15,13 +32,23 @@ PASS=0
 FAIL=0
 SKIP=0
 CASE_ERR=""
+HAVE_GPG=0
+command -v gpg >/dev/null 2>&1 && HAVE_GPG=1
+
+# Skip a case (and only that case) when gpg is absent. The stage, rebase,
+# inventory, and merge cases do not depend on gpg and must still run.
+need_gpg() {
+  (( HAVE_GPG )) && return 0
+  skip "$1 (gpg not available)"
+  return 1
+}
 
 cleanup() {
   local home
   for home in "${HOMES[@]}"; do
     [[ -n "${home}" ]] && gpgconf --homedir "${home}" --kill all >/dev/null 2>&1
   done
-  rm -rf "${WORK}"
+  rm -rf "${WORK}" "${TEST_HOME}"
 }
 trap cleanup EXIT
 
@@ -383,6 +410,7 @@ merge_snapshot() {
 
 case_dry_run() {
   local name="gpg-restore dry-run changes nothing and reports the key file"
+  need_gpg "${name}" || return
   local home="${WORK}/dry/gnupg" out rc
   out="$("${SCRIPT}" gpg-restore "${BASE}/backup" --gnupg-home "${home}" 2>&1)"
   rc=$?
@@ -397,6 +425,7 @@ case_dry_run() {
 
 case_apply_perms() {
   local name="gpg-restore --apply imports the key with 0700/0600 and lists the fingerprint"
+  need_gpg "${name}" || return
   local home="${WORK}/apply/gnupg" out rc file
   out="$("${SCRIPT}" gpg-restore "${BASE}/backup" --apply --gnupg-home "${home}" 2>&1)"
   rc=$?
@@ -413,6 +442,7 @@ case_apply_perms() {
 
 case_signing_verification() {
   local name="gpg-restore verifies a normal signed commit in a disposable repository"
+  need_gpg "${name}" || return
   if ! command -v git >/dev/null 2>&1; then
     skip "${name} (git not available)"
     return
@@ -445,6 +475,7 @@ case_signing_verification() {
 
 case_signing_probe_isolated() {
   local name="verify signs in a disposable repository without touching an exported GIT_DIR repository or running its hooks"
+  need_gpg "${name}" || return
   if ! command -v git >/dev/null 2>&1; then
     skip "${name} (git not available)"
     return
@@ -494,6 +525,7 @@ HOOK
 
 case_existing_keyring() {
   local name="gpg-restore refuses a non-empty keyring without --force and accepts --force"
+  need_gpg "${name}" || return
   local home="${WORK}/existing/gnupg" out rc before after
   new_gnupg_home "${home}"
   if ! GNUPGHOME="${home}" gpg --batch --import "${BASE}/backup/test-secret.asc" >/dev/null 2>&1; then
@@ -523,6 +555,7 @@ case_existing_keyring() {
 
 case_keyring_guard_fails_closed() {
   local name="gpg-restore refuses when the keyring listing fails, before any import"
+  need_gpg "${name}" || return
   local home="${WORK}/guard/gnupg" bin="${WORK}/guard/bin" log="${WORK}/guard/args.log"
   local out rc real_gpg
   new_gnupg_home "${home}"
@@ -547,6 +580,7 @@ case_keyring_guard_fails_closed() {
 
 case_import_identity() {
   local name="gpg-restore --force verifies the imported secret key, not the first fingerprint in the keyring"
+  need_gpg "${name}" || return
   local home="${WORK}/identity/gnupg" backup="${WORK}/identity/backup" out rc
   new_gnupg_home "${home}"
   mkdir -p "${backup}"
@@ -580,6 +614,7 @@ case_import_identity() {
 
 case_public_only_refused() {
   local name="gpg-restore refuses a public-only export instead of claiming success"
+  need_gpg "${name}" || return
   local home="${WORK}/public-only/gnupg" backup="${WORK}/public-only/backup" out rc
   mkdir -p "${backup}"
   if ! GNUPGHOME="${BASE}/gen" gpg --batch --armor --export "${FPR}" \
@@ -612,6 +647,7 @@ case_no_key_files() {
 
 case_credentials_healthy() {
   local name="verify --credentials reports a working gh token, identity, and signing"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-healthy/home" args="${WORK}/cred-healthy/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-healthy"
@@ -635,6 +671,7 @@ case_credentials_healthy() {
 
 case_credentials_invalid() {
   local name="verify --credentials treats a rejected token as definitive (exit 2) and prints the reauth path"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-invalid/home" args="${WORK}/cred-invalid/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-invalid"
@@ -657,6 +694,7 @@ case_credentials_invalid() {
 
 case_credentials_offline() {
   local name="verify --credentials reports a network failure as unreachable, not as an invalid token"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-offline/home" args="${WORK}/cred-offline/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-offline"
@@ -677,6 +715,7 @@ case_credentials_offline() {
 
 case_credentials_offline_stale() {
   local name="verify --credentials classifies an offline network before stale invalid-token text (exit 3, no reauth)"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-offline-stale/home" args="${WORK}/cred-offline-stale/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-offline-stale"
@@ -698,6 +737,7 @@ case_credentials_offline_stale() {
 
 case_credentials_probes_pinned() {
   local name="verify --credentials pins both probes to github.com and names the credential source"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-pinned/home" args="${WORK}/cred-pinned/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/cred-pinned"
@@ -723,6 +763,7 @@ case_credentials_probes_pinned() {
 
 case_no_secret_diagnostics() {
   local name="verify never prints captured command output on failure and leaves no canary in temp files"
+  need_gpg "${name}" || return
   local base="${WORK}/secret-diag" home="${WORK}/secret-diag/home" am="${WORK}/secret-diag/am"
   local tmp="${WORK}/secret-diag/tmp" cred_out cred_rc am_out am_rc
   mkdir -p "${base}" "${tmp}"
@@ -754,6 +795,7 @@ case_no_secret_diagnostics() {
 
 case_credentials_gh_absent() {
   local name="verify --credentials skips the credential check when gh is absent"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-nogh/home" out rc
   new_verify_home "${home}" >/dev/null
 
@@ -772,6 +814,7 @@ case_credentials_gh_absent() {
 
 case_credentials_hosts_perms() {
   local name="verify warns on a group-readable hosts.yml and not on an owner-only one"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-perms/home" hosts out rc
   local -a env_args
   new_verify_home "${home}" >/dev/null
@@ -798,6 +841,7 @@ case_credentials_hosts_perms() {
 
 case_credentials_staged_copy() {
   local name="verify --credentials fails on a hosts.yml copied into the staging directory (exit 2)"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-staged/home" stage="${WORK}/cred-staged/stage" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${stage}/tree/.config/gh"
@@ -837,6 +881,7 @@ case_credentials_staged_copy_no_live() {
 
 case_credentials_staged_symlink() {
   local name="verify --credentials reports a symlinked staged credential by target and never reads it"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-staged-link/home" stage="${WORK}/cred-staged-link/stage" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${stage}/tree/.config/gh"
@@ -858,6 +903,7 @@ case_credentials_staged_symlink() {
 
 case_credentials_staging_clean() {
   local name="verify --credentials reports a clean staging directory with no credential finding"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-staged-clean/home" stage="${WORK}/cred-staged-clean/stage" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${stage}/tree/.config/mise" "${stage}/tree/.ssh"
@@ -879,6 +925,7 @@ case_credentials_staging_clean() {
 
 case_credentials_staging_live_overlap() {
   local name="verify --credentials still warns when the live credential file is inside the staging directory"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-staged-overlap/home" out rc
   new_verify_home "${home}" >/dev/null
 
@@ -895,6 +942,7 @@ case_credentials_staging_live_overlap() {
 
 case_verify_no_keyring_created() {
   local name="verify --credentials leaves a fresh home without a keyring and still prints every row"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-fresh/home" out rc
   mkdir -p "${home}"
 
@@ -918,6 +966,7 @@ case_verify_no_keyring_created() {
 
 case_verify_empty_keyring_untouched() {
   local name="verify --credentials leaves an existing empty keyring directory untouched"
+  need_gpg "${name}" || return
   local home="${WORK}/cred-empty-ring/home" out rc before after
   mkdir -p "${home}/.gnupg"
   chmod 700 "${home}/.gnupg"
@@ -937,6 +986,7 @@ case_verify_empty_keyring_untouched() {
 
 case_network_probe_skipped_without_timeout() {
   local name="verify reports SKIP for network probes when no timeout command exists"
+  need_gpg "${name}" || return
   local home="${WORK}/no-timeout/home" args="${WORK}/no-timeout/args.log" out rc
   new_verify_home "${home}" >/dev/null
   mkdir -p "${WORK}/no-timeout"
@@ -1351,6 +1401,66 @@ case_stage_refuses_home() {
   out="$(HOME="${fake_home}" "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${WORK}" 2>&1)"
   rc=$?
   expect_eq "${rc}" 2 "exit status for a parent of \$HOME"
+  finish_case "${name}"
+}
+
+# Build a tar whose member `link` is a symlink to an existing directory and
+# whose member `link/child` would be written through it. Returns non-zero (so
+# the caller skips) when the host cannot build the fixture.
+new_symlink_ancestor_tar() {
+  local base="$1"
+  mkdir -p "${base}/src/real" "${base}/outside"
+  printf 'pwned\n' > "${base}/src/real/child"
+  ln -s "${base}/outside" "${base}/src/link" 2>/dev/null || return 1
+  tar -cf "${base}/archive.tar" --transform='s|^real/|link/|' \
+    -C "${base}/src" link real/child >/dev/null 2>&1 || return 1
+  tar -tvf "${base}/archive.tar" 2>/dev/null | grep -q '^l' || return 1
+  return 0
+}
+
+case_stage_symlink_ancestor_refused() {
+  local name="stage refuses a symlink that is an ancestor of another archive entry (exit 2)"
+  local base="${WORK}/stage-symlink-ancestor" out rc
+  local dest="${base}/dest"
+  if ! new_symlink_ancestor_tar "${base}"; then
+    skip "${name} (could not build a symlink-ancestor tar)"
+    return
+  fi
+
+  out="$("${SCRIPT}" stage "${base}/archive.tar" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "ancestor of another archive entry" "names the refusal"
+  expect_contains "${out}" "symlink: link" "names the symlink member"
+  expect_contains "${out}" "entry: link/child" "names the descendant member"
+  if [[ -d "${dest}/tree" ]]; then
+    CASE_ERR+="; a refused archive produced a tree"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_post_extract_no_escape() {
+  local name="stage does not validate a tree where a member resolves outside through a symlink"
+  local base="${WORK}/stage-escape" out rc
+  local dest="${base}/dest"
+  if ! new_symlink_ancestor_tar "${base}"; then
+    skip "${name} (could not build a symlink-ancestor tar)"
+    return
+  fi
+
+  # The ancestor refusal is disabled for this case so the post-extraction
+  # lexical check is the only thing standing between the archive and a
+  # validated tree. Per-entry extraction makes the later member land through
+  # the symlink the earlier member created.
+  out="$(DOTFILES_MIGRATE_TEST_SKIP_ANCESTOR_GUARD=1 DOTFILES_MIGRATE_THROTTLE_MS=0 \
+    "${SCRIPT}" stage "${base}/archive.tar" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "exit status"
+  expect_contains "${out}" "resolves outside the tree through a symlink" "names the escape"
+  expect_contains "${out}" "entry: link/child" "names the member that escapes"
+  if [[ "$(stage_status "${dest}")" == validated ]]; then
+    CASE_ERR+="; a tree that escapes the staging root was validated"
+  fi
   finish_case "${name}"
 }
 
@@ -1847,37 +1957,39 @@ case_no_bash4_expansions() {
 
 # --- main --------------------------------------------------------------------
 
-if ! command -v gpg >/dev/null 2>&1; then
-  skip "gpg not available; all gpg-restore cases skipped"
-  printf '\nSummary: %d passed, %d failed, %d skipped\n' "${PASS}" "${FAIL}" "${SKIP}"
-  exit 0
-fi
-
 BASE="${WORK}/base"
-mkdir -p "${BASE}/backup" "${BASE}/gen"
-new_gnupg_home "${BASE}/gen"
-FPR="$(generate_key "${BASE}/gen" 'Dotfiles Test <test@example.invalid>')"
-if [[ -z "${FPR}" ]]; then
-  printf 'FATAL: could not generate the test signing key\n' >&2
-  exit 1
-fi
-if ! export_secret "${BASE}/gen" "${FPR}" "${BASE}/backup/test-secret.asc"; then
-  printf 'FATAL: could not export the test signing key\n' >&2
-  exit 1
-fi
+mkdir -p "${BASE}/backup" "${BASE}/gen" "${BASE}/other"
+FPR=""
+OTHER_FPR=""
+OTHER_SECRET=""
 
-# A second identity: proves the restore verifies the key it imported instead of
-# whatever the target keyring lists first.
-new_gnupg_home "${BASE}/other"
-OTHER_FPR="$(generate_key "${BASE}/other" 'Other Identity <other@example.invalid>')"
-if [[ -z "${OTHER_FPR}" ]]; then
-  printf 'FATAL: could not generate the second test key\n' >&2
-  exit 1
-fi
-OTHER_SECRET="${BASE}/other/test-secret.asc"
-if ! export_secret "${BASE}/other" "${OTHER_FPR}" "${OTHER_SECRET}"; then
-  printf 'FATAL: could not export the second test key\n' >&2
-  exit 1
+if (( HAVE_GPG )); then
+  new_gnupg_home "${BASE}/gen"
+  FPR="$(generate_key "${BASE}/gen" 'Dotfiles Test <test@example.invalid>')"
+  if [[ -z "${FPR}" ]]; then
+    printf 'FATAL: could not generate the test signing key\n' >&2
+    exit 1
+  fi
+  if ! export_secret "${BASE}/gen" "${FPR}" "${BASE}/backup/test-secret.asc"; then
+    printf 'FATAL: could not export the test signing key\n' >&2
+    exit 1
+  fi
+
+  # A second identity: proves the restore verifies the key it imported instead
+  # of whatever the target keyring lists first.
+  new_gnupg_home "${BASE}/other"
+  OTHER_FPR="$(generate_key "${BASE}/other" 'Other Identity <other@example.invalid>')"
+  if [[ -z "${OTHER_FPR}" ]]; then
+    printf 'FATAL: could not generate the second test key\n' >&2
+    exit 1
+  fi
+  OTHER_SECRET="${BASE}/other/test-secret.asc"
+  if ! export_secret "${BASE}/other" "${OTHER_FPR}" "${OTHER_SECRET}"; then
+    printf 'FATAL: could not export the second test key\n' >&2
+    exit 1
+  fi
+else
+  skip "gpg-restore and signing cases (gpg not available)"
 fi
 
 case_dry_run
@@ -1938,6 +2050,8 @@ case_stage_uppercase_extension
 case_stage_zstd
 case_stage_zst_zip
 case_stage_refuses_home
+case_stage_symlink_ancestor_refused
+case_stage_post_extract_no_escape
 
 case_rebase_account_rename
 case_rebase_chain

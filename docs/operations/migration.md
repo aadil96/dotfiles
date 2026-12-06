@@ -105,58 +105,70 @@ Stop here if either value differs. Re-download instead of repairing.
 
 Staging needs the extracted tree, not just the archive. Compression ratios for dotfiles
 and caches vary widely, so either read the real expanded size or assume 2.5x the
-archive size.
+archive size. Define the working paths once; every later step reuses them:
 
 ```sh
-STAGE="${HOME}/migration/staging"
+MIGRATION="${HOME}/migration"
+TREE="${MIGRATION}/staged-tree"
+INVENTORY="${MIGRATION}/inventory.txt"
+UNWRAP="${MIGRATION}/unwrap"        # shape D only
 
 # Free space on the filesystem that will hold the staging tree.
-df -h "$(dirname "$STAGE")"
-
-# Real decompressed size, when the payload is a zstd stream.
-zstd -l "$ARCHIVE"
+df -h "$(dirname "$TREE")"
 ```
 
+Read the expanded size with the tool that matches the shape:
+
+- **Shape C, `backup.tar.zst`** — `zstd -l "$ARCHIVE"`.
+- **Shape D, `archive.zip.zst`** — `zstd -l "$ARCHIVE"` for the wrapper; assume 2.5x for
+  the inner ZIP.
+- **Shapes A and B, AES ZIP** — `7z l -p "$ARCHIVE"` (prompts) reports the unpacked size.
+  Info-ZIP `unzip -l "$ARCHIVE"` also works on a non-encrypted ZIP but not on AES.
+
 `zstd -l` prints the decompressed size in the content-size column. If it reports
-`(unknown)` or the payload is a bare ZIP, assume 2.5x.
+`(unknown)`, or the payload is a ZIP, assume 2.5x.
 
 Extract on the same filesystem that will hold the result. Extracting to a small `/tmp`
 and moving afterwards fails halfway and wastes the whole unlock.
 
-### Step 4 — Check which tool can read the payload
+### Step 4 — Check the tools each shape needs
 
-Two capabilities are separate here, and only one of them is installed:
+The reader you need depends on the shape. Nothing here is universal:
 
-- **Inner payload decompression** — zstd plus tar. This is the supported path and it is
-  always available.
-- **AES ZIP decryption** — needs a 7-Zip build (`7z` or `7zz`). This is the fallback, and
-  it is not installed by default.
+| Shape | Payload                             | Required tools      | Optional           |
+| ----- | ----------------------------------- | ------------------- | ------------------ |
+| A     | AES ZIP containing `backup.tar.zst` | `7z`, `zstd`, `tar` | `bsdtar`           |
+| B     | AES ZIP containing the files        | `7z`                | —                  |
+| C     | plain `backup.tar.zst`              | `zstd`, `tar`       | `bsdtar`           |
+| D     | `archive.zip.zst` (no AES)          | `zstd`, `unzip`     | `bsdtar`           |
+
+Confirm the tools and the exact flags the commands below use:
 
 ```sh
-unzip -v | head -1     # Info-ZIP, present, no AES support
-zstd --version         # present, supports -d, -t, -l
-7z i                   # full 7-Zip build, usually absent
-7zz version            # standalone 7-Zip binary, usually absent
+7z i            # full 7-Zip: lists the zip format and AES codecs (shapes A, B)
+zstd --version  # 1.4+; -d, -dc, -t, -l (shapes A, C, D)
+tar --version   # GNU tar; -tf - and -xf - -C DIR read and write a pipe
+unzip -v        # Info-ZIP 6.0; -t, -q, -o, -d, -Z, -Z1 (shape D)
 ```
 
-What to expect:
+What each capability means:
 
 - **Info-ZIP `unzip` cannot read AES ZIPs.** It bails on encrypted entries with
   `unsupported compression method 99` (or `need PK compat. v5.1`). That message is the
-  "encrypted payload" failure, not a corrupt archive.
+  "encrypted payload" failure, not a corrupt archive, so shapes A and B require `7z`.
 - **`7z` and `7zz` are not installed by default** on a fresh machine from this repo.
-  They are the only readers here that can prompt for an AES password safely; see the
-  fallback section.
+  `7z x -so` streams a member to stdout, `7z x -oDIR` extracts, `7z t` tests CRCs,
+  `7z l` lists, and `-p` with no value prompts. See the fallback section.
 - **`bsdtar` can read AES ZIPs**, but only via `--passphrase <value>`, which puts the
-  password into process arguments. Do not use it for this archive.
+  password into process arguments. Do not use it for this archive. It can read shapes C
+  and D from stdin (`bsdtar -xf -`), which is an optional substitute for `tar`/`unzip`.
 
 Verify the container itself is intact before spending an unlock on it:
 
 ```sh
-zstd -t "$ARCHIVE"     # zstd stream checksum, when wrapped
+zstd -t "$ARCHIVE"     # shapes C and D: zstd stream checksum
+7z t -p "$ARCHIVE"     # shapes A and B: AES ZIP CRCs (prompts once)
 ```
-
-`zstd -t` prints `<file> : Decoding OK` and exits non-zero on a bad checksum.
 
 ### Step 5 — Keep the password out of argv, history, and logs
 
@@ -169,135 +181,117 @@ never appear in:
   written to `~/.zsh_history` / `~/.bash_history`.
 - **Logs** — `set -x`, `trap DEBUG`, and CI echo-back all render expanded variables.
 
-Read it into a variable once, without echo:
+Use `7z`'s prompt. For a ZIP payload write `-p` with **no value**; 7-Zip then reads the
+password from the terminal without echoing it:
 
 ```sh
-# -s suppresses echo, so the value is not rendered on the terminal or in the
-# scrollback buffer. -r stops backslashes from being eaten. IFS= keeps
-# leading/trailing whitespace intact.
-IFS= read -rs -p 'Archive password: ' ARCHIVE_PW
-printf '\n' >&2
+7z x -so -p "$ARCHIVE" ...     # shape A: prompts; password never in argv
+7z x -p -o"$TREE" "$ARCHIVE"   # shape B: prompts; password never in argv
 ```
 
-Then feed it to the decryptor **over stdin**, and pipe the plaintext on. `zstd` is not
-the encryption layer: it only decompresses what the decryptor already produced, so the
-password enters the pipe on the left and never becomes an argument:
+`7z x -p"$ARCHIVE_PW" ...` and `--passphrase "$PW"` are the unsafe forms and are
+forbidden: the value appears in `ps` and in shell history even when it was read
+silently. There is no need to hold the password in a shell variable at all; if a tool
+ever requires one, read it with `IFS= read -rs` and pass it on stdin, never as an
+argument.
+
+### Step 6 — Unwrap or unlock into fresh directories
+
+Every write goes into a directory created for this run. `mkdir -m 0700` fails on an
+existing path, so a second run cannot silently truncate the first tree:
 
 ```sh
-# Password travels on stdin only (-pass stdin); nothing lands in argv.
-printf '%s' "$ARCHIVE_PW" \
-  | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass stdin \
-      -in "<archive>.tar.zst.enc" \
-  | zstd -d \
-  | tar -xf - -C "$STAGE"
+mkdir -m 0700 -- "$MIGRATION" 2>/dev/null || true   # parent may already exist
+mkdir -m 0700 -- "$TREE" || { echo "refusing: ${TREE} already exists" >&2; exit 1; }
 ```
 
-Clear the variable as soon as the unlock finishes:
+Pick the one shape that matches the archive. Run it in bash or zsh: `tee >(...)` is
+process substitution, which `sh`/`dash` cannot parse. This manual `$TREE` is separate
+from the `<dest>/tree` that `dotfiles-migrate stage` writes; use one path or the other,
+not both into the same directory.
 
-```sh
-unset ARCHIVE_PW
-```
+#### Shape A — AES ZIP containing `backup.tar.zst`
 
-When the payload is a ZIP rather than a raw AES stream, the equivalent safe form is
-`7z`'s prompt: `7z x -p "$ARCHIVE"`, with **no value after `-p`**. 7-Zip then reads the
-password from the terminal without echoing it. `7z x -p"$ARCHIVE_PW" "$ARCHIVE"` is the
-unsafe form and is forbidden.
-
-### Step 6 — Unlock, inventory, and stage in one pass
-
-Every unlock is an interactive prompt. Inventory and extraction are two reads of the
-same authenticated stream, so doing them as two commands costs two prompts — and the
-second prompt arrives after a long extract, when a typo is most expensive and most
-likely to be mistaken for a bad archive.
-
-Do both from one unlock. `tee` with a process substitution duplicates the stream: one
-branch writes the listing, the other extracts.
-
-```sh
-ARCHIVE="${HOME}/Downloads/<archive>.zip.zst"
-STAGE="${HOME}/migration/staging"
-INVENTORY="${HOME}/migration/inventory.txt"
-
-mkdir -p "$STAGE" "$(dirname "$INVENTORY")"
-
-# Wrapped variant: unwrap the transfer container first. No password is involved
-# here, and 7-Zip cannot read a zstd stream, so this has to happen before the unlock.
-zstd -dc "$ARCHIVE" > "${ARCHIVE%.zst}"
-
-# One 7z unlock (prompts once) feeds both consumers: the listing and the staged tree.
-7z x -so -p "${ARCHIVE%.zst}" \
-  | tee >(tar -tvf - > "$INVENTORY") \
-  | tar -xf - -C "$STAGE"
-```
-
-`7z x -so` writes the decrypted stream to stdout, so the plaintext never lands on disk
-and the inner `tar.zst` needs no second temporary copy. `-p` with no value prompts. The
-inner `tar.zst` is decompressed on the fly by `tar` reading the pipe, which is why this
-stays a single pass.
-
-The unwrap step does need free space equal to the ZIP itself. Remove it once the staged
-tree is verified, since the wrapped original is still the source of truth:
-
-```sh
-rm -f "${ARCHIVE%.zst}"
-```
-
-For a bare AES ZIP (no zstd wrapper), the unlock is the only authenticated step:
+Required: `7z` (AES), `zstd`, `tar`.
 
 ```sh
 7z x -so -p "$ARCHIVE" \
-  | tee >(tar -tvf - > "$INVENTORY") \
-  | tar -xf - -C "$STAGE"
+  | zstd -dc \
+  | tee >(tar -tvf - > "$INVENTORY") >(tar -xf - -C "$TREE") >/dev/null
 ```
 
-For a payload that is already a plain zstd stream (no AES layer), the same one-pass
-shape drops the unlock step:
+`7z x -so` writes the decrypted inner file to stdout; `-p` with no value prompts. If the
+ZIP holds more than one member, name the one to stream:
+`7z x -so -p "$ARCHIVE" backup.tar.zst`. `zstd -dc` decompresses that inner stream
+**before** `tee` splits it, so both consumers read tar bytes. Sending the still-compressed
+bytes to `tar` is the bug this shape used to document: GNU tar exits 2 on a zstd header.
+
+#### Shape B — AES ZIP containing the files
+
+Required: `7z` only. There is no inner tar, so 7-Zip writes the decrypted tree directly:
+
+```sh
+7z x -p -o"$TREE" "$ARCHIVE"
+```
+
+`-o` takes the directory with no space (`-o"$TREE"`). To inventory first, use
+`7z l -p "$ARCHIVE"`; it prompts again.
+
+#### Shape C — plain `backup.tar.zst`
+
+Required: `zstd`, `tar`.
 
 ```sh
 zstd -dc "$ARCHIVE" \
-  | tee >(tar -tvf - > "$INVENTORY") \
-  | tar -xf - -C "$STAGE"
+  | tee >(tar -tvf - > "$INVENTORY") >(tar -xf - -C "$TREE") >/dev/null
 ```
 
-If you want to see the contents before extracting, take the listing as its own
-authenticated read. That costs a second unlock, so prefer the combined command above
-for anything large:
+#### Shape D — `archive.zip.zst` (zstd-wrapped ZIP, no AES)
+
+Required: `zstd`, Info-ZIP `unzip`. `unzip` needs a seekable file, so unwrap into a new
+private directory first. A fresh directory and a fresh file are the no-truncation
+guarantee:
 
 ```sh
-# Wrapped variant: list the unwrapped ZIP, not the zstd container.
-7z l -p "${ARCHIVE%.zst}"
+mkdir -m 0700 -- "$UNWRAP" || { echo "refusing: ${UNWRAP} already exists" >&2; exit 1; }
+zstd -dc "$ARCHIVE" > "$UNWRAP/archive.zip"
+unzip -tqq "$UNWRAP/archive.zip"      # integrity, before anything can delete it
+unzip -q -o "$UNWRAP/archive.zip" -d "$TREE"
+unzip -Z1 "$UNWRAP/archive.zip" > "$INVENTORY"
 ```
 
-Run the extraction inside an interactive shell. `tee >(...)` needs bash or zsh process
-substitution; `sh` and `dash` will fail on the syntax before the password is even read.
+### Step 7 — Validate, then remove
 
-### Step 7 — Verify the staged tree
-
-A completed extract is not a correct extract. Compare the tree against the inventory
-taken during the same unlock:
+A completed extract is not a correct extract. Compare the tree against the inventory and
+re-test the container before deleting anything:
 
 ```sh
-du -sh "$STAGE"                    # plausible size, not near zero
-wc -l "$INVENTORY"                 # entries recorded during the unlock
-find "$STAGE" -type f | wc -l      # files actually on disk
+du -sh "$TREE"                     # plausible size, not near zero
+find "$TREE" -type f | wc -l       # files actually on disk
+wc -l "$INVENTORY"                 # entries recorded during the unlock (A and C)
+test -d "$TREE/.config" && echo "config present"
+test -d "$TREE/.local/share" && echo "data present"
 ```
 
-The two counts should agree, allowing for directory entries in the listing. Spot-check
-that the paths you expect exist before the old machine is retired:
+The counts should agree, allowing for directory entries in the listing. Integrity-test
+the ZIP **before** any step deletes it, and only remove the downloaded archive after
+extraction **and** validation both succeed:
 
 ```sh
-ls -l "$STAGE"
-test -d "$STAGE/.config" && echo "config present"
-test -d "$STAGE/.local/share" && echo "data present"
+# Shapes A and B: AES ZIP CRCs (prompts once).
+7z t -p "$ARCHIVE"
+
+# Shape D: re-test the unwrapped ZIP, then remove only the unwrapped copy.
+unzip -tqq "$UNWRAP/archive.zip"
+rm -f "$UNWRAP/archive.zip"
+
+# Shapes C and D: zstd stream checksum.
+zstd -t "$ARCHIVE"
 ```
 
-Run the container integrity check once more against the source file to prove the
-archive was not damaged during the unlock:
-
-```sh
-zstd -t "$ARCHIVE"                 # zstd stream checksum, wrapped payload
-7z t -p "${ARCHIVE%.zst}"          # AES ZIP CRCs; prompts once for the password
-```
+Do not `rm "$ARCHIVE"` itself until the staged tree and `dotfiles-migrate inventory`
+are both clean. The wrapped original is the only copy that can be re-unlocked if a
+later step fails.
 
 ### Fallback: 7z and 7zz
 
@@ -326,8 +320,9 @@ sudo apt install 7zip
 ```
 
 Both packages install a `7z` (and usually `7zz`) binary. Re-run `7z i` after
-installing to confirm the format list, then continue at step 6. Prefer the zstd plus
-tar path when both are available: it needs no extra package and no elevated install.
+installing to confirm the format list, then continue at step 6. Only shapes A and B need
+the extra 7-Zip package; shapes C and D use `zstd` plus `tar`/`unzip` and need no
+elevated install.
 
 ### Checklist
 
@@ -336,11 +331,13 @@ tar path when both are available: it needs no extra package and no elevated inst
 - [ ] `stat -c '%s'` equals `<archive-bytes>`
 - [ ] `sha256sum` equals `<archive-sha256>`
 - [ ] Free space on the staging filesystem covers the expanded size
-- [ ] Payload reader confirmed before unlocking (`unzip -v`, `7z i`, `zstd --version`)
-- [ ] Password entered by prompt or stdin, never in argv, history, or logs
-- [ ] One unlock produced both the inventory and the staged tree
+- [ ] Required tools for the chosen shape confirmed (`7z`, `zstd`, `tar`, `unzip`)
+- [ ] Password entered by prompt, never in argv, history, or logs
+- [ ] Tree and unwrap directories were created new with mode `0700`
+- [ ] The inner stream was decompressed before it was split (shapes A and C)
 - [ ] Staged file count matches the inventory
-- [ ] `ARCHIVE_PW` unset after the unlock
+- [ ] Container integrity-tested before any copy was removed
+- [ ] Downloaded archive kept until extraction and validation both succeeded
 
 ## Staging the archive safely
 
@@ -395,9 +392,17 @@ Before the first file lands in `tree/`, the command:
    back at [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock).
 4. Rejects unsafe entries: absolute paths, any `..` segment, and device, FIFO,
    or socket entries. The unsafe path is printed and nothing is extracted.
-5. Compares free space on the destination filesystem with the reported
+5. Rejects a symlink member that is a parent of another member, because extracting
+   the descendant would write through the link, outside the tree. Both entries are
+   named and nothing is extracted.
+6. Compares free space on the destination filesystem with the reported
    uncompressed size (`zstd -l`, `gzip -l`, `unzip -l`, or the tar size). When
    the size cannot be determined, it warns and continues.
+
+After extraction, before the tree is validated, a lexical check resolves each
+member's parent components without following links and fails (exit 1) if any resolves
+outside the tree. A legitimate symlink leaf that points outside is allowed; only a
+symlink used as an ancestor is a failure.
 
 ### Resume and interruption recovery
 
@@ -433,11 +438,11 @@ scrolled. To recover from a failure:
 ### Exit codes
 
 - `0` — the tree is validated and matches the manifest.
-- `1` — integrity, extraction, or manifest verification failed; `error.txt` has
-  the detail.
+- `1` — integrity, extraction, manifest verification, or the post-extraction
+  escape check failed; `error.txt` has the detail.
 - `2` — refused before extraction: unsafe destination, encrypted archive,
-  unsafe entry, insufficient disk space, or a resume against a different or
-  already validated archive.
+  unsafe entry, a symlink that is an ancestor of another entry, insufficient
+  disk space, or a resume against a different or already validated archive.
 - `3` — reserved for partial results; staging does not currently return it.
 
 The script contains test-only interruption seams used by
@@ -534,10 +539,30 @@ The log must print `Good signature from "<uid>"`. A passphrase prompt during the
 commit is normal; the key material and the passphrase never go on a command line
 and never reach the terminal echo.
 
-### Enable signing only after verification
+### Two stages: restore-time proof, then install-time activation
 
-Nothing in this repo enables signing by itself. Once the disposable commit shows
-a good signature, set the key and turn signing on:
+Signing is enabled by two separate mechanisms that run at different times. Keep them
+apart:
+
+1. **Restore-time verification (this runbook).** `dotfiles-migrate gpg-restore --apply`
+   imports the keys and makes one signed commit in a disposable repository. It does not
+   write any Git config. A good signature proves the key works; it is not activation.
+2. **Install-time activation (chezmoi hook).** On `chezmoi apply`, the hook
+   `.chezmoiscripts/run_onchange_after_02-enable-gpg-preset.sh.tmpl` writes
+   `~/.config/git/portable-signing.conf` containing `[commit] gpgsign = true` and
+   enables `gpg-sign-preset.service`. It only does this when a signing key is
+   configured and the secret key exists locally. `~/.gitconfig` includes that managed
+   file when `.gpg_signing_key` is set, so the hook — not this runbook — is what turns
+   `commit.gpgsign` on.
+
+On a fresh machine the **install hook wins**: after `chezmoi apply` with a configured,
+locally present key, `commit.gpgsign=true` is active even if you never ran the manual
+`git config` below. If the key is configured but missing locally, the hook prints that
+signing stays disabled and removes its managed file; restore the key, then re-apply. If
+no key is configured, no include is written and signing stays off.
+
+To activate by hand — for example when the key is restored but the hook has not run
+yet — set the key and enable signing exactly as the hook would:
 
 ```sh
 git config --global user.signingkey "<fingerprint>"
@@ -587,24 +612,32 @@ The rows, in order:
 | ---------------------- | ----------------------------------------------------------------- |
 | `gh hosts.yml perms`   | The saved credential file is owner-only (`0600`) or absent.       |
 | `gh hosts.yml staging` | Only with `--staging-dir`: the file is outside that tree.         |
+| `staged credential`    | Only with `--staging-dir`: no credential file sits inside it.     |
 | `gh api reachability`  | `api.github.com` answers, using a short-timeout rate-limit probe. |
 | `gh credential`        | The saved token is accepted, rejected, missing, or unknown.       |
 | `git user.name`        | A Git identity is configured.                                     |
 | `git user.email`       | A Git email is configured.                                        |
 | `git signing`          | A signed commit works in a disposable repository.                 |
 
+The `git signing` row is a classified result: `OK` for a good signature, `WARN` when a
+commit was made without one, `FAIL` when the probe failed. The raw probe log is never
+printed.
+
 Exit codes:
 
 - `0` — every check ran and passed.
-- `2` — the saved GitHub token is definitively invalid, or an installed
-  AgentMemory service does not answer.
+- `2` — the saved GitHub token is definitively invalid, a credential file was found
+  inside the staging directory, or an installed AgentMemory service does not answer.
 - `3` — partial: some checks were skipped or warned (for example `gh` is not
-  installed, the network was down, the credential file is group-readable).
+  installed, the network was down, the credential file is group-readable, or the
+  AgentMemory unit is active but disabled).
 - `1` — usage error.
 
-A network failure reports `api.github.com unreachable` with `WARN`, never a
-rejected token: offline is not a credential problem, and reauthenticating
-cannot fix it. `gh` missing entirely is `SKIP`, not a failure.
+A credential found inside `--staging-dir` is a `FAIL` row and exits 2: the file would be
+copied into a shared backup. A network failure reports `api.github.com unreachable`
+with `WARN` and exits 3 — never a rejected token and never a reauthentication step:
+offline is not a credential problem, and `gh auth login` cannot fix it. `gh` missing
+entirely is `SKIP`, not a failure.
 
 ### Reauthenticate a rejected token
 
@@ -660,8 +693,8 @@ probe sends only a fixed health query.
 | `agentmemory mcp`      | A recall probe runs when a client is registered; otherwise a manual step is printed. |
 
 Statuses and exit codes match the credential check: `0` working, `3` partial or
-skipped, `2` a service that is installed and enabled but not answering, `1`
-usage.
+skipped (including an active but disabled unit), `2` a service that is installed and
+enabled but not answering, `1` usage.
 
 ### What the endpoint status means
 
@@ -681,15 +714,38 @@ The probe is `http://localhost:3111/agentmemory/livez` with a short timeout.
 
 ### Matching a failure to its cause
 
-| Detail in the table                        | Cause                                                       | Next command                                        |
-| ------------------------------------------ | ----------------------------------------------------------- | --------------------------------------------------- |
-| `unit not installed`                       | The user unit was never restored.                           | `systemctl --user enable --now agentmemory.service` |
-| `not active (state: inactive, enabled)`    | Installed and enabled, but not running.                     | `systemctl --user start agentmemory.service`        |
-| `active (enabled)` + `connection refused`  | The unit is up, the daemon inside is not.                   | `journalctl --user -u agentmemory.service -n 40`    |
-| `active (enabled)` + `timeout`             | Wrong port, or a firewall.                                  | `ss -ltnp`                                          |
-| `no agentmemory MCP entry ... host config` | The host has no MCP registration.                           | `mise which agentmemory-mcp`                        |
-| `no recall response ... may predate`       | Registered, but the session is older than the registration. | Start a new session.                                |
-| `systemd user bus unavailable`             | A container or WSL without user systemd.                    | Check the service on the host.                      |
+| Detail in the table                        | Cause                                                       | Next command                                              |
+| ------------------------------------------ | ----------------------------------------------------------- | --------------------------------------------------------- |
+| `unit not installed`                       | The user unit was never restored.                           | restore the unit, then `daemon-reload`, `enable`, `start` |
+| `not active (state: inactive, enabled)`    | Installed and enabled, but not running.                     | `systemctl --user start agentmemory.service`              |
+| `active but not enabled`                   | Running now, but it will not start at boot.                 | `systemctl --user enable agentmemory.service`             |
+| `active (enabled)` + `connection refused`  | The unit is up, the daemon inside is not.                   | `journalctl --user -u agentmemory.service -n 40`          |
+| `active (enabled)` + `timeout`             | Wrong port, or a firewall.                                  | `ss -ltnp`                                                |
+| `no agentmemory MCP entry ... host config` | The host has no MCP registration.                           | `mise which agentmemory-mcp`                              |
+| `no recall response ... may predate`       | Registered, but the session is older than the registration. | Start a new session.                                      |
+| `systemd user bus unavailable`             | A container or WSL without user systemd.                    | Check the service on the host.                            |
+
+### Installing, enabling, and starting the unit in order
+
+Never enable or start a unit before it exists. The order is install, reload, enable,
+start:
+
+```sh
+# 1. Install: restore the unit (chezmoi apply) or copy it to
+#    ~/.config/systemd/user/agentmemory.service.
+chezmoi apply
+
+# 2. Reload the user manager so it reads the new unit file.
+systemctl --user daemon-reload
+
+# 3. Enable at boot, then start now.
+systemctl --user enable agentmemory.service
+systemctl --user start agentmemory.service
+```
+
+`enable --now` is only safe at step 3, after steps 1 and 2. The check reports `unit not
+installed` when the unit file is absent, and `active but not enabled` (exit 3) when the
+daemon runs but would not start at boot.
 
 The AgentMemory service is `Type=forking` with a 180-second start timeout: the
 CLI exits after its worker daemon is ready, so a service that looks `inactive`

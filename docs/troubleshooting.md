@@ -130,6 +130,8 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
 - Git signing is only enabled when a key is explicitly configured (`GPG_KEY` or saved config) and locally present.
 - The gpg-preset systemd service only enables when `gpg --list-secret-keys` finds the configured key; otherwise the service is skipped.
+- Two stages matter. `dotfiles-migrate gpg-restore --apply` proves the key with a signed commit in a throwaway repository but writes no Git config. The `run_onchange_after_02-enable-gpg-preset` hook writes `commit.gpgsign = true` into the managed `~/.config/git/portable-signing.conf` and enables `gpg-sign-preset.service`; that hook is what activates signing.
+- On a fresh machine the **install hook wins**: after `chezmoi apply` with a configured, locally present key, signing is on even if you never ran `git config`. If the key is configured but absent locally, the hook leaves signing off; restore the key and re-apply.
 - Set `GPG_KEY` at install time (or in saved config) and ensure the secret key exists locally, then re-apply.
 
 ### `opencode` still launches OpenCode v1
@@ -259,7 +261,7 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 
 - **Symptom**: `git commit -S` fails with `gpg: signing failed: No secret key`, or `gpg --list-secret-keys` prints nothing after the dotfiles were restored.
 - **Cause**: the backup included the key files but they were never imported into the live keyring. This is missing key material, not a signing-configuration problem; changing `commit.gpgsign` or `user.signingkey` does not create the key.
-- **Fix**: dry-run the restore, apply it, then confirm a signed commit works before enabling signing:
+- **Fix**: dry-run the restore, apply it, then rely on the probe's classified result:
 
   ```sh
   dotfiles-migrate gpg-restore "$HOME/migration/staging/gpg"
@@ -267,13 +269,13 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   git config --global user.signingkey "<fingerprint>"
   ```
 
-  Full steps, including the disposable-repository check and existing-keyring handling, are in [GPG keyring restore and Git signing](operations/migration.md#gpg-keyring-restore-and-git-signing).
+  `--apply` prints only a classified result (`good signature`, `WARN` unsigned, or `FAIL`) and never the raw probe log. On a fresh machine the chezmoi hook enables `commit.gpgsign` after apply when the key is configured and present, so the manual `git config` is optional there. Full steps, including the disposable-repository check and existing-keyring handling, are in [GPG keyring restore and Git signing](operations/migration.md#gpg-keyring-restore-and-git-signing).
 
 ### gh CLI returns HTTP 401 after a restore
 
 - **Symptom**: `gh` commands fail with `HTTP 401: Bad credentials`, or `gh auth status` reports `The token in .../hosts.yml is invalid`, right after the dotfiles were restored. `git push` over SSH still works, and a connected GitHub integration can still read the repository.
 - **Cause**: the saved CLI credential in `~/.config/gh/hosts.yml` is invalid, expired, or missing. It is not a repository permission problem, and it is not proof that the restore failed: the integration holds a separate authorization, so a working integration says nothing about the CLI token.
-- **Fix**: run the credential check, then reauthenticate:
+- **Fix**: run the credential check; it separates a rejected token (exit 2) from an unreachable network (exit 3), and a credential copied into the staging directory is also exit 2:
 
   ```sh
   dotfiles-migrate verify --credentials
@@ -281,7 +283,7 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   gh auth status
   ```
 
-  `gh auth login` needs a browser-capable session. Treat a `WARN api.github.com unreachable` row differently from `FAIL saved token rejected by GitHub`: offline cannot be fixed by logging in again. Full steps are in [Credential health after restore](operations/migration.md#credential-health-after-restore).
+  `gh auth login` needs a browser-capable session, and only a `FAIL saved token rejected by GitHub` calls for it. A `WARN api.github.com unreachable` row (exit 3) is a network problem, not a credential problem: logging in again cannot fix it. A `FAIL staged credential` row (exit 2) means a token, key, or `hosts.yml` sits inside the staging directory; remove it before sharing the backup. Full steps are in [Credential health after restore](operations/migration.md#credential-health-after-restore).
 
 ### AgentMemory tools missing after a restore
 
@@ -295,6 +297,7 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   ```
 
   The table separates the causes: `not active` is the service, `connection refused` with an active unit is the daemon or its startup, and `no agentmemory MCP entry` or `no recall response ... may predate` means the host registration or the session, not the service. `HTTP 401` on `/agentmemory/livez` is a healthy, protected service, not a failure.
+- **Order the unit operations**: install (restore the unit, for example with `chezmoi apply`), then `systemctl --user daemon-reload`, then `systemctl --user enable agentmemory.service`, then `systemctl --user start agentmemory.service`. Do not run `enable --now` before the unit file exists. Exit codes: `0` working, `3` partial (including an active but disabled unit), `2` installed and enabled but not answering.
 - **Note**: the unit is `Type=forking` with a 180-second start timeout, so re-check `status` before restarting it in a loop. Full steps are in [AgentMemory health after restore](operations/migration.md#agentmemory-health-after-restore).
 
 ### Extraction rejected absolute symlinks
