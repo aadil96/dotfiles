@@ -235,3 +235,10 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - **Fix**: Ensure the preset script ran: `~/.local/bin/gpg-sign-preset`. Run it manually to verify.
 - **If keyring locked** (e.g., headless/SSH before graphical login): `secret-tool lookup service gpg-signing keygrip <grip>` will fail. Log in graphically, or unlock gnome-keyring with `gnome-keyring-daemon --unlock`.
 - **Verify signing works**: after preset, run `echo test | gpg --batch --sign -u C8B994F19E7D34D9` — should succeed with no prompt. Check `git log --show-signature` for "Good signature".
+
+### Migration archive will not download or unlock
+
+- **Symptom**: the Google Drive connector stops or returns a tiny HTML file above the large-file threshold, the direct URL opens a Google sign-in page, and `unzip` fails on the downloaded archive with `unsupported compression method 99`.
+- **Cause**: Drive serves large binaries behind a sign-in and virus-scan confirmation page, so the connector receives HTML instead of file bytes. Separately, Info-ZIP `unzip` cannot read WinZip AES entries, and `7z` is not installed by default.
+- **Fix**: download from a signed-in browser session, verify `stat -c '%s'` and `sha256sum` against the published size and digest, then unlock and stage in one pass. Full steps in [docs/operations/migration.md](operations/migration.md).
+- **Never** pass the archive password as an argument (`7z -p"$PW"`, `--passphrase "$PW"`): it appears in `ps`, in shell history, and in logs. Use a prompt or stdin, and `unset` the variable afterwards.

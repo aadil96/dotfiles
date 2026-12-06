@@ -1,0 +1,340 @@
+# Migration runbook
+
+Move a workstation's dotfiles, secrets, and tool configuration to a new machine with a
+single recoverable backup and a verifiable restore.
+
+Migration backups are large (multi-GB) and encrypted. Two failures dominate the
+transfer and the restore, and both are avoidable:
+
+- **Transfer.** The Google Drive connector cannot pull the archive once it crosses the
+  large-file threshold. The download must come from a signed-in browser session.
+- **Unlock.** The default archive tooling on a stock machine cannot read the encrypted
+  payload, so the archive appears corrupt when it is only unreadable.
+
+This runbook starts at the point the backup archive already exists and has been shared
+with the target machine. Later sections cover staging, link rebase, credential restore,
+and service health checks; each is appended as its own top-level section.
+
+Rules that apply to every section:
+
+- Never put a password on a command line. Prompts and stdin only.
+- Never hardcode a personal path. Use `$HOME` and `<placeholders>`.
+- Verify before extracting. A wrong checksum costs minutes; a half-extracted tree can
+  cost the old machine.
+
+## Runbook sections
+
+- [Large encrypted backup: download and unlock](#large-encrypted-backup-download-and-unlock)
+- Inventory and staging (planned)
+- Symlink and path rebase (planned)
+- GPG keyring restore (planned)
+- Credential and service health check (planned)
+
+## Large encrypted backup: download and unlock
+
+The archive is a WinZip AES-256 encrypted ZIP, optionally wrapped in a zstd stream.
+The wrapper is not the encryption layer; it only shrinks the transfer. Typical names:
+
+- `<archive>.zip` — AES-256 encrypted ZIP
+- `<archive>.zip.zst` — the same ZIP inside a zstd stream
+
+Substitute both with the real filename from the Drive share. Record the published size
+and checksum as `<archive-bytes>` and `<archive-sha256>`; the exporter provides them
+alongside the file.
+
+### Why the Drive connector fails
+
+Google Drive does not serve large binaries byte-for-byte to an unauthenticated or
+connector-driven request. Above the large-file threshold the file is gated behind a
+sign-in and virus-scan confirmation page, so a connector download receives that HTML
+document — or a redirect to a sign-in URL — instead of the archive, and truncates.
+
+Symptoms in order of how they usually appear:
+
+- The download "succeeds" but is a few kilobytes of HTML.
+- The direct URL opens a Google sign-in page in a normal browser.
+- The connector reports a size or content-type mismatch instead of a file.
+
+Do not retry the connector in a loop. Retrying cannot pass an interactive gate.
+
+### Step 1 — Download in a signed-in browser
+
+1. Open the Drive share in the browser where the account is already signed in.
+2. Use **Download** on the file. Do not use *Open in Drive* or the preview pane; those
+   stream a reduced preview, not the archive.
+3. Save into `$HOME/Downloads` and let the transfer finish. If Drive warns that the
+   file cannot be virus-scanned, choose **Download anyway**.
+4. Do not select "Keep" on a partial file, and do not resume a different download into
+   the same name.
+
+Confirm the result is a real archive and not an HTML page:
+
+```sh
+ARCHIVE_DIR="${HOME}/Downloads"
+ARCHIVE="${ARCHIVE_DIR}/<archive>.zip"
+
+ls -l "$ARCHIVE"
+file "$ARCHIVE"
+```
+
+`file` must report `Zip archive data` (or `Zstandard compressed data` for the wrapped
+variant). `HTML document` means the gate was hit again; go back to step 1.
+
+### Step 2 — Verify size and SHA-256
+
+Both checks are mandatory. Size catches a truncated transfer, SHA-256 catches a
+complete but corrupt or substituted one.
+
+```sh
+# Bytes on disk; must equal <archive-bytes> exactly.
+stat -c '%s %n' "$ARCHIVE"
+
+# Digest; must equal <archive-sha256> exactly.
+sha256sum "$ARCHIVE"
+```
+
+On macOS the same data comes from `stat -f '%z %N' "$ARCHIVE"` and
+`shasum -a 256 "$ARCHIVE"`.
+
+Stop here if either value differs. Re-download instead of repairing.
+
+### Step 3 — Confirm free disk space before extracting
+
+Staging needs the extracted tree, not just the archive. Compression ratios for dotfiles
+and caches vary widely, so either read the real expanded size or assume 2.5x the
+archive size.
+
+```sh
+STAGE="${HOME}/migration/staging"
+
+# Free space on the filesystem that will hold the staging tree.
+df -h "$(dirname "$STAGE")"
+
+# Real decompressed size, when the payload is a zstd stream.
+zstd -l "$ARCHIVE"
+```
+
+`zstd -l` prints the decompressed size in the content-size column. If it reports
+`(unknown)` or the payload is a bare ZIP, assume 2.5x.
+
+Extract on the same filesystem that will hold the result. Extracting to a small `/tmp`
+and moving afterwards fails halfway and wastes the whole unlock.
+
+### Step 4 — Check which tool can read the payload
+
+Two capabilities are separate here, and only one of them is installed:
+
+- **Inner payload decompression** — zstd plus tar. This is the supported path and it is
+  always available.
+- **AES ZIP decryption** — needs a 7-Zip build (`7z` or `7zz`). This is the fallback, and
+  it is not installed by default.
+
+```sh
+unzip -v | head -1     # Info-ZIP, present, no AES support
+zstd --version         # present, supports -d, -t, -l
+7z i                   # full 7-Zip build, usually absent
+7zz version            # standalone 7-Zip binary, usually absent
+```
+
+What to expect:
+
+- **Info-ZIP `unzip` cannot read AES ZIPs.** It bails on encrypted entries with
+  `unsupported compression method 99` (or `need PK compat. v5.1`). That message is the
+  "encrypted payload" failure, not a corrupt archive.
+- **`7z` and `7zz` are not installed by default** on a fresh machine from this repo.
+  They are the only readers here that can prompt for an AES password safely; see the
+  fallback section.
+- **`bsdtar` can read AES ZIPs**, but only via `--passphrase <value>`, which puts the
+  password into process arguments. Do not use it for this archive.
+
+Verify the container itself is intact before spending an unlock on it:
+
+```sh
+zstd -t "$ARCHIVE"     # zstd stream checksum, when wrapped
+```
+
+`zstd -t` prints `<file> : Decoding OK` and exits non-zero on a bad checksum.
+
+### Step 5 — Keep the password out of argv, history, and logs
+
+The archive password is a secret with the same handling rules as an SSH key. It must
+never appear in:
+
+- **Process arguments** — `-p"$PW"`, `--passphrase "$PW"`, and `7z -p"$PW"` are all
+  visible in `ps` to every user on the machine, and in any crash dump or audit log.
+- **Shell history** — a command line containing the literal or expanded password is
+  written to `~/.zsh_history` / `~/.bash_history`.
+- **Logs** — `set -x`, `trap DEBUG`, and CI echo-back all render expanded variables.
+
+Read it into a variable once, without echo:
+
+```sh
+# -s suppresses echo, so the value is not rendered on the terminal or in the
+# scrollback buffer. -r stops backslashes from being eaten. IFS= keeps
+# leading/trailing whitespace intact.
+IFS= read -rs -p 'Archive password: ' ARCHIVE_PW
+printf '\n' >&2
+```
+
+Then feed it to the decryptor **over stdin**, and pipe the plaintext on. `zstd` is not
+the encryption layer: it only decompresses what the decryptor already produced, so the
+password enters the pipe on the left and never becomes an argument:
+
+```sh
+# Password travels on stdin only (-pass stdin); nothing lands in argv.
+printf '%s' "$ARCHIVE_PW" \
+  | openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass stdin \
+      -in "<archive>.tar.zst.enc" \
+  | zstd -d \
+  | tar -xf - -C "$STAGE"
+```
+
+Clear the variable as soon as the unlock finishes:
+
+```sh
+unset ARCHIVE_PW
+```
+
+When the payload is a ZIP rather than a raw AES stream, the equivalent safe form is
+`7z`'s prompt: `7z x -p "$ARCHIVE"`, with **no value after `-p`**. 7-Zip then reads the
+password from the terminal without echoing it. `7z x -p"$ARCHIVE_PW" "$ARCHIVE"` is the
+unsafe form and is forbidden.
+
+### Step 6 — Unlock, inventory, and stage in one pass
+
+Every unlock is an interactive prompt. Inventory and extraction are two reads of the
+same authenticated stream, so doing them as two commands costs two prompts — and the
+second prompt arrives after a long extract, when a typo is most expensive and most
+likely to be mistaken for a bad archive.
+
+Do both from one unlock. `tee` with a process substitution duplicates the stream: one
+branch writes the listing, the other extracts.
+
+```sh
+ARCHIVE="${HOME}/Downloads/<archive>.zip.zst"
+STAGE="${HOME}/migration/staging"
+INVENTORY="${HOME}/migration/inventory.txt"
+
+mkdir -p "$STAGE" "$(dirname "$INVENTORY")"
+
+# Wrapped variant: unwrap the transfer container first. No password is involved
+# here, and 7-Zip cannot read a zstd stream, so this has to happen before the unlock.
+zstd -dc "$ARCHIVE" > "${ARCHIVE%.zst}"
+
+# One 7z unlock (prompts once) feeds both consumers: the listing and the staged tree.
+7z x -so -p "${ARCHIVE%.zst}" \
+  | tee >(tar -tvf - > "$INVENTORY") \
+  | tar -xf - -C "$STAGE"
+```
+
+`7z x -so` writes the decrypted stream to stdout, so the plaintext never lands on disk
+and the inner `tar.zst` needs no second temporary copy. `-p` with no value prompts. The
+inner `tar.zst` is decompressed on the fly by `tar` reading the pipe, which is why this
+stays a single pass.
+
+The unwrap step does need free space equal to the ZIP itself. Remove it once the staged
+tree is verified, since the wrapped original is still the source of truth:
+
+```sh
+rm -f "${ARCHIVE%.zst}"
+```
+
+For a bare AES ZIP (no zstd wrapper), the unlock is the only authenticated step:
+
+```sh
+7z x -so -p "$ARCHIVE" \
+  | tee >(tar -tvf - > "$INVENTORY") \
+  | tar -xf - -C "$STAGE"
+```
+
+For a payload that is already a plain zstd stream (no AES layer), the same one-pass
+shape drops the unlock step:
+
+```sh
+zstd -dc "$ARCHIVE" \
+  | tee >(tar -tvf - > "$INVENTORY") \
+  | tar -xf - -C "$STAGE"
+```
+
+If you want to see the contents before extracting, take the listing as its own
+authenticated read. That costs a second unlock, so prefer the combined command above
+for anything large:
+
+```sh
+# Wrapped variant: list the unwrapped ZIP, not the zstd container.
+7z l -p "${ARCHIVE%.zst}"
+```
+
+Run the extraction inside an interactive shell. `tee >(...)` needs bash or zsh process
+substitution; `sh` and `dash` will fail on the syntax before the password is even read.
+
+### Step 7 — Verify the staged tree
+
+A completed extract is not a correct extract. Compare the tree against the inventory
+taken during the same unlock:
+
+```sh
+du -sh "$STAGE"                    # plausible size, not near zero
+wc -l "$INVENTORY"                 # entries recorded during the unlock
+find "$STAGE" -type f | wc -l      # files actually on disk
+```
+
+The two counts should agree, allowing for directory entries in the listing. Spot-check
+that the paths you expect exist before the old machine is retired:
+
+```sh
+ls -l "$STAGE"
+test -d "$STAGE/.config" && echo "config present"
+test -d "$STAGE/.local/share" && echo "data present"
+```
+
+Run the container integrity check once more against the source file to prove the
+archive was not damaged during the unlock:
+
+```sh
+zstd -t "$ARCHIVE"                 # zstd stream checksum, wrapped payload
+7z t -p "${ARCHIVE%.zst}"          # AES ZIP CRCs; prompts once for the password
+```
+
+### Fallback: 7z and 7zz
+
+AES ZIP support is the only reason to install a second archive tool, and it is only
+needed for the `.zip` shape. Check for it before installing anything:
+
+```sh
+7z i                     # full 7-Zip: lists formats and codecs
+7z i 2>/dev/null | grep -i zip
+7zz version              # standalone 7-Zip binary
+```
+
+`7z i` is the capability report. If it exits with "command not found" or the version
+line prints nothing, no 7-Zip build is present and the fallback path is unavailable.
+Confirm ZIP and AES support rather than assuming it: `7z i | grep -i zip` should list
+the `zip` format.
+
+Install only if the AES ZIP path is actually required:
+
+```sh
+# Arch / Omarchy
+sudo pacman -S 7zip
+
+# Debian / Ubuntu (7zip on trixie and newer; p7zip-full on older releases)
+sudo apt install 7zip
+```
+
+Both packages install a `7z` (and usually `7zz`) binary. Re-run `7z i` after
+installing to confirm the format list, then continue at step 6. Prefer the zstd plus
+tar path when both are available: it needs no extra package and no elevated install.
+
+### Checklist
+
+- [ ] Downloaded from a signed-in browser, not through the connector
+- [ ] `file` reports a Zip or Zstandard archive, not HTML
+- [ ] `stat -c '%s'` equals `<archive-bytes>`
+- [ ] `sha256sum` equals `<archive-sha256>`
+- [ ] Free space on the staging filesystem covers the expanded size
+- [ ] Payload reader confirmed before unlocking (`unzip -v`, `7z i`, `zstd --version`)
+- [ ] Password entered by prompt or stdin, never in argv, history, or logs
+- [ ] One unlock produced both the inventory and the staged tree
+- [ ] Staged file count matches the inventory
+- [ ] `ARCHIVE_PW` unset after the unlock
