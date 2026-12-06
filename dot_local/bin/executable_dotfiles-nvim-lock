@@ -83,6 +83,31 @@ EOF
 
 # --- lockfile parsing -------------------------------------------------------
 
+# Validate the raw text of a lockfile before the line parser runs. The parser
+# strips a trailing comma before checking the closing brace, so a file ending
+# "}," used to pass: sync could then copy malformed text over a valid managed
+# lock and still exit 0. A comma directly before a closing brace, or a file that
+# does not end with "}", is refused here instead.
+lock_raw_validate() { # <file>
+  local file="$1" reason
+  reason="$(awk '
+    { text = text $0 "\n" }
+    END {
+      if (text ~ /,[[:space:]]*[}]/) {
+        print "trailing comma before }"
+        exit 0
+      }
+      sub(/[[:space:]]+$/, "", text)
+      if (substr(text, length(text), 1) != "}") {
+        print "not a JSON object (the raw text does not end with a closing brace)"
+      }
+    }
+  ' "${file}")" || true
+  if [[ -n "${reason}" ]]; then
+    die 1 "cannot parse ${file}: ${reason}"
+  fi
+}
+
 # Parse and validate a lazy.nvim lockfile, printing "name branch commit" for
 # every plugin entry, sorted. The grammar is checked strictly before anything is
 # compared, because a lenient read would silently drop entries and make a
@@ -94,6 +119,7 @@ EOF
 # reported separately. Nothing is written.
 lock_pairs() {
   local file="$1" raw rc=0 detail
+  lock_raw_validate "${file}"
   raw="$(awk '
     function trim(s) {
       sub(/^[[:space:]]+/, "", s)

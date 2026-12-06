@@ -1720,12 +1720,14 @@ stage_sha256() {
 
 # Read the recorded archive digest from a staging state directory. The entry
 # must be a regular file (never a symlink) holding exactly one 64-hex SHA-256
-# with optional surrounding whitespace. A symlink or a malformed entry is
-# refused with a fixed message that never includes the entry's content: the
-# value is echoed in later diagnostics, and following a link here would read and
-# print unrelated data. Returns 1 when the entry is absent.
+# with at most one trailing newline. The bytes are inspected with od, never a
+# shell string: bash drops NUL bytes, so "64 valid hex, then NUL" would
+# otherwise look like a valid digest. A symlink or a malformed entry is refused
+# with a fixed message that never includes the entry's content: the value is
+# echoed in later diagnostics, and following a link here would read and print
+# unrelated data. Returns 1 when the entry is absent.
 stage_read_recorded_digest() { # <dir>
-  local dir="$1" path content
+  local dir="$1" path bytes digest
   path="${dir}/archive.sha256"
   if [[ ! -e "${path}" && ! -L "${path}" ]]; then
     return 1
@@ -1733,16 +1735,42 @@ stage_read_recorded_digest() { # <dir>
   if [[ -L "${path}" || ! -f "${path}" ]]; then
     die 2 "refusing staging state entry 'archive.sha256': it is not a regular file"
   fi
-  content="$(cat -- "${path}" 2>/dev/null)" \
+  # Read at most 66 bytes: enough to prove the length is 64 or 65 and to see
+  # anything longer as malformed. The output is hex text from od, which is safe
+  # to pass through a shell string.
+  bytes="$(od -An -v -tx1 -N 66 -- "${path}" 2>/dev/null)" \
     || die 2 "refusing staging state entry 'archive.sha256': it is unreadable"
-  # Strip leading and trailing whitespace only; an embedded newline or other
-  # content keeps the value from matching the strict digest pattern.
-  content="${content#"${content%%[![:space:]]*}"}"
-  content="${content%"${content##*[![:space:]]}"}"
-  if [[ ! "${content}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+  if ! printf '%s\n' "${bytes}" | awk '
+      BEGIN {
+        # Map the allowed byte values to their od tokens: 0-9, a-f.
+        for (i = 48; i <= 57; i++) ok[sprintf("%02x", i)] = 1
+        for (i = 97; i <= 102; i++) ok[sprintf("%02x", i)] = 1
+      }
+      {
+        for (i = 1; i <= NF; i++) {
+          n++
+          b = tolower($i)
+          if (n <= 64) {
+            if (!(b in ok)) bad = 1
+          } else if (n == 65) {
+            if (b != "0a") bad = 1
+          } else {
+            bad = 1
+          }
+        }
+      }
+      END {
+        if (n != 64 && n != 65) bad = 1
+        if (bad) exit 1
+      }
+    '; then
     die 2 "refusing staging state entry 'archive.sha256': it does not hold exactly one SHA-256 digest"
   fi
-  printf '%s\n' "${content}"
+  # The bytes are now known to be 64 ASCII hex digits (plus at most one
+  # newline), so reading them back cannot hide a NUL.
+  digest="$(head -c 64 -- "${path}" 2>/dev/null)" \
+    || die 2 "refusing staging state entry 'archive.sha256': it is unreadable"
+  printf '%s\n' "${digest}"
 }
 
 stage_archive_kind() {
@@ -2167,6 +2195,30 @@ stage_validate_recovery_name() { # <name>
   fi
 }
 
+# Refuse to recover through a symlink. Every component of the destination path
+# is walked from the tree root down to the final entry, including an existing
+# final entry: a symlink anywhere in that path would redirect the copy outside
+# the staged tree. The destination is also proved lexically inside the tree
+# before anything is created or copied.
+stage_require_recovery_destination() { # <name>
+  local name="$1" dest lexical cur comp
+  local -a parts=()
+  dest="${STAGE_TREE}/${name}"
+  lexical="$(norm_abs "${dest}")" || lexical=""
+  if [[ -z "${lexical}" ]] || ! path_is_under "${lexical}" "${STAGE_TREE}"; then
+    die 2 "refusing recovery path '${name}': it resolves outside the staged tree"
+  fi
+  cur="${STAGE_TREE}"
+  IFS='/' read -r -a parts <<< "${name}"
+  for comp in ${parts[@]+"${parts[@]}"}; do
+    [[ -z "${comp}" || "${comp}" == "." ]] && continue
+    cur="${cur}/${comp}"
+    if [[ -L "${cur}" ]]; then
+      die 2 "refusing recovery path '${name}': ${cur} is a symlink"
+    fi
+  done
+}
+
 stage_replay_partial() {
   local idx name
   local -a replay=()
@@ -2174,14 +2226,19 @@ stage_replay_partial() {
     die 2 "refusing recovery: progress.tsv is not a regular file"
   fi
   # Validate every recorded path before copying any, so a single bad row cannot
-  # leave a half-applied tree.
+  # leave a half-applied tree. The recovery destination is checked here too, so
+  # a symlinked parent planted in the tree is refused before any copy.
   while IFS=$'\t' read -r idx name; do
     [[ "${idx}" == "# mode" ]] && continue
     [[ -n "${name}" ]] || continue
     stage_validate_recovery_name "${name}"
+    stage_require_recovery_destination "${name}"
     replay+=("${name}")
   done < "${STAGE_STATE}/progress.tsv"
   for name in ${replay[@]+"${replay[@]}"}; do
+    # Check again immediately before each copy: an earlier entry in this replay
+    # can itself be a symlink, and the copy must never travel through it.
+    stage_require_recovery_destination "${name}"
     if [[ -d "${STAGE_WORK}/${name}" && ! -L "${STAGE_WORK}/${name}" ]]; then
       mkdir -p "${STAGE_TREE}/${name}"
     elif [[ -e "${STAGE_WORK}/${name}" || -L "${STAGE_WORK}/${name}" ]]; then

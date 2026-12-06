@@ -2371,6 +2371,75 @@ case_stage_resume_rejects_tampered_recovery() {
   finish_case "${name}"
 }
 
+case_stage_resume_rejects_symlinked_recovery_parent() {
+  local name="stage --resume refuses a recovery path whose parent in the tree is a symlink"
+  local base="${WORK}/stage-recovery-parent-link"
+  local dest="${base}/dest" outside="${base}/outside" out rc
+  local progress="${dest}/.dotfiles-migrate/progress.tsv"
+  local work="${dest}/.dotfiles-migrate/extract.tmp"
+  mkdir -p "${base}" "${outside}"
+  printf 'keep\n' >"${outside}/keep"
+
+  # Interrupt after one entry to leave a per-entry workspace and progress file,
+  # exactly the state --resume replays.
+  out="$(DOTFILES_MIGRATE_TEST_STOP_AFTER_ENTRIES=1 \
+    "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" 2>&1)"
+  rc=$?
+  expect_eq "${rc}" 1 "interrupted exit status"
+
+  # Plant the source a recovery copy would take, then replace a tree directory
+  # with a symlink to a directory outside the staging area and claim the entry
+  # below it. The lexical name is a valid member, so only the symlink walk can
+  # stop the copy from landing outside.
+  mkdir -p "${work}/a/b"
+  printf 'escape\n' >"${work}/a/b/f2"
+  rm -rf "${dest}/tree/a"
+  ln -s "${outside}" "${dest}/tree/a"
+  printf '# mode\tper-entry\n1\ta/b/f2\n' >"${progress}"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --resume 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "refusing recovery path 'a/b/f2'" "names the refused recovery path"
+  expect_contains "${out}" "is a symlink" "names the symlink"
+  if [[ -e "${outside}/b" || -e "${outside}/b/f2" ]]; then
+    CASE_ERR+="; a recovery copy was written through the symlinked parent"
+  fi
+  expect_eq "$(cat "${outside}/keep" 2>/dev/null)" "keep" "outside content unchanged"
+  if [[ ! -L "${dest}/tree/a" ]]; then
+    CASE_ERR+="; the symlinked parent was replaced instead of refused"
+  fi
+  finish_case "${name}"
+}
+
+case_stage_digest_nul_refused() {
+  local name="stage refuses an archive digest holding an embedded NUL and never prints it"
+  local base="${WORK}/stage-digest-nul" dest digest out rc
+  dest="${base}/dest"
+  mkdir -p "${base}"
+  "${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" >/dev/null 2>&1 \
+    || { fail "${name} (could not stage the fixture archive)"; return; }
+  digest="$(file_sha256 "${STAGE}/archive.tar.gz")"
+
+  # 64 valid hex bytes followed by a NUL. A shell string read drops the NUL, so
+  # this used to look like a valid digest; the byte-level check must refuse it.
+  printf '%s' "${digest}" >"${dest}/.dotfiles-migrate/archive.sha256"
+  printf '\0' >>"${dest}/.dotfiles-migrate/archive.sha256"
+
+  out="$("${SCRIPT}" stage "${STAGE}/archive.tar.gz" "${dest}" --force 2>&1)"
+  rc=$?
+
+  expect_eq "${rc}" 2 "exit status"
+  expect_contains "${out}" "refusing staging state entry 'archive.sha256'" "fixed refusal message"
+  expect_contains "${out}" "does not hold exactly one SHA-256 digest" "digest refusal reason"
+  case "${out}" in
+    *"${digest}"*) CASE_ERR+="; the digest entry content was printed" ;;
+  esac
+  expect_eq "$(stage_status "${dest}")" validated "status was not overwritten by the refused force"
+  finish_case "${name}"
+}
+
 case_stage_digest_symlink_refused() {
   local name="stage refuses a symlinked archive digest and never prints its contents"
   local base="${WORK}/stage-digest-link" dest fixture out rc
@@ -3275,6 +3344,8 @@ case_stage_status_symlink_not_read
 case_stage_rejects_dash_member
 case_stage_names_sharing_first_word
 case_stage_resume_rejects_tampered_recovery
+case_stage_resume_rejects_symlinked_recovery_parent
+case_stage_digest_nul_refused
 case_stage_digest_symlink_refused
 
 case_rebase_account_rename

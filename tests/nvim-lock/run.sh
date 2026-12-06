@@ -720,6 +720,25 @@ case_parser_and_rollback_safety() {
   fi
 }
 
+case_sync_rejects_comma_after_final_brace() {
+  new_case sync_trailing_comma_after_brace
+  write_lock "${SRC_LOCK}" "alpha.nvim:${SHA_A}" "beta.nvim:${SHA_B}"
+  # Valid JSON up to the final brace, then a stray comma. The line parser strips
+  # a comma before checking the closing brace, so this used to parse and sync
+  # overwrote the managed lock with it.
+  printf '{\n  "alpha.nvim": { "branch": "main", "commit": "%s" },\n  "beta.nvim": { "branch": "main", "commit": "%s" }\n},\n' \
+    "${SHA_A}" "${SHA_D}" >"${LIVE}"
+  local src_before
+  src_before="$(cksum <"${SRC_LOCK}")"
+
+  run_lock sync
+
+  [ "${CASE_RC}" -eq 1 ] || CASE_ERR+="; exit ${CASE_RC} (want 1)"
+  expect_contains "${CASE_OUT}" 'cannot parse' 'parse error missing'
+  [ "$(cksum <"${SRC_LOCK}")" = "${src_before}" ] ||
+    CASE_ERR+='; sync overwrote the managed lockfile despite the trailing comma'
+}
+
 # --- runner -----------------------------------------------------------------
 run_case() { # run_case <function> <label>
   CASE_ERR=""
@@ -751,6 +770,7 @@ run_case case_status_rejects_zero_commits 'a lockfile with zero commit fields is
 run_case case_restore_uses_managed_config 'restore pins the managed config despite a hostile environment'
 run_case case_restore_keeps_live_lock_on_failure 'a failed restore keeps the pre-run live lockfile'
 run_case case_sync_rejects_malformed_live 'sync refuses a malformed live lockfile and copies nothing'
+run_case case_sync_rejects_comma_after_final_brace 'sync rejects a comma after the final brace and copies nothing'
 run_case case_restore_copy_failure_rolls_back 'a failed managed-lock copy restores the pre-run snapshot'
 run_case case_restore_handles_missing_plugin 'restore converges when the live file lacks plugins'
 run_case case_restore_reports_nvim_failure 'a failing nvim run is reported as an error'
