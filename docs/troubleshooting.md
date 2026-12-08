@@ -113,6 +113,13 @@
 
 Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_config/mise/mise.toml` and for GitHub Actions. The lock file is `dot_config/mise/mise.lock`, beside that config, so a pin bump updates the lock with the pin. Neovim `dot_config/nvim/lazy-lock.json`, font URLs under `.chezmoiexternals/` (Departure Mono), and the mise binary pin in `.chezmoiexternals/mise.toml.tmpl` stay manual. Refresh that pin from the release `SHASUMS256.txt`, and keep it equal to `MISE_VERSION` in `.github/workflows/ci.yml`.
 
+### Starship 1.27.0 runs affected prompt code
+
+- **2026-12-08:**
+  - **Symptom:** every shell prompt runs starship 1.27.0. That release is affected by GHSA-r2hw-7cvg-2mf3 (High: the rust module executes a path built from an unvalidated `rust-toolchain` channel), GHSA-pm3v-fg6w-qmc6 (moderate), and GHSA-xx2g-fvcw-25r5 (low: terminal escape injection from repo content).
+  - **Cause:** `dot_config/mise/mise.toml` pinned `starship = "1.27.0"`. [Starship v1.28.0](https://github.com/starship/starship/releases/tag/v1.28.0) (2026-12-06) fixes those three advisories.
+  - **Fix:** the pin is 1.28.0, and `dot_config/mise/mise.lock` records that release. Run `mise install` or `chezmoi apply` to install it.
+
 ### mise install fails
 
 - Check `dot_config/mise/mise.toml` for pinned versions
