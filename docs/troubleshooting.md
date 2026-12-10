@@ -120,6 +120,13 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   - **Cause:** `dot_config/mise/mise.toml` pinned `starship = "1.27.0"`. [Starship v1.28.0](https://github.com/starship/starship/releases/tag/v1.28.0) (2026-12-06) fixes those three advisories.
   - **Fix:** the pin is 1.28.0, and `dot_config/mise/mise.lock` records that release. Run `mise install` or `chezmoi apply` to install it.
 
+### Node.js 26.13.1 is affected by the December 2026 security release
+
+- **2026-12-10:**
+  - **Symptom:** the mise pin installs Node.js 26.13.1. That release is affected by the [December 9, 2026 Node.js security release](https://nodejs.org/en/blog/vulnerability/december-2026-security-releases): CVE-2026-143941, CVE-2026-143942, CVE-2026-143943, and CVE-2026-143948 (high), plus several medium severity issues.
+  - **Cause:** `dot_config/mise/mise.toml` pinned `node = "26.13.1"`. [Node.js v26.15.0](https://github.com/nodejs/node/releases/tag/v26.15.0) (2026-12-09) fixes those issues.
+  - **Fix:** the pin is 26.15.0, and `dot_config/mise/mise.lock` records that release. Run `mise install` or `chezmoi apply` to install it.
+
 ### mise install fails
 
 - Check `dot_config/mise/mise.toml` for pinned versions
