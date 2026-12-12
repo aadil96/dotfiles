@@ -336,7 +336,7 @@ else
   if ! grep -q 'DOTFILES_LOGIN_SHELL' "$login_rendered"; then
     FAILED_FILES+=("login-shell hook missing DOTFILES_LOGIN_SHELL")
   fi
-  if ! grep -Fq 'chsh -s "$(command -v zsh)"' "$login_rendered"; then
+  if ! grep -Fq 'CHSH_HINT=' "$login_rendered" || ! grep -Fq 'command -v zsh' "$login_rendered"; then
     FAILED_FILES+=("login-shell hook missing the non-interactive chsh hint")
   fi
   if ! grep -q 'Switch your login shell to zsh?' "$login_rendered"; then

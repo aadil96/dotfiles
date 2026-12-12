@@ -26,7 +26,7 @@ set -euo pipefail
 
 log() { printf '[portable-install] %s\n' "$*"; }
 
-CHSH_HINT='chsh -s "$(command -v zsh)"'
+CHSH_HINT="chsh -s \"\$(command -v zsh)\""
 
 switch_login_shell() {
   local shell_path="$1"

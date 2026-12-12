@@ -1706,7 +1706,7 @@ case_login_noninteractive() {
   new_login_case login_noninteractive
   run_login_hook pipe
   [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
-  expect_contains "$CASE_OUT" 'chsh -s "$(command -v zsh)"' 'non-interactive hint missing'
+  expect_contains "$CASE_OUT" "chsh -s \"\$(command -v zsh)\"" 'non-interactive hint missing'
   case "$CASE_OUT" in
     *'Switch your login shell'*) CASE_ERR+="; non-interactive run prompted" ;;
   esac
@@ -1752,7 +1752,7 @@ case_login_not_in_shells() {
   run_login_hook pipe
   [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
   expect_contains "$CASE_OUT" 'is not listed in /etc/shells' 'shells hint missing'
-  expect_contains "$CASE_OUT" 'chsh -s "$(command -v zsh)"' 'manual command missing'
+  expect_contains "$CASE_OUT" "chsh -s \"\$(command -v zsh)\"" 'manual command missing'
   assert_no_chsh
 }
 
@@ -1863,7 +1863,7 @@ case_login_tty_noninteractive() {
   CASE_NONINTERACTIVE=1
   run_login_hook pty -
   [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
-  expect_contains "$CASE_OUT" 'chsh -s "$(command -v zsh)"' 'unattended hint missing'
+  expect_contains "$CASE_OUT" "chsh -s \"\$(command -v zsh)\"" 'unattended hint missing'
   case "$CASE_OUT" in
     *'Switch your login shell'*) CASE_ERR+="; unattended TTY prompted" ;;
   esac
