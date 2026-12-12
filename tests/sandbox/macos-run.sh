@@ -71,8 +71,8 @@ fi
 CHEZ="$(chezmoi_bin)" || true
 [ -n "${CHEZ:-}" ] || fail "chezmoi binary not found after bootstrap"
 
-git config --global user.name 2>/dev/null | grep -qx 'CI Test' || fail "git user.name not applied"
-git config --global user.email 2>/dev/null | grep -qx 'ci@example.com' || fail "git user.email not applied"
+grep -qx 'CI Test' <<<"$(git config --global user.name 2>/dev/null)" || fail "git user.name not applied"
+grep -qx 'ci@example.com' <<<"$(git config --global user.email 2>/dev/null)" || fail "git user.email not applied"
 
 [ -x "$HOME/.local/bin/mise" ] || fail "mise binary missing at ~/.local/bin/mise"
 
