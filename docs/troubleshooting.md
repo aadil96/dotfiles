@@ -142,7 +142,7 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - **Cause:** a single package download had no per-tool time bound, so one stalled connection held the whole `mise install`. Other release downloads slowing down are ordinary network variance; only the stall blocks progress.
 - **What the hook does now:** `run_onchange_after_01-install-packages` bounds the whole install (1,800 seconds) and, on failure, lists the tools `mise ls --missing` still reports. Each missing tool is retried individually twice under a 900-second bound, logging `STALL/FAILED: <tool> (attempt N)`. npm-backed tools then fall back to `npm install -g`. GNU `timeout` provides the bounds when installed; every other host, including macOS without it, uses a portable runner that polls the attempt, sends TERM to its process group, watches both the leader and the group through the grace period, then KILLs the group so no command or helper survives unbounded. Override the limits with `DOTFILES_MISE_INSTALL_TIMEOUT` and `DOTFILES_MISE_TOOL_TIMEOUT`.
 - **Recovery:** re-run the install one-liner. Completed tools are skipped, so only the missing tool is retried; use `mise install <tool>` to retry one tool directly.
-- **npm fallback caveat:** the fallback is only used for `npm:` tools, runs `npm install -g <package>`, and then verifies the executable at `$(npm prefix -g)/bin/<binary>` (`openclaw`, `opencode`, `agentmemory-mcp`, `agentmemory`, `gemini`, `wrangler`, `aicommits`, `caveman-code`). An executable earlier on `PATH` does not count. A missing executable still fails the tool, and the global npm copy may differ from the mise pin and is not tracked by mise. Re-running `mise install` remains the source of truth.
+- **npm fallback caveat:** the fallback is only used for `npm:` tools, runs `npm install -g <package>`, and then verifies the executable at `$(npm prefix -g)/bin/<binary>` (`openclaw`, `agentmemory-mcp`, `agentmemory`, `gemini`, `wrangler`, `aicommits`, `caveman-code`). An executable earlier on `PATH` does not count. A missing executable still fails the tool, and the global npm copy may differ from the mise pin and is not tracked by mise. Re-running `mise install` remains the source of truth. OpenCode is the registry tool `opencode` and installs from GitHub releases, so a failed download is retried with `mise install`.
 - **Still failing:** follow [mise install fails](#mise-install-fails), check [Tool excluded during install](#tool-excluded-during-install), and for CI or sandbox lanes see [Full sandbox lane fails after mise install](#full-sandbox-lane-fails-after-mise-install). A downgrade after re-running apply is covered by [chezmoi apply downgrades agentmemory, cloudflared, or OpenClaw](#chezmoi-apply-downgrades-agentmemory-cloudflared-or-openclaw).
 
 ### mise install result is always reported honestly
@@ -175,7 +175,7 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - OpenCode uses `version = "latest"` and `auto_update = "24h"` in the global mise configuration. Mise checks at tool launches through shims/`mise exec`, or in the background at prompts in an activated shell. This is usage-triggered, not a daily scheduled job.
 - `[settings] auto_update = true` controls mise itself; it does not update installed tools.
 - Updates respect mise's release-age policy. Offline or failed updates keep the installed version; inspect failures with `mise doctor`. Project pins, CI, and locked mode suppress automatic tool updates.
-- To check immediately: `mise upgrade --no-prune npm:@opencode/cli`. Open a new terminal or wait for the next prompt afterward. Existing OpenCode sessions keep their running version.
+- To check immediately: `mise upgrade --no-prune opencode`. Open a new terminal or wait for the next prompt afterward. Existing OpenCode sessions keep their running version.
 - Automatic updates move the live global lock entry. A later chezmoi apply can restore the repository's older lock entry; review and sync the OpenCode entry when maintaining dotfiles.
 - Reference: [mise automatic tool updates](https://mise.jdx.dev/dev-tools/#automatic-tool-updates).
 
@@ -211,12 +211,18 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
 - On a fresh machine the **install hook wins**: after `chezmoi apply` with a configured, locally present key, signing is on even if you never ran `git config`. If the key is configured but absent locally, the hook leaves signing off; restore the key and re-apply.
 - Set `GPG_KEY` at install time (or in saved config) and ensure the secret key exists locally, then re-apply.
 
+### OpenCode still installs from npm
+
+- **Symptom:** `mise.lock` still records `npm:@opencode/cli` (2.0.32), `mise install` runs that package's postinstall, or install stops until `@opencode/cli` is allowed to build. A musl host then gets the glibc npm binary.
+- **Cause:** the tool id `npm:@opencode/cli` always installs from npm. Since mise 2026.12.4 ([jdx/mise#16527](https://github.com/jdx/mise/pull/16527)), registry `opencode` at 2.2.0 and newer installs from GitHub releases of [anomalyco/opencode](https://github.com/anomalyco/opencode), with checksums, attestations, and musl builds. 2.0.x and 2.1.x stay on npm.
+- **Fix:** the config is `opencode = { version = "latest", auto_update = "24h" }`. The lock resolves that to [v2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) on `github:anomalyco/opencode`. Refresh with mise 2026.12.6 (`mise -C dot_config/mise lock --bump opencode`) and delete any leftover `npm:@opencode/cli` entry. linux-x64, linux-arm64, macos-x64, and macos-arm64 checksums match that release's `SHA256SUMS`.
+
 ### `opencode` still launches OpenCode v1
 
-- Stable OpenCode v2 comes from `npm:@opencode/cli`, pinned to `2.0.14`. It provides `opencode` and the compatibility command `opencode2`.
-- Remove the legacy `github:anomalyco/opencode` tool entry from mise config and lockfile so v1 cannot take precedence on `PATH`.
-- Apply the mise config and lockfile, run `mise install npm:@opencode/cli@2.0.14`, then open a new terminal. Verify with `mise which opencode` and `opencode --version`.
-- Keep `allow_builds = ["@opencode/cli"]`; the package's postinstall script selects the platform binary.
+- OpenCode 2.2.0 and newer is the registry tool `opencode`. Mise installs it from GitHub releases; the lock resolves `latest` to [v2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1) (`github:anomalyco/opencode`).
+- Remove a legacy `github:anomalyco/opencode` entry and any `npm:@opencode/cli` entry so an older build cannot take precedence on `PATH`. Versions 2.0.x and 2.1.x are still npm-only.
+- Apply the mise config and lockfile, run `mise install opencode`, then open a new terminal. Verify with `mise which opencode` and `opencode --version`.
+- The GitHub release is a prebuilt archive, so the config has no `allow_builds` entry. That exception belonged to the npm package's postinstall.
 - V2 zsh completion uses `opencode --completions zsh`; remove the old v1 yargs completion block when migrating.
 
 ### agentmemory appears to lose memories
