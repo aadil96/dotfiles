@@ -11,6 +11,7 @@
 # first prompt swallow all answers. python3 is installed in every sandbox image;
 # `script` is kept as a fallback when python3 is missing.
 # Asserts the pty answers landed in ~/.gitconfig and no signing was configured.
+# If the Linux login-shell hook asks, answer n so the suite does not block.
 set -euo pipefail
 
 # shellcheck source=/opt/sandbox/common/assert.sh
@@ -76,6 +77,10 @@ while True:
             os.write(fd, answers[i] + b"\r")
             i += 1
             out = b""
+    elif b"Switch your login shell to zsh?" in out:
+        time.sleep(0.4)
+        os.write(fd, b"n\r")
+        out = b""
 
 # reap the child; if it is still running (e.g. slow network), kill it so the
 # suite cannot linger in the container after we exit.

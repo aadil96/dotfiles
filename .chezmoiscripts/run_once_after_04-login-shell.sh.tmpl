@@ -1,0 +1,143 @@
+#!/bin/bash
+# chezmoi template: offer to switch the Linux login shell to zsh (once, after apply).
+#
+# zsh-autosuggestions is sourced only from the zsh rc. Omarchy (Arch) keeps bash
+# as the login shell, and run_once_before_00-prereqs installs zsh without chsh.
+# This is a new run_once script so machines that already applied that prereqs
+# hook still get one chance to switch.
+#
+# Chezmoi orders run_after_ scripts by target name after stripping run_, once_,
+# onchange_, before_, and after_. "04-login-shell" therefore runs after
+# 03-tailscale and before 99-externals-cleanup.
+#
+# OS is detected at execution time (uname), same as the brew hook, so a Linux
+# test render still contains the macOS skip.
+#
+# DOTFILES_LOGIN_SHELL=zsh   run chsh, no question (chsh may still ask for a password)
+# DOTFILES_LOGIN_SHELL=skip  leave the login shell unchanged
+# Unset: ask only when stdin and stdout are TTYs and DOTFILES_NONINTERACTIVE is
+# not 1. Otherwise print the chsh command and do not run it.
+#
+# The zsh path must already be a line in /etc/shells. This hook never writes
+# that file and never fails apply: a chsh problem is a warning and exit 0.
+#
+# DOTFILES_TEST_SHELLS_FILE replaces /etc/shells in the hook test harness only.
+set -euo pipefail
+
+log() { printf '[portable-install] %s\n' "$*"; }
+
+CHSH_HINT="chsh -s \"\$(command -v zsh)\""
+
+switch_login_shell() {
+  local shell_path="$1"
+  local rc
+  if ! command -v chsh >/dev/null 2>&1; then
+    log "WARN: chsh is not available; login shell unchanged"
+    log "Run: ${CHSH_HINT}"
+    return 0
+  fi
+  set +e
+  chsh -s "$shell_path"
+  rc=$?
+  set -e
+  if [ "$rc" -ne 0 ]; then
+    log "WARN: chsh -s ${shell_path} failed (exit ${rc}); login shell unchanged"
+    return 0
+  fi
+  log "login shell set to ${shell_path}"
+}
+
+os="$(uname -s 2>/dev/null || true)"
+case "$os" in
+  Linux) ;;
+  Darwin)
+    log "SKIP: login shell (macOS already defaults to zsh)"
+    exit 0
+    ;;
+  *)
+    log "SKIP: login shell (OS ${os:-unknown} is not Linux)"
+    exit 0
+    ;;
+esac
+
+case "${DOTFILES_LOGIN_SHELL:-}" in
+  "" | zsh | skip) ;;
+  *)
+    log "WARN: DOTFILES_LOGIN_SHELL must be zsh or skip (got ${DOTFILES_LOGIN_SHELL}); login shell unchanged"
+    exit 0
+    ;;
+esac
+
+if [ "${DOTFILES_LOGIN_SHELL:-}" = "skip" ]; then
+  log "SKIP: login shell (DOTFILES_LOGIN_SHELL=skip)"
+  exit 0
+fi
+
+account="${USER:-}"
+if [ -z "$account" ]; then
+  account="$(id -un 2>/dev/null || true)"
+fi
+if [ -z "$account" ]; then
+  log "SKIP: login shell (cannot determine the account name)"
+  exit 0
+fi
+if ! command -v getent >/dev/null 2>&1; then
+  log "SKIP: login shell (getent is not available)"
+  exit 0
+fi
+
+passwd_entry="$(getent passwd "$account" 2>/dev/null || true)"
+passwd_entry="${passwd_entry%%$'\n'*}"
+if [ -z "$passwd_entry" ]; then
+  log "SKIP: login shell (no passwd entry for ${account})"
+  exit 0
+fi
+login_shell="${passwd_entry##*:}"
+if [ "${login_shell##*/}" = "zsh" ]; then
+  log "SKIP: login shell is already zsh (${login_shell})"
+  exit 0
+fi
+
+zsh_path="$(command -v zsh 2>/dev/null || true)"
+if [ -z "$zsh_path" ]; then
+  log "SKIP: login shell (zsh is not installed)"
+  exit 0
+fi
+
+shells_file="/etc/shells"
+if [ -n "${DOTFILES_TEST_SHELLS_FILE:-}" ]; then
+  shells_file="$DOTFILES_TEST_SHELLS_FILE"
+fi
+if [ ! -f "$shells_file" ] || ! grep -Fxq -- "$zsh_path" "$shells_file"; then
+  log "SKIP: ${zsh_path} is not listed in /etc/shells; not switching the login shell"
+  log "Add that path to /etc/shells, then run: ${CHSH_HINT}"
+  exit 0
+fi
+
+if [ "${DOTFILES_LOGIN_SHELL:-}" = "zsh" ]; then
+  switch_login_shell "$zsh_path"
+  exit 0
+fi
+
+# Unattended installs (CI, sandbox, DOTFILES_NONINTERACTIVE=1) and any run
+# whose stdin or stdout is not a terminal never prompt and never run chsh.
+if [ "${DOTFILES_NONINTERACTIVE:-}" != "1" ] && [ -t 0 ] && [ -t 1 ]; then
+  printf '[portable-install] Switch your login shell to zsh? [y/N] '
+  if ! IFS= read -r answer; then
+    log "login shell unchanged; run: ${CHSH_HINT}"
+    exit 0
+  fi
+  answer="${answer%$'\r'}"
+  case "$answer" in
+    y | Y | yes | YES)
+      switch_login_shell "$zsh_path"
+      ;;
+    *)
+      log "login shell unchanged; run: ${CHSH_HINT}"
+      ;;
+  esac
+  exit 0
+fi
+
+log "login shell unchanged; run: ${CHSH_HINT}"
+exit 0

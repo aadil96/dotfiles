@@ -324,6 +324,29 @@ if [ -f "$cfg" ] && grep -q 'gemini_api_key' "$cfg"; then
   fi
 fi
 
+# Linux login-shell hook: read the passwd entry, honor the override, print the
+# manual chsh command, and never write the shells file.
+login_rendered="$RENDER_DIR/.chezmoiscripts/run_once_after_04-login-shell.sh.tmpl"
+if [ ! -s "$login_rendered" ]; then
+  FAILED_FILES+=("run_once_after_04-login-shell.sh.tmpl render missing/empty")
+else
+  if ! grep -q 'getent passwd' "$login_rendered"; then
+    FAILED_FILES+=("login-shell hook does not read the login shell with getent passwd")
+  fi
+  if ! grep -q 'DOTFILES_LOGIN_SHELL' "$login_rendered"; then
+    FAILED_FILES+=("login-shell hook missing DOTFILES_LOGIN_SHELL")
+  fi
+  if ! grep -Fq 'CHSH_HINT=' "$login_rendered" || ! grep -Fq 'command -v zsh' "$login_rendered"; then
+    FAILED_FILES+=("login-shell hook missing the non-interactive chsh hint")
+  fi
+  if ! grep -q 'Switch your login shell to zsh?' "$login_rendered"; then
+    FAILED_FILES+=("login-shell hook missing the TTY question")
+  fi
+  if grep -q 'sudo' "$login_rendered"; then
+    FAILED_FILES+=("login-shell hook must not write with sudo")
+  fi
+fi
+
 # optional nicety: shellcheck rendered hooks (error level only) when available
 if command -v shellcheck >/dev/null 2>&1 && ls "$SHELL_DIR"/*.sh >/dev/null 2>&1; then
   set +e

@@ -41,7 +41,7 @@ This installs chezmoi, clones `aadil96/dotfiles`, and applies everything:
 - Homebrew packages (macOS) or mise packages
 - Optional service activation (GPG preset, Tailscale opt-in)
 
-Interactive runs prompt for your Git `user.name` and `user.email`, plus an optional GPG key fingerprint (skipped when already provided via env or saved config). Hooks run in order: existing-file conflict guard (`run_before_00-conflicts`) → prerequisite checks/install (`run_once_before_00-prereqs`) → managed config + externals (apply) → Homebrew (`run_onchange_after_00`) → mise packages (`run_onchange_after_01`) → service activation (GPG preset `run_onchange_after_02`, Tailscale `run_onchange_after_03`) → leftover external cleanup (`run_after_99-externals-cleanup`). Binaries are detected at execution time, so freshly installed tools are found.
+Interactive runs prompt for your Git `user.name` and `user.email`, plus an optional GPG key fingerprint (skipped when already provided via env or saved config). Hooks run in order: existing-file conflict guard (`run_before_00-conflicts`) → prerequisite checks/install (`run_once_before_00-prereqs`) → managed config + externals (apply) → Homebrew (`run_onchange_after_00`) → mise packages (`run_onchange_after_01`) → service activation (GPG preset `run_onchange_after_02`, Tailscale `run_onchange_after_03`) → Linux login shell (`run_once_after_04-login-shell`) → leftover external cleanup (`run_after_99-externals-cleanup`). Binaries are detected at execution time, so freshly installed tools are found.
 
 Chezmoi installs the mise binary to `~/.local/bin/mise` from `.chezmoiexternals/mise.toml.tmpl` when that file is missing, or when `mise --version` reports a release older than the pin. A binary that reports the pinned version or a newer one is left in place, so a self-update is not downgraded. The template downloads one pinned GitHub release — the same version CI sets as `MISE_VERSION` — and verifies `checksum.sha256` against that release's `SHASUMS256.txt` for Linux and macOS, on x86-64 and ARM64. Versions compare numerically (`2026.1.0` is older than `2026.12.6`). The asset URL is immutable, so `refreshPeriod` is `0s`; a pin bump changes the URL, and that release is downloaded once.
 
@@ -71,6 +71,7 @@ Unattended runs never prompt: missing `GIT_USER_NAME`/`GIT_USER_EMAIL` aborts wi
 | `GPG_KEY` | GPG key fingerprint. Empty/absent means Git signing is not configured. |
 | `GEMINI_API_KEY` | Gemini key for `~/.aicommits`. Empty/absent skips that file. The rendered file sets `subscription-detection=off` and does not set `provider`, so setup and first run do not write a detected Claude or Codex provider. Env overrides a saved answer. Never commit the key. |
 | `DOTFILES_NONINTERACTIVE=1` | No prompts; missing required values abort clearly. |
+| `DOTFILES_LOGIN_SHELL` | `zsh` runs `chsh -s` for the installed zsh without asking (`chsh` may still prompt for your password). `skip` leaves the login shell unchanged. Unset: ask on a TTY; otherwise print `chsh -s "$(command -v zsh)"` and do not run it. |
 | `TAILSCALE_AUTHKEY` | Tailscale enrollment, explicit opt-in. Set at install time to enroll. Runtime env only — never persisted or written to generated files. |
 | `TAILSCALE_SSH=1` | Opt into remote SSH access on `tailscale up` (off by default). |
 | `TAILSCALE_ACCEPT_ROUTES=1` | Opt into advertised routes on `tailscale up` (off by default). |
@@ -80,7 +81,7 @@ Unattended runs never prompt: missing `GIT_USER_NAME`/`GIT_USER_EMAIL` aborts wi
 
 - Supported: Ubuntu/Debian, Fedora, Arch, macOS, and WSL on x86-64 or ARM64. Native Windows is out of scope.
 - System prerequisites come from the distro package manager; Homebrew is macOS-only (Brewfile formulas/casks are guarded by `if: OS.mac?`).
-- zsh is installed, but the account login shell is never changed automatically.
+- On Linux, `run_once_after_04-login-shell` can switch the login shell to zsh with `chsh`. A TTY asks `Switch your login shell to zsh? [y/N]` (default no). Unattended installs do not ask and do not run `chsh`; they print the command. macOS is skipped (zsh is already the default). The zsh path must already be listed in `/etc/shells`.
 - `vagrant` is installed from native packages where available (Arch); elsewhere it is excluded without adding third-party repos (Debian/Ubuntu/Fedora).
 - Every compatibility exclusion is logged as `[portable-install] EXCLUDED: <tool>: <reason>`.
 - systemd units under `dot_config/systemd/**` are installed only on Linux with a working systemd service manager (PID 1). Containers and WSL without systemd skip units and service activation but complete installation.
@@ -111,7 +112,7 @@ DevPod is supported via `.chezmoiexternals/devpod.toml`, which ensures the DevPo
 
 ## Highlights
 
-- **Shells**: zsh (installed, login shell unchanged), bash
+- **Shells**: zsh (Linux login shell can be switched with `chsh`), bash
 - **Prompt**: [starship](https://starship.rs/) with custom theme
 - **Editor**: [Neovim](https://neovim.io/) (LazyVim-based), with plugins and extras
 - **Terminal**: [WezTerm](https://wezfurlong.org/wezterm/), [alacritty](https://alacritty.org/)

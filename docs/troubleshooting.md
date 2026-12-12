@@ -104,6 +104,18 @@
 - Verify `set -euo pipefail` is set in any new shell scripts you add
 - If `chezmoi apply` asks `sudo` to reinstall `gpg-agent`, verify `gpgconf --list-dirs libexecdir`; `gpg-preset-passphrase` may already be installed there without being on `PATH`.
 
+### zsh autosuggestions missing on Omarchy/Arch: login shell is bash
+
+- **Symptom:** suggestions never appear while typing. `~/.zsh/zsh-autosuggestions` is present and `~/.zshrc` sources it, but new terminals are still bash.
+- **Cause:** autosuggestions are wired only in `dot_zshrc.tmpl`. Omarchy and other Arch installs keep bash as the login shell. `run_once_before_00-prereqs` installs zsh and does not change that shell, so `~/.zshrc` never runs.
+- **Fix:** `run_once_after_04-login-shell` runs once on Linux. On a terminal it asks `Switch your login shell to zsh? [y/N]` (default no) and runs `chsh` only if you answer `y`. Unattended installs (no TTY, or `DOTFILES_NONINTERACTIVE=1`) do not ask and do not run `chsh`. They print this command instead:
+
+  ```sh
+  chsh -s "$(command -v zsh)"
+  ```
+
+  `DOTFILES_LOGIN_SHELL=zsh` switches without the question (still through `chsh`). `DOTFILES_LOGIN_SHELL=skip` leaves the shell unchanged. The zsh path must already be a line in `/etc/shells`; the hook does not edit that file. If `chsh` fails, the hook prints a warning and apply still succeeds. Open a new login after the shell changes. The hook runs once; to offer the switch again, run `chezmoi state delete-bucket --bucket=scriptState` and then `chezmoi apply`. That reset also re-runs other one-shot hooks, so leave `TAILSCALE_AUTHKEY` unset if you do not want to enroll.
+
 ### chezmoi init fails with "not a directory"
 
 - Ensure the source directory exists: `~/.local/share/chezmoi`

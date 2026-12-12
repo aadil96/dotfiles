@@ -30,6 +30,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 HOOK_TMPL="$REPO/.chezmoiscripts/run_before_01-externals.sh.tmpl"
 HOOK_TMPL_PKGS="$REPO/.chezmoiscripts/run_onchange_after_01-install-packages.sh.tmpl"
 HOOK_TMPL_CLEANUP="$REPO/.chezmoiscripts/run_after_99-externals-cleanup.sh.tmpl"
+HOOK_TMPL_LOGIN="$REPO/.chezmoiscripts/run_once_after_04-login-shell.sh.tmpl"
 
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-hooks.XXXXXX")"
 cleanup() { rm -rf "$WORK"; }
@@ -119,6 +120,27 @@ if bash -n "$RENDERED_CLEANUP" 2>"$WORK/render-cleanup.syntax"; then
   pass 'rendered externals cleanup hook passes bash -n'
 else
   fail "rendered externals cleanup hook fails bash -n: $(tail -1 "$WORK/render-cleanup.syntax" 2>/dev/null)"
+fi
+
+RENDERED_LOGIN="$WORK/rendered/04-login-shell.sh"
+if ! (
+  cd "$REPO" &&
+    HOME="$RENDER_HOME" \
+      XDG_CONFIG_HOME="$RENDER_HOME/.config" \
+      XDG_DATA_HOME="$RENDER_HOME/.local/share" \
+      XDG_STATE_HOME="$RENDER_HOME/.local/state" \
+      XDG_CACHE_HOME="$RENDER_HOME/.cache" \
+      chezmoi execute-template --source "$REPO" <"$HOOK_TMPL_LOGIN" >"$RENDERED_LOGIN"
+); then
+  printf 'FATAL: cannot render %s\n' "${HOOK_TMPL_LOGIN#"$REPO"/}"
+  exit 1
+fi
+chmod +x "$RENDERED_LOGIN"
+
+if bash -n "$RENDERED_LOGIN" 2>"$WORK/render-login.syntax"; then
+  pass 'rendered login-shell hook passes bash -n'
+else
+  fail "rendered login-shell hook fails bash -n: $(tail -1 "$WORK/render-login.syntax" 2>/dev/null)"
 fi
 
 # --- stubs ------------------------------------------------------------------
@@ -1474,6 +1496,392 @@ case_cleanup_symlink_ancestor() {
   [ -d "$real/opencode" ] || CASE_ERR+="; cleanup deleted the real directory through the symlink"
 }
 
+# --- login-shell hook -------------------------------------------------------
+# Closed PATH: stubs for chsh, getent, uname, and zsh, plus bash/timeout/grep.
+# The real chsh is not on PATH, so a case cannot change this machine's shell.
+new_login_case() { # new_login_case <name>
+  CASE_DIR="$WORK/cases/$1"
+  rm -rf "$CASE_DIR"
+  CASE_HOME="$CASE_DIR/home"
+  CASE_BIN="$CASE_DIR/bin"
+  CASE_LOG="$CASE_DIR/log"
+  mkdir -p "$CASE_HOME" "$CASE_BIN" "$CASE_LOG"
+  : >"$CASE_LOG/chsh.log"
+  : >"$CASE_LOG/getent.log"
+  CASE_SHELLS="$CASE_DIR/shells"
+  CASE_LOGIN_SHELL=/bin/bash
+  CASE_OS=Linux
+  CASE_LOGIN_ENV=
+  CASE_NONINTERACTIVE=
+  CASE_CHSH_RC=0
+  CASE_WITH_ZSH=1
+  CASE_WITH_GETENT=1
+  CASE_WITH_CHSH=1
+  CASE_LIST_ZSH=1
+  CASE_HOOK_RC=0
+  CASE_OUT=
+}
+
+login_tool_path() {
+  local dir="$CASE_DIR/tools" b p
+  mkdir -p "$dir"
+  for b in bash timeout grep python3; do
+    p="$(command -v "$b" 2>/dev/null || true)"
+    if [ -z "$p" ]; then
+      CASE_ERR+="; required tool $b is missing"
+      printf '%s\n' "$dir"
+      return
+    fi
+    ln -sf "$p" "$dir/$b"
+  done
+  printf '%s\n' "$dir"
+}
+
+prepare_login_stubs() {
+  cat >"$CASE_BIN/uname" <<'STUB'
+#!/bin/bash
+printf '%s\n' "${UNAME_STUB_OS:?UNAME_STUB_OS unset}"
+STUB
+  chmod +x "$CASE_BIN/uname"
+  if [ "$CASE_WITH_GETENT" -eq 1 ]; then
+    cat >"$CASE_BIN/getent" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${GETENT_STUB_LOG:?GETENT_STUB_LOG unset}"
+if [ "${1:-}" = "passwd" ] && [ "${2:-}" = "tester" ]; then
+  printf '%s\n' "${GETENT_PASSWD_LINE:?GETENT_PASSWD_LINE unset}"
+  exit 0
+fi
+exit 2
+STUB
+    chmod +x "$CASE_BIN/getent"
+  fi
+  if [ "$CASE_WITH_CHSH" -eq 1 ]; then
+    cat >"$CASE_BIN/chsh" <<'STUB'
+#!/bin/bash
+printf '%s\n' "$*" >>"${CHSH_STUB_LOG:?CHSH_STUB_LOG unset}"
+exit "${CHSH_STUB_RC:-0}"
+STUB
+    chmod +x "$CASE_BIN/chsh"
+  fi
+  if [ "$CASE_WITH_ZSH" -eq 1 ]; then
+    printf '#!/bin/sh\nexit 0\n' >"$CASE_BIN/zsh"
+    chmod +x "$CASE_BIN/zsh"
+  fi
+  if [ "$CASE_WITH_ZSH" -eq 1 ] && [ "$CASE_LIST_ZSH" -eq 1 ]; then
+    printf '%s\n' "$CASE_BIN/zsh" >"$CASE_SHELLS"
+  else
+    printf '%s\n' '/usr/bin/bash' >"$CASE_SHELLS"
+  fi
+}
+
+# mode is "pipe" (stdin is the line y, stdout is not a tty) or "pty".
+# pty_answer "-" sends nothing; "EMPTY" sends a bare newline; anything else
+# is written after the question appears.
+run_login_hook() {
+  local mode="${1:-pipe}" pty_answer="${2:-}" tools path
+  prepare_login_stubs
+  tools="$(login_tool_path)"
+  path="$CASE_BIN:$tools"
+  if [ "$mode" = "pty" ]; then
+    CASE_OUT="$(
+      env -i \
+        HOME="$CASE_HOME" \
+        USER=tester \
+        PATH="$path" \
+        DOTFILES_TEST_SHELLS_FILE="$CASE_SHELLS" \
+        DOTFILES_LOGIN_SHELL="$CASE_LOGIN_ENV" \
+        DOTFILES_NONINTERACTIVE="$CASE_NONINTERACTIVE" \
+        CHSH_STUB_LOG="$CASE_LOG/chsh.log" \
+        CHSH_STUB_RC="$CASE_CHSH_RC" \
+        GETENT_STUB_LOG="$CASE_LOG/getent.log" \
+        GETENT_PASSWD_LINE="tester:x:1000:1000:Test:/home/tester:${CASE_LOGIN_SHELL}" \
+        UNAME_STUB_OS="$CASE_OS" \
+        LOGIN_PTY_ANSWER="$pty_answer" \
+        LOGIN_PTY_SCRIPT="$RENDERED_LOGIN" \
+        timeout 10 python3 - <<'PY'
+import os, pty, select, sys, time
+
+script = os.environ["LOGIN_PTY_SCRIPT"]
+answer = os.environ.get("LOGIN_PTY_ANSWER", "-")
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp("bash", ["bash", script])
+
+buf = b""
+sent = False
+deadline = time.time() + 8
+status = None
+
+def drain():
+    global buf
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0.1)
+        if not ready:
+            return
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            return
+        if not data:
+            return
+        buf += data
+
+while time.time() < deadline:
+    ready, _, _ = select.select([fd], [], [], 0.2)
+    if ready:
+        try:
+            data = os.read(fd, 4096)
+        except OSError:
+            data = b""
+        if data:
+            buf += data
+            if (not sent) and answer != "-" and b"Switch your login shell to zsh?" in buf:
+                payload = b"\n" if answer == "EMPTY" else answer.encode() + b"\n"
+                try:
+                    os.write(fd, payload)
+                except OSError:
+                    pass
+                sent = True
+    try:
+        wpid, st = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        status = 0
+        break
+    if wpid == pid:
+        status = st
+        drain()
+        break
+else:
+    try:
+        os.kill(pid, 9)
+    except OSError:
+        pass
+    try:
+        os.waitpid(pid, 0)
+    except ChildProcessError:
+        pass
+    sys.stdout.buffer.write(buf)
+    sys.exit(124)
+
+sys.stdout.buffer.write(buf)
+if status is None:
+    sys.exit(124)
+if os.WIFEXITED(status):
+    sys.exit(os.WEXITSTATUS(status))
+sys.exit(1)
+PY
+    )"
+  else
+    CASE_OUT="$(
+      printf 'y\n' | env -i \
+        HOME="$CASE_HOME" \
+        USER=tester \
+        PATH="$path" \
+        DOTFILES_TEST_SHELLS_FILE="$CASE_SHELLS" \
+        DOTFILES_LOGIN_SHELL="$CASE_LOGIN_ENV" \
+        DOTFILES_NONINTERACTIVE="$CASE_NONINTERACTIVE" \
+        CHSH_STUB_LOG="$CASE_LOG/chsh.log" \
+        CHSH_STUB_RC="$CASE_CHSH_RC" \
+        GETENT_STUB_LOG="$CASE_LOG/getent.log" \
+        GETENT_PASSWD_LINE="tester:x:1000:1000:Test:/home/tester:${CASE_LOGIN_SHELL}" \
+        UNAME_STUB_OS="$CASE_OS" \
+        timeout 5 bash "$RENDERED_LOGIN" 2>&1
+    )"
+  fi
+  CASE_HOOK_RC=$?
+}
+
+login_chsh_log() { cat "$CASE_LOG/chsh.log" 2>/dev/null || true; }
+
+assert_no_chsh() {
+  if [ -s "$CASE_LOG/chsh.log" ]; then
+    CASE_ERR+="; chsh was invoked ($(login_chsh_log))"
+  fi
+}
+
+# --- case: non-interactive never prompts or runs chsh ----------------------
+# stdin is a pipe holding "y". A hook that ignored the TTY check would treat
+# that as consent and call chsh. timeout turns a blocked read into exit 124.
+case_login_noninteractive() {
+  new_login_case login_noninteractive
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" "chsh -s \"\$(command -v zsh)\"" 'non-interactive hint missing'
+  case "$CASE_OUT" in
+    *'Switch your login shell'*) CASE_ERR+="; non-interactive run prompted" ;;
+  esac
+  assert_no_chsh
+  expect_contains "$(cat "$CASE_LOG/getent.log")" 'passwd tester' \
+    'login shell was not read with getent'
+}
+
+# --- case: login shell is already zsh --------------------------------------
+case_login_already_zsh() {
+  new_login_case login_already_zsh
+  CASE_LOGIN_SHELL=/usr/bin/zsh
+  CASE_LOGIN_ENV=zsh
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'SKIP: login shell is already zsh (/usr/bin/zsh)' \
+    'already-zsh skip missing'
+  case "$CASE_OUT" in
+    *'chsh -s'*) CASE_ERR+="; already-zsh run offered chsh" ;;
+  esac
+  assert_no_chsh
+}
+
+# --- case: DOTFILES_LOGIN_SHELL=skip does nothing --------------------------
+case_login_skip() {
+  new_login_case login_skip
+  CASE_LOGIN_ENV=skip
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'SKIP: login shell (DOTFILES_LOGIN_SHELL=skip)' \
+    'skip override missing'
+  [ ! -s "$CASE_LOG/getent.log" ] || CASE_ERR+="; skip override still read the passwd entry"
+  assert_no_chsh
+  case "$CASE_OUT" in
+    *'Switch your login shell'*) CASE_ERR+="; skip override prompted" ;;
+  esac
+}
+
+# --- case: zsh path missing from the shells file ---------------------------
+case_login_not_in_shells() {
+  new_login_case login_not_in_shells
+  CASE_LIST_ZSH=0
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'is not listed in /etc/shells' 'shells hint missing'
+  expect_contains "$CASE_OUT" "chsh -s \"\$(command -v zsh)\"" 'manual command missing'
+  assert_no_chsh
+}
+
+# --- case: zsh is not installed --------------------------------------------
+case_login_no_zsh() {
+  new_login_case login_no_zsh
+  CASE_WITH_ZSH=0
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'SKIP: login shell (zsh is not installed)' \
+    'missing-zsh skip missing'
+  assert_no_chsh
+}
+
+# --- case: macOS is skipped even when the override asks to switch ---------
+case_login_darwin() {
+  new_login_case login_darwin
+  CASE_OS=Darwin
+  CASE_LOGIN_ENV=zsh
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'SKIP: login shell (macOS already defaults to zsh)' \
+    'macOS skip missing'
+  [ ! -s "$CASE_LOG/getent.log" ] || CASE_ERR+="; macOS skip still read the passwd entry"
+  assert_no_chsh
+}
+
+# --- case: an unrecognized OS does not switch ------------------------------
+case_login_unknown_os() {
+  new_login_case login_unknown_os
+  CASE_OS=FreeBSD
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'SKIP: login shell (OS FreeBSD is not Linux)' \
+    'unknown-OS skip missing'
+  assert_no_chsh
+}
+
+# --- case: DOTFILES_LOGIN_SHELL=zsh runs chsh without asking ---------------
+case_login_override_zsh() {
+  new_login_case login_override_zsh
+  CASE_LOGIN_ENV=zsh
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$(login_chsh_log)" "-s $CASE_BIN/zsh" 'chsh was not given the zsh path'
+  expect_contains "$CASE_OUT" "login shell set to $CASE_BIN/zsh" 'success was not logged'
+  case "$CASE_OUT" in
+    *'Switch your login shell'*) CASE_ERR+="; override prompted" ;;
+  esac
+}
+
+# --- case: a failed chsh is a warning and exit 0 ---------------------------
+case_login_chsh_fails() {
+  new_login_case login_chsh_fails
+  CASE_LOGIN_ENV=zsh
+  CASE_CHSH_RC=1
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" "WARN: chsh -s $CASE_BIN/zsh failed (exit 1)" \
+    'chsh failure was not a warning'
+  expect_contains "$(login_chsh_log)" "-s $CASE_BIN/zsh" 'failing chsh was not invoked'
+}
+
+# --- case: missing chsh does not fail apply --------------------------------
+case_login_no_chsh() {
+  new_login_case login_no_chsh
+  CASE_LOGIN_ENV=zsh
+  CASE_WITH_CHSH=0
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'WARN: chsh is not available' 'missing chsh was not a warning'
+  assert_no_chsh
+}
+
+# --- case: an unknown override value does not switch -----------------------
+case_login_bad_override() {
+  new_login_case login_bad_override
+  CASE_LOGIN_ENV=bash
+  run_login_hook pipe
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'DOTFILES_LOGIN_SHELL must be zsh or skip' \
+    'unknown override was not rejected'
+  assert_no_chsh
+}
+
+# --- case: a TTY defaults to no --------------------------------------------
+case_login_tty_default_no() {
+  new_login_case login_tty_default_no
+  run_login_hook pty EMPTY
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'Switch your login shell to zsh?' 'TTY prompt missing'
+  assert_no_chsh
+  expect_contains "$CASE_OUT" 'login shell unchanged' 'decline was not logged'
+}
+
+# --- case: answering y on a TTY runs chsh ----------------------------------
+case_login_tty_yes() {
+  new_login_case login_tty_yes
+  run_login_hook pty y
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" 'Switch your login shell to zsh?' 'TTY prompt missing'
+  expect_contains "$(login_chsh_log)" "-s $CASE_BIN/zsh" 'answering y did not run chsh'
+}
+
+# --- case: unattended on a TTY does not prompt -----------------------------
+case_login_tty_noninteractive() {
+  new_login_case login_tty_noninteractive
+  CASE_NONINTERACTIVE=1
+  run_login_hook pty -
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$CASE_OUT" "chsh -s \"\$(command -v zsh)\"" 'unattended hint missing'
+  case "$CASE_OUT" in
+    *'Switch your login shell'*) CASE_ERR+="; unattended TTY prompted" ;;
+  esac
+  assert_no_chsh
+}
+
+# --- case: explicit zsh on a TTY does not wait for an answer ---------------
+case_login_tty_override() {
+  new_login_case login_tty_override
+  CASE_LOGIN_ENV=zsh
+  run_login_hook pty -
+  [ "$CASE_HOOK_RC" -eq 0 ] || CASE_ERR+="; exit $CASE_HOOK_RC (want 0)"
+  expect_contains "$(login_chsh_log)" "-s $CASE_BIN/zsh" 'TTY override did not run chsh'
+  case "$CASE_OUT" in
+    *'Switch your login shell'*) CASE_ERR+="; TTY override prompted" ;;
+  esac
+}
+
 # --- runner -----------------------------------------------------------------
 run_case() { # run_case <function> <label>
   CASE_ERR=""
@@ -1527,6 +1935,21 @@ run_case case_cleanup_preserves 'post-apply cleanup preserves content and checko
 run_case case_cleanup_idempotent 'post-apply cleanup is idempotent'
 run_case case_cleanup_refresh_not_due 'pre-hook directory is removed when the refresh is not due'
 run_case case_cleanup_symlink_ancestor 'post-apply cleanup refuses to remove through a symlinked ancestor'
+run_case case_login_noninteractive 'non-interactive login-shell hook prints chsh and does not run it'
+run_case case_login_already_zsh 'an existing zsh login shell is left unchanged'
+run_case case_login_skip 'DOTFILES_LOGIN_SHELL=skip does not read the shell or run chsh'
+run_case case_login_not_in_shells 'a zsh path missing from /etc/shells is skipped'
+run_case case_login_no_zsh 'a missing zsh binary is skipped'
+run_case case_login_darwin 'macOS is skipped even when DOTFILES_LOGIN_SHELL=zsh'
+run_case case_login_unknown_os 'an unrecognized OS is skipped'
+run_case case_login_override_zsh 'DOTFILES_LOGIN_SHELL=zsh runs chsh without asking'
+run_case case_login_chsh_fails 'a failed chsh warns and exits 0'
+run_case case_login_no_chsh 'a missing chsh warns and exits 0'
+run_case case_login_bad_override 'an unknown DOTFILES_LOGIN_SHELL value does not switch'
+run_case case_login_tty_default_no 'a TTY prompt defaults to no'
+run_case case_login_tty_yes 'answering y on a TTY runs chsh'
+run_case case_login_tty_noninteractive 'DOTFILES_NONINTERACTIVE=1 on a TTY does not prompt'
+run_case case_login_tty_override 'DOTFILES_LOGIN_SHELL=zsh on a TTY does not wait for an answer'
 
 printf '\nSummary: %d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]
