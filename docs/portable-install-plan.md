@@ -42,8 +42,9 @@ unchanged; document its replacement.
   enrollment remains explicit opt-in; do not automatically enable remote SSH
   access or accepted routes.
 - Fix Bash/zsh initialization for supported Brew locations and mise
-  activation. Install zsh without changing the account's login shell
-  automatically.
+  activation. On Linux, a one-shot hook may switch the login shell to zsh
+  when you agree on a TTY or set `DOTFILES_LOGIN_SHELL=zsh`. Unattended
+  installs do not run `chsh`. macOS is unchanged.
 - Preserve existing home-file conflicts: interactive installs prompt;
   unattended installs stop rather than force overwrites.
 - Update README and troubleshooting instructions, including prerequisites,
