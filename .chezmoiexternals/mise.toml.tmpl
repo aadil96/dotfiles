@@ -2,12 +2,12 @@
        Leave a binary that reports this version or a newer one alone, so a
        self-update is not downgraded. If --version fails or prints no leading
        YYYY.M.P, the render still succeeds and that binary is left alone.
-       Compare numerically: 2026.9.0 is older than 2026.12.3.
+       Compare numerically: 2026.9.0 is older than 2026.12.6.
        $version matches MISE_VERSION in .github/workflows/ci.yml (template-checks enforce that).
        Checksums are the raw binaries in that release's SHASUMS256.txt.
        Release assets say x64 where chezmoi says amd64, and macos where chezmoi says darwin.
        refreshPeriod stays 0s. A pin bump changes the URL, so that release is fetched once. */ -}}
-{{- $version := "v2026.12.3" -}}
+{{- $version := "v2026.12.6" -}}
 {{- $bin := printf "%s/.local/bin/mise" (env "HOME") -}}
 {{- $install := not (stat $bin) -}}
 {{- if not $install -}}
@@ -30,10 +30,10 @@
 {{- end -}}
 {{- $id := printf "%s-%s" $os $arch -}}
 {{- $checksums := dict
-      "linux-x64" "81d651c94870c76e34958b41ddf9b8ff5fa7aec0bd0a496b2c141c1d1cb75640"
-      "linux-arm64" "6bb0706a6a4b227ea8e8994b160e7ee9659ebc5c2d1105c5eb28f9300fa5cdec"
-      "macos-x64" "54755969c5e2edd25d789b1e8cc7abdc950b2620949e59d72301f8f86a5a7241"
-      "macos-arm64" "ab31c418030fe7d384d7bdf78917e6acd63f130eb9129879dea2cbb394481dc2"
+      "linux-x64" "78c52668fc94bc7e4b82a902f9a192f80296edd7a04990c4ff4da47d174ccdef"
+      "linux-arm64" "1ce80ad2b79f13e322c33ae25ecb221b1951fc25c85d5c52a19d05d5d6772395"
+      "macos-x64" "43ddd9877d44137517b23df6a7b12af3f4912544166584eff8a1595804fe4886"
+      "macos-arm64" "ce877812153add3e39f0263480e6f28629fd49716716d6d114759a4cc5232860"
 -}}
 {{- $checksum := index $checksums $id -}}
 {{- if not $checksum -}}
