@@ -1,4 +1,5 @@
-min_version = "2026.10.11"
+# 2026.12.4 is the first release that installs registry opencode 2.2+ from GitHub (jdx/mise#16527).
+min_version = "2026.12.4"
 
 [tools]
 bat = "0.26.1"

@@ -41,7 +41,7 @@ jobs:
         run: |
           set -euo pipefail
           # Same release as $version in .chezmoiexternals/mise.toml.tmpl.
-          curl -fsSL https://mise.run | MISE_VERSION=v2026.12.3 sh
+          curl -fsSL https://mise.run | MISE_VERSION=v2026.12.6 sh
           mise="$HOME/.local/bin/mise"
           "$mise" --version
           "$mise" trust dot_config/mise/mise.toml
