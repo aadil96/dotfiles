@@ -1249,14 +1249,6 @@ version = "0.65.2"
 backend = "npm:@juliusbrussee/caveman-code"
 specifiers = ["0.65.2"]
 
-[[tools."npm:@opencode/cli"]]
-version = "2.0.32"
-backend = "npm:@opencode/cli"
-specifiers = ["latest"]
-
-[tools."npm:@opencode/cli".options]
-allow_builds = '["@opencode/cli"]'
-
 [[tools."npm:aicommits"]]
 version = "5.0.1"
 backend = "npm:aicommits"
@@ -1274,6 +1266,80 @@ allow_builds = '["openclaw"]'
 version = "4.168.0"
 backend = "npm:wrangler"
 specifiers = ["4.168.0"]
+
+[[tools.opencode]]
+version = "2.5.1"
+backend = "github:anomalyco/opencode"
+specifiers = ["latest"]
+
+[tools.opencode.options]
+version_prefix = "v"
+
+[tools.opencode."platforms.linux-arm64"]
+checksum = "sha256:6afc1b953127381518082622e338aec53d4f11f4840d99c3123e3b8845f23372"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-arm64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857160366"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.linux-arm64-musl"]
+checksum = "sha256:befa94dd732dbb13cfc10c01bb5c84cba25885ee82b4fa8edf656d6958ff96d7"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-arm64-musl.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857160336"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.linux-x64"]
+checksum = "sha256:44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857160877"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.linux-x64-baseline"]
+checksum = "sha256:44fb9fb3de611c98ea42a1f5b5fc016952044f69afafd392b86f867b64291def"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857160877"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.linux-x64-musl"]
+checksum = "sha256:f63eb18f629813fa5a79585c054964bbb85d28423a70ca2602d1949b43c16ed2"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-musl.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857160855"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.linux-x64-musl-baseline"]
+checksum = "sha256:f63eb18f629813fa5a79585c054964bbb85d28423a70ca2602d1949b43c16ed2"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-linux-x64-musl.tar.gz"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857160855"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.macos-arm64"]
+checksum = "sha256:f24bb17c7176a9064827b5098d953583aed4df89b01432ae99abfe3e6068e5ca"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-darwin-arm64.zip"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857158331"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.macos-x64"]
+checksum = "sha256:efc0f085c91830c1de26c9022b1e0f4e620695a66f0ff4dc6070afa0236d14a2"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-darwin-x64.zip"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857158330"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.macos-x64-baseline"]
+checksum = "sha256:efc0f085c91830c1de26c9022b1e0f4e620695a66f0ff4dc6070afa0236d14a2"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-darwin-x64.zip"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857158330"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.windows-x64"]
+checksum = "sha256:0072544b2a8bc9c8abbd866c7989bf41e70e8ff003b077acec8edbe63e7fe430"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-windows-x64.zip"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857161350"
+provenance = "github-attestations"
+
+[tools.opencode."platforms.windows-x64-baseline"]
+checksum = "sha256:0072544b2a8bc9c8abbd866c7989bf41e70e8ff003b077acec8edbe63e7fe430"
+url = "https://github.com/anomalyco/opencode/releases/download/v2.5.1/opencode-windows-x64.zip"
+url_api = "https://api.github.com/repos/anomalyco/opencode/releases/assets/857161350"
+provenance = "github-attestations"
 
 [[tools.ripgrep]]
 version = "16.0.0"
