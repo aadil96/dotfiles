@@ -1,5 +1,21 @@
 {{- $systemd_ok := and (eq .chezmoi.os "linux") (lookPath "systemctl") (regexMatch "(?i)systemd" (trim (include "/proc/1/comm"))) -}}
+{{- /* Omarchy owns its shell rc, terminal theme and prompt. Detected from the live home at apply
+       time, not stored in config, so no config regeneration is needed. Set
+       DOTFILES_OMARCHY_MODE=dotfiles to let this repo manage those files on Omarchy too. */ -}}
+{{- $omarchy := and (eq .chezmoi.os "linux") (stat (joinPath .chezmoi.homeDir ".local/share/omarchy")) (ne (env "DOTFILES_OMARCHY_MODE") "dotfiles") -}}
 .oh-my-zsh/cache/**
+# Untracked working files in the source checkout. .gitignore does not apply to
+# chezmoi, so without these lines they are deployed into $HOME.
+node_modules
+node_modules/**
+SESSION_STATE.md
+{{ if $omarchy }}
+# Omarchy-managed targets (see docs/troubleshooting.md, "Omarchy").
+.bashrc
+.config/alacritty
+.config/alacritty/**
+.config/starship.toml
+{{ end }}
 **/*.zwc
 setup
 README.md
