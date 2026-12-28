@@ -91,7 +91,10 @@ else
         INSTALL=(dnf install -y "${missing[@]}")
         ;;
       arch)
-        REFRESH=(pacman -Sy)
+        # No refresh: `pacman -Sy` followed by `pacman -S` is a partial upgrade,
+        # which Arch does not support, and Omarchy blocks direct upgrades in
+        # favour of `omarchy update`. Install from the current sync databases.
+        REFRESH=()
         INSTALL=(pacman -S --noconfirm --needed "${missing[@]}")
         ;;
     esac
@@ -99,25 +102,27 @@ else
     if [ "$(id -u)" -ne 0 ] && ! command -v sudo >/dev/null 2>&1; then
       log "ERROR: package operations require root but sudo is not available"
       log "Run manually as root:"
-      log "  ${REFRESH[*]}"
+      [ "${#REFRESH[@]}" -gt 0 ] && log "  ${REFRESH[*]}"
       log "  ${INSTALL[*]}"
       exit 1
     fi
 
-    set +e
-    if [ "$(id -u)" -eq 0 ]; then
-      "${REFRESH[@]}"
-    else
-      sudo "${REFRESH[@]}"
+    if [ "${#REFRESH[@]}" -gt 0 ]; then
+      set +e
+      if [ "$(id -u)" -eq 0 ]; then
+        "${REFRESH[@]}"
+      else
+        sudo "${REFRESH[@]}"
+      fi
+      rc=$?
+      set -e
+      if [ "$rc" -ne 0 ]; then
+        log "ERROR: package manager refresh failed (exit $rc). Run manually:"
+        log "  ${REFRESH[*]}"
+        exit 1
+      fi
+      log "package manager index refreshed"
     fi
-    rc=$?
-    set -e
-    if [ "$rc" -ne 0 ]; then
-      log "ERROR: package manager refresh failed (exit $rc). Run manually:"
-      log "  ${REFRESH[*]}"
-      exit 1
-    fi
-    log "package manager index refreshed"
 
     set +e
     if [ "$(id -u)" -eq 0 ]; then
@@ -130,6 +135,10 @@ else
     if [ "$rc" -ne 0 ]; then
       log "ERROR: package install failed (exit $rc). Run manually:"
       log "  ${INSTALL[*]}"
+      if [ "$DISTRO" = "arch" ]; then
+        log "If pacman reported missing or outdated packages, the sync databases are stale."
+        log "Run a full upgrade first (Omarchy: 'omarchy update'; plain Arch: 'sudo pacman -Syu'), then re-run the install."
+      fi
       exit 1
     fi
     log "packages installed"
