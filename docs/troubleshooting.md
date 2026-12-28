@@ -132,6 +132,13 @@ Renovate (`renovate.json`) opens the weekly pull requests for mise pins in `dot_
   - **Cause:** `dot_config/mise/mise.toml` pinned `starship = "1.27.0"`. [Starship v1.28.0](https://github.com/starship/starship/releases/tag/v1.28.0) (2026-12-06) fixes those three advisories.
   - **Fix:** the pin is 1.28.0, and `dot_config/mise/mise.lock` records that release. Run `mise install` or `chezmoi apply` to install it.
 
+### Starship 1.28.0 runs affected prompt code
+
+- **2026-12-28:**
+  - **Symptom:** every shell prompt runs starship 1.28.0. That release is affected by GHSA-m9f3-8c77-j6v5 (High: the default prompt executes code from repositories during version detection) and GHSA-2jjw-h2m9-gg6v (moderate: denial of service via exponential YAML alias expansion).
+  - **Cause:** `dot_config/mise/mise.toml` pinned `starship = "1.28.0"`. [Starship v1.28.1](https://github.com/starship/starship/releases/tag/v1.28.1) (2026-12-19) fixes those two advisories.
+  - **Fix:** the pin is 1.28.1, and `dot_config/mise/mise.lock` records that release. Run `mise install` or `chezmoi apply` to install it.
+
 ### Node.js 26.13.1 is affected by the December 2026 security release
 
 - **2026-12-10:**
